@@ -143,9 +143,34 @@ for the full plan, boundary, and checkpoint/rollback strategy.
   PASS. Live Chrome: idle vs speaking-hot show a clearly visible pose/scale
   difference, PNG pixel-identical, no clipping, 0 console errors. Commit + tag
   `avatar-cp3`.
-- **Next (not started):** A4 cinematic rim/shade choreography · A5 whole-head
-  "attention" illusion (no face). Then Track B (B0 = art/rig-format decision
-  from `manifest.json § future_rig_layers`).
+- **A4 — cinematic rim/shade light choreography (done).** `ui/avatar.js` +
+  `ui/styles.css` + `manifest.json` doc. The warm key light + shadow are no
+  longer near-static — they choreograph with breath / phase / affect, **overlays
+  only** (`.ap-rim` / `.ap-shade` / new `.ap-cool`), the PNG never touched.
+  Controller light-intent channels: `rim` gains `warmth`, a `(breath-0.5)`
+  swell, `+0.14` LISTENING, `−0.10` THINKING; `shade` gains `+0.10` THINKING and
+  a breath counter-pulse; **new `coolLight` channel** (~0.55 on THINKING, +
+  `(1−energy)` + `tension`, − `warmth`, fully off on SPEAKING — additive, a rig
+  maps it to a fill light); `warmthGlow` now consumed by the flat renderer.
+  Renderer: new `.ap-cool` soft-light wash; eased `m.warm`/`m.cool`; rim opacity
+  gains a live breath shimmer + a ±3 % breath-linked scale on the light pool
+  (ceiling 0.22 → 0.24); **rim `filter`** = `saturate` + `hue-rotate` +
+  `brightness` driven by warm/cool (warmer+brighter speaking, paler+cooler+dimmer
+  THINKING); shade opacity `0.09 + shade*0.26`. **CSS `transition`s removed from
+  `.ap-rim`/`.ap-shade`** — the per-frame JS `m.*` easing is now the single
+  smoothing layer (same rule as `.ap-figure`, no double-ease); `.ap-*` inset
+  `0` → `−2 %` so the scale/parallax never reveals an edge. Verified: `node -c`;
+  headless light sim (90 s × 4 phases — all light channels finite & in [0,1];
+  rim opens listening / dims thinking; cool wash is THINKING-only (0.57 vs
+  <0.02); shade deepens on thinking; the key visibly breathes; `reduced-motion`
+  kills the shimmer, keeps the THINKING cool state); `test_ui.py` ALL PASS. Live
+  Chrome: computed `.ap-rim` opacity **0.079 (thinking) ↔ 0.181 (speaking)**,
+  rim filter cools on thinking (`hue-rotate -5.7deg`, `saturate 0.83`), `.ap-cool`
+  0.096 thinking / 0 speaking; screenshots show a clear introspective-cool vs
+  present-warm difference; PNG pixel-identical; 0 console errors. Commit + tag
+  `avatar-cp4`.
+- **Next (not started):** A5 whole-head "attention" illusion (no face). Then
+  Track B (B0 = art/rig-format decision from `manifest.json § future_rig_layers`).
 
 
 
