@@ -105,10 +105,28 @@ for the full plan, boundary, and checkpoint/rollback strategy.
   the PNG is pixel-identical (renderer only transforms the element). Verified:
   `node -c ui/avatar.js` + `test_ui.py` (contract green). Commit + tag
   `avatar-cp1`.
-- **Next (not started):** A2 distinct per-phase posture + timing · A3 restrained
-  parallax + readable affect-scaled energy · A4 cinematic rim/shade
-  choreography · A5 whole-head "attention" illusion (no face). Then Track B
-  (B0 = art/rig-format decision from `manifest.json § future_rig_layers`).
+- **A2 — distinct per-phase posture + timing (done).** `ui/avatar.js` only: a
+  new `PH` signature table + `AvatarController` (constructor + update + pose
+  fold) + `ImagePortraitRenderer` `phaseScale`/ease. `php.*` are internal and
+  fold into the existing `headTx/headTy/headRoll/breath` channels — no
+  `pose`/`avatar_state` change, no CSS, no procedural face. Each phase gets its
+  own eased whole-figure signature: LISTENING leans toward the user + lifts,
+  scale 1.020 (snaps in, tau 0.09), livelier, more frequent weight-shifts;
+  THINKING settles back + goes still (motion amp ×0.55), scale 0.990 (sinks
+  slowly, tau 0.022), away-tilt, holds a pose (settle cadence ×2.3), slow deep
+  breath; SPEAKING present + forward, amp ×1.14; IDLE neutral/calm. Phase
+  transitions eased (`this.php` → `PH[phase]` at tau 0.7) so a mode change reads
+  as moving into a posture, not a snap. `phaseScale` spread widened ±0.6 % →
+  ±1.0 % (still inside the `.ap-figure` bleed inset); `reduced-motion` damps it
+  to ±0.4 % and zeroes the motion. Verified: `node -c`; headless stats sim
+  (140 s × 4 phases — all distinct, transitions eased < 0.003, rm frozen);
+  `test_ui.py` ALL PASS; live Chrome — scale spread 0.991↔1.021 confirmed,
+  screenshots show a clear lean-in / sit-back difference, PNG pixel-identical,
+  0 console errors. Commit + tag `avatar-cp2`.
+- **Next (not started):** A3 restrained parallax + readable affect-scaled
+  energy · A4 cinematic rim/shade choreography · A5 whole-head "attention"
+  illusion (no face). Then Track B (B0 = art/rig-format decision from
+  `manifest.json § future_rig_layers`).
 
 
 
