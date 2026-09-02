@@ -123,10 +123,29 @@ for the full plan, boundary, and checkpoint/rollback strategy.
   `test_ui.py` ALL PASS; live Chrome — scale spread 0.991↔1.021 confirmed,
   screenshots show a clear lean-in / sit-back difference, PNG pixel-identical,
   0 console errors. Commit + tag `avatar-cp2`.
-- **Next (not started):** A3 restrained parallax + readable affect-scaled
-  energy · A4 cinematic rim/shade choreography · A5 whole-head "attention"
-  illusion (no face). Then Track B (B0 = art/rig-format decision from
-  `manifest.json § future_rig_layers`).
+- **A3 — readable whole-figure motion + affect-energy response (done).**
+  `ui/avatar.js` only. cp1/cp2 review feedback was "I don't see much
+  difference" — the motion sat below the perception floor. A3 raises it to
+  clearly readable and makes affect *energy* visibly change the motion.
+  Renderer: affect-energy `amp` band `lerp(0.7,1.25)` → `lerp(0.50,1.80)`
+  (calm genuinely still, aroused clearly animated); translate multipliers ~2×
+  (`headTx` 5.5→9, breath→ty 3→9, `headRoll` 0.9→1.7, rotate 0.5→0.7); breath
+  scale pulse 0.006→0.011 so the chest rise reads; a new **restrained
+  counter-parallax** — `.ap-rim` / `.ap-shade` lag opposite the figure by
+  ~0.2/0.1× (sub-px…~1px) for a hint of depth (`rm` → off). Controller: idle
+  `php.amp` 0.90→1.00, breath rate `× lerp(0.90,1.20,energy)`, settle
+  magnitude +~28 % + cadence quicker (`lerp(17,8.5)`, first shift 5–12 s),
+  `sway`/`microNod` coefficients up. Measured live (idle, energy 0.35, 25 s):
+  `.ap-figure` translate range **tx 6.1 px / ty 4.8 px** (±2.4 px breath
+  lift), **scale range 0.75 %** — was ~sub-pixel at cp2. Sim: per-frame step
+  still < 0.013 (no jitter); `headTx` p-p **0.22 (calm) → 0.84 (aroused)**,
+  ~4×; high tension damps; `reduced-motion` fully frozen. `test_ui.py` ALL
+  PASS. Live Chrome: idle vs speaking-hot show a clearly visible pose/scale
+  difference, PNG pixel-identical, no clipping, 0 console errors. Commit + tag
+  `avatar-cp3`.
+- **Next (not started):** A4 cinematic rim/shade choreography · A5 whole-head
+  "attention" illusion (no face). Then Track B (B0 = art/rig-format decision
+  from `manifest.json § future_rig_layers`).
 
 
 
