@@ -230,6 +230,26 @@ button,textarea,input{font-family:inherit;color:inherit}
 .settings-note{margin-top:8px;font-size:10.5px;color:var(--text-faint)}
 .settings-note b{color:var(--gold-dim);font-weight:400}
 
+/* ── Session / Data menu ── */
+.session-pop{width:290px;padding:12px 14px}
+.sp-head{font-family:var(--serif-display);font-size:13px;letter-spacing:.06em;color:var(--gold-bright);margin-bottom:2px}
+.sp-sub{font-size:10px;letter-spacing:.08em;color:var(--text-faint);text-transform:uppercase;margin-bottom:10px}
+.sp-btn{
+  display:block;width:100%;text-align:left;background:transparent;border:1px solid var(--line);
+  border-radius:7px;color:var(--text);font-family:var(--serif);font-size:12.5px;
+  padding:9px 11px;margin-bottom:7px;cursor:pointer;transition:border-color .2s,background .2s;
+}
+.sp-btn:hover{border-color:var(--gold-dim);background:var(--gold-ghost)}
+.sp-btn .sp-hint{display:block;margin-top:2px;font-size:10px;color:var(--text-faint);line-height:1.3}
+.sp-btn.danger{border-color:rgba(197,107,92,.35)}
+.sp-btn.danger:hover{border-color:var(--user-red);background:rgba(197,107,92,.08)}
+.sp-btn:disabled{opacity:.45;cursor:default}
+.sp-div{height:1px;background:var(--line);margin:4px 0 9px}
+.sp-note{font-size:10.5px;color:var(--text-dim);min-height:14px;margin-top:2px}
+.sp-note.ok{color:var(--ok)}
+.sp-note.err{color:var(--user-red)}
+.sp-note.busy{color:var(--gold-dim)}
+
 .chat-card{
   flex:1 1 auto;min-height:0;display:flex;flex-direction:column;
   margin:2px clamp(10px,2%,26px) 12px clamp(24px,4%,44px);

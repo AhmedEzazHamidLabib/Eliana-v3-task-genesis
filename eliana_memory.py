@@ -235,6 +235,43 @@ def add_memory(text: str, retrieval_text: str, tags: list, importance: float,
         _write_jsonl(MEMORIES_PATH, memories)
 
 
+def _find_memory_idx(memories: list[dict], mem_id: str):
+    return next((i for i, m in enumerate(memories) if m.get("id") == mem_id), None)
+
+
+def retire_memory(mem_id: str) -> bool:
+    """Remove one atomic memory by id — used by session consolidation for
+    SUPERSEDE (old fact replaced) / DELETE_IF_OBSOLETE. Never raises."""
+    if not mem_id:
+        return False
+    with _WRITE_LOCK:
+        memories = load_memories()
+        idx = _find_memory_idx(memories, mem_id)
+        if idx is None:
+            return False
+        memories.pop(idx)
+        _write_jsonl(MEMORIES_PATH, memories)
+        return True
+
+
+def weaken_memory(mem_id: str, delta: float = 0.15) -> bool:
+    """Lower one atomic memory's confidence (session consolidation WEAKEN)."""
+    if not mem_id:
+        return False
+    with _WRITE_LOCK:
+        memories = load_memories()
+        idx = _find_memory_idx(memories, mem_id)
+        if idx is None:
+            return False
+        m = memories[idx]
+        m["confidence"] = clamp01(clamp01(m.get("confidence", 0.5)) - abs(delta))
+        m["contradiction_count"] = int(m.get("contradiction_count", 0)) + 1
+        m["last_confirmed"] = _now_iso()
+        memories[idx] = m
+        _write_jsonl(MEMORIES_PATH, memories)
+        return True
+
+
 def retrieve_memories(query: str, top_k: int = 8, query_embedding: list[float] | None = None) -> list[dict]:
     memories = load_memories()
     if not memories or not query.strip():
@@ -309,6 +346,22 @@ def _apply_hypothesis_update_locked(path, loader, id_prefix, tag_field,
     if action == "remove":
         if matched:
             entries.pop(best_idx)
+            _write_jsonl(path, entries)
+        return
+    if action == "weaken":
+        # session-consolidation WEAKEN — a belief the completed session made
+        # LESS certain (but not disproven). Lower confidence, register the
+        # pushback, keep the text. Never creates a new entry.
+        if matched:
+            entry = entries[best_idx]
+            entry["confidence"] = clamp01(clamp01(entry.get("confidence", 0.5)) - 0.15)
+            entry["contradiction_count"] = int(entry.get("contradiction_count", 0)) + 1
+            entry["last_observed"] = now
+            entry["source_turn_ids"] = _merge_ids(entry.get("source_turn_ids"),
+                                                  update.get("source_turn_ids") or [])
+            if entry["confidence"] < 0.2 and entry.get("stability") == "stable":
+                entry["stability"] = "tentative"
+            entries[best_idx] = entry
             _write_jsonl(path, entries)
         return
     if not text:
@@ -710,3 +763,111 @@ def append_affect_snapshot(snapshot: dict) -> None:
 def load_affect_history(limit: int = 0) -> list[dict]:
     entries = _read_jsonl(AFFECT_HISTORY_PATH)
     return entries[-limit:] if (limit and limit > 0) else entries
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Previous-session capsules — a compact, REPLACEABLE 5-10 line recap written
+# when a session closes (New Session). Separate from durable long-term memory:
+# this is immediate continuity ("what we were doing / where things ended").
+# Only the last few are kept.
+# ─────────────────────────────────────────────────────────────────────────
+SESSION_CAPSULES_PATH = MEMORY_DIR / "session_capsules.jsonl"
+CANONICAL_HISTORY_PATH = MEMORY_DIR / "canonical_history.jsonl"  # path only (owned by eliana_history)
+_MAX_CAPSULES = 8
+
+
+def append_session_capsule(capsule: dict) -> None:
+    _ensure_dir()
+    with _WRITE_LOCK:
+        try:
+            rows = _read_jsonl(SESSION_CAPSULES_PATH)
+            rows.append({**(capsule or {}), "written_at": _now_iso()})
+            _write_jsonl(SESSION_CAPSULES_PATH, rows[-_MAX_CAPSULES:])
+        except OSError as e:
+            print(f"[memory warning: could not append session capsule: {e}]")
+
+
+def load_session_capsules(limit: int = 0) -> list[dict]:
+    rows = _read_jsonl(SESSION_CAPSULES_PATH)
+    return rows[-limit:] if (limit and limit > 0) else rows
+
+
+def latest_session_capsule() -> Optional[dict]:
+    rows = _read_jsonl(SESSION_CAPSULES_PATH)
+    return rows[-1] if rows else None
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Centralized destructive reset. ONE place that knows every durable
+# conversational store Eliana keeps. NEVER touches anything outside
+# MEMORY_DIR (no .env, no config, no prompts, no .claude/).
+# ─────────────────────────────────────────────────────────────────────────
+# The curated long-term-memory / affect stores — what "Clear Memories" removes.
+_MEMORY_SCOPE_PATHS = (
+    MEMORIES_PATH, USER_MODEL_PATH, NARRATIVE_PATH, RELATIONSHIP_PATH,
+    SELF_MODEL_PATH, PENDING_THREADS_PATH, AFFECT_STATE_PATH, AFFECT_HISTORY_PATH,
+)
+# Everything durable + conversational — what "Clear All Stored Eliana Data"
+# removes. Adds the canonical history, session capsules, and the small
+# derived working-state files.
+_ALL_SCOPE_PATHS = _MEMORY_SCOPE_PATHS + (
+    CANONICAL_HISTORY_PATH, SESSION_CAPSULES_PATH, THINKING_STATE_PATH, LAST_EVAL_PATH,
+)
+
+_WIPE_SCOPES = {"memories": _MEMORY_SCOPE_PATHS, "all": _ALL_SCOPE_PATHS}
+
+
+def wipe(scope: str) -> dict:
+    """Delete the durable stores for `scope` ("memories" | "all"). Files that
+    don't exist are reported as `missing`, not errors. Returns
+    {scope, removed:[names], missing:[names], errors:[{name,error}]}.
+
+    This is the ONLY code that erases persistent Eliana data. It refuses any
+    path that is not directly inside MEMORY_DIR."""
+    paths = _WIPE_SCOPES.get(scope)
+    if paths is None:
+        return {"scope": scope, "removed": [], "missing": [], "errors": [
+            {"name": scope, "error": f"unknown wipe scope {scope!r}"}]}
+    removed, missing, errors = [], [], []
+    mem_dir = MEMORY_DIR.resolve()
+    with _WRITE_LOCK:
+        for p in paths:
+            try:
+                if p.resolve().parent != mem_dir:
+                    errors.append({"name": p.name, "error": "refused: outside MEMORY_DIR"})
+                    continue
+                if p.exists():
+                    p.unlink()
+                    removed.append(p.name)
+                else:
+                    missing.append(p.name)
+                # tidy a stray temp file from an interrupted atomic write
+                tmp = p.with_suffix(p.suffix + ".tmp")
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError as e:
+                errors.append({"name": p.name, "error": str(e)})
+    print(f"[memory] wipe({scope}): removed={removed} missing={len(missing)} errors={len(errors)}",
+          flush=True)
+    return {"scope": scope, "removed": removed, "missing": missing, "errors": errors}
+
+
+def store_counts() -> dict:
+    """Row/char counts for each durable store — for the UI Session/Data panel
+    and post-wipe verification. Never raises."""
+    out = {}
+    for p, key in ((MEMORIES_PATH, "memories"), (USER_MODEL_PATH, "user_model"),
+                   (RELATIONSHIP_PATH, "relationship"), (SELF_MODEL_PATH, "self_model"),
+                   (PENDING_THREADS_PATH, "pending_threads"),
+                   (AFFECT_HISTORY_PATH, "affect_history"),
+                   (SESSION_CAPSULES_PATH, "session_capsules"),
+                   (CANONICAL_HISTORY_PATH, "canonical_history")):
+        try:
+            out[key] = len(_read_jsonl(p)) if p.exists() else 0
+        except Exception:
+            out[key] = 0
+    try:
+        out["narrative_chars"] = len(load_narrative())
+    except Exception:
+        out["narrative_chars"] = 0
+    return out

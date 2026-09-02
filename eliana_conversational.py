@@ -629,6 +629,19 @@ def _ensure_last_evaluation_loaded() -> None:
         _last_evaluation_loaded = True
 
 
+def reset_caches() -> None:
+    """Drop the module-cached evaluator feedback + last system prompt. Called
+    on a session rotate / data wipe so a cleared store can't still echo into
+    the next turn's prompt. The next turn re-reads whatever is on disk (or
+    nothing)."""
+    global _last_evaluation, _last_evaluation_loaded, _last_eval_version, _last_system_prompt
+    with _eval_commit_lock:
+        _last_evaluation = None
+        _last_evaluation_loaded = False
+        _last_eval_version = -1
+        _last_system_prompt = None
+
+
 def _commit_evaluation(eval_result: dict, turn_version: Optional[int]) -> bool:
     """Apply an evaluator result as the current feedback iff it is at least
     as new as what's already committed. Returns True if applied."""

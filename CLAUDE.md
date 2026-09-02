@@ -78,6 +78,109 @@ crash fallback and must never be deleted. See "Avatar Animation Phase" below.
 
 ## Current Work / Status
 
+### Done — session integrity + session-memory lifecycle (2026-09-02)
+
+**Branch `session-integrity` off `voicefix` (so it carries the voicefix fixes).
+NEW module `eliana_consolidation.py` (11th core-ish leaf). NO change to Eliana
+prompts / personhood / the evaluator's response scoring / the avatar / the PNG /
+routing / the Hume protocol.**
+
+**1. Voice/session regressions.** The reconnect/concat/repeat greeting bugs were
+already fixed on `voicefix` (see that entry — `_extract_user_turn` decides
+bootstrap from the newest message only, prefix-aware, `has_assistant`-independent;
+`ElianaState.greeting_emitted` latches once per backend session). This
+checkpoint adds:
+- **Prosody leak fixed at the boundary.** A trailing `{…}`/`[…]` vocal-affect
+  annotation Hume can append (`"…random. {slightly calm, bored}"`) was reaching
+  the browser "You:" hint and could reach canonical text on non-CLM paths.
+  `eliana_history.strip_prosody_tail()` (precise — only strips a bracketed block
+  that actually looks like a prosody annotation: a `Name: 0.x` score or affect/
+  intensity vocabulary; leaves `"the set is {a, b, c}"` alone) is now applied in
+  `commit_user()`; `ui/hume-voice.js` `cleanTranscript = stripProsody(stripBootstrap(raw))`
+  before `onUser`/`onPartial`. The CLM path's `_split_transcript_and_prosody`
+  (structured prosody kept as side-channel) is unchanged.
+- **Duplicate-delivery guard.** A byte-identical utterance arriving < ~2 s
+  (`ELIANA_DUP_DELIVERY_WINDOW`) after a turn already in-flight / just committed
+  is a re-delivered request (Hume/network retry), not the user repeating
+  themselves — `register_incoming_turn` marks it `superseded` (empty SSE, no
+  generation, no second canonical turn). A genuine later repeat is still a new
+  turn.
+
+**2. Session state model.** ONE `--ui` backend process now runs many
+conversational SESSIONS without restarting. Each `CanonicalTurn` carries
+`meta.session_id`; `ConversationHistory._load` loads ONLY the newest session's
+turns as the working history (prior sessions stay in `canonical_history.jsonl`
+as an archive; a restart resumes the current session). `ElianaState` gains
+`session_id` / `session_started_at` (mirrors `history.session_id`).
+`executor.rotate_session / clear_session / wipe_data` are the orchestration;
+`ConversationHistory.start_new_session / clear_current_session / frozen_snapshot`
+are the ledger primitives; `_rewrite`/`clear_current_session` preserve archived
+(other-session) rows.
+
+**3. Session / Data controls** — a top-bar "Session & Data" menu
+(`#session-toggle` → `#session-pop`) + 4 endpoints, all on the ONE in-process
+Session (backend never restarts). Destructive confirmations are enforced
+server-side (exact confirm string in the POST body), not just in the dialog:
+- `POST /api/session/new` — freeze the completed session → **one** off-path
+  consolidation call → save a capsule → clear transient state → new session id +
+  `greeting_emitted=False` (the new session gets exactly one fresh greeting).
+  Long-term memory preserved; consolidation failure is non-destructive.
+- `POST /api/session/clear` — discard the visible conversation + the current
+  canonical session (memory AND file) + transient buffers. **NO consolidation,
+  NO long-term erase**; the discarded conversation does not resurrect into memory.
+- `POST /api/data/clear-memories` `{confirm:"CLEAR MEMORIES"}` — delete
+  memories / user-model / narrative / relationship / self-model / pending-threads
+  / affect. Keeps the current conversation + canonical history + config + keys.
+- `POST /api/data/clear-all` `{confirm:"DELETE EVERYTHING", confirm2:"I AM SURE"}`
+  — every durable conversational artifact (adds canonical history, session
+  capsules, thinking state, last evaluation) **and** clears the live session.
+- Centralized in `eliana_memory.wipe(scope)` — the ONLY code that erases
+  persistent Eliana data; it **refuses any path not directly inside
+  `eliana_memory/`** (never `.env`, config, prompts, `.claude/`).
+
+**4. Smart post-session consolidation (`eliana_consolidation.py`).** *The
+transcript is EVIDENCE. Persistent memory is CURATED STATE.* One off-path LLM
+call (evaluator model, `gpt-5.6-terra`) reads the completed canonical session +
+a bounded sample of every existing store and returns **structured operations
+only** — the model never writes files. `apply_operations()` maps them onto
+`eliana_memory` primitives:
+- ops `ADD | UPDATE | REINFORCE | WEAKEN | SUPERSEDE | RESOLVE |
+  DELETE_IF_OBSOLETE | NO_CHANGE` (WEAKEN is a new `eliana_memory` action;
+  SUPERSEDE on an atomic memory = `retire_memory(old)` + add new).
+- evidential types `explicit_user_statement | joint_decision | eliana_observation
+  | strong_inference | weak_inference | system_observation`. **HARD GUARDS:**
+  `weak_inference` / `system_observation` can NEVER ADD a durable fact
+  (→ skipped); an inferred motive / psychology candidate (`_MOTIVE_RE`) is
+  blocked unless the evidence is an explicit statement.
+- prefers UPDATE/SUPERSEDE over duplicate rows (the memory layer's own
+  similarity-dedup + stable-belief protection still apply on top).
+- also emits the **previous-session capsule** (`what we were doing / what
+  materially changed / where things ended / what likely matters next`) → last 8
+  kept in `eliana_memory/session_capsules.jsonl`; `eliana_context` surfaces the
+  latest one as a "PREVIOUS SESSION" block for the first ~6 turns of the next
+  session (immediate continuity, separate from durable memory).
+- failure is non-destructive: on any error no ops apply, memory is untouched,
+  the new session still starts.
+
+**Files:** `eliana_consolidation.py` (new), `eliana_history.py` (session_id in
+`meta`, session-scoped load + lifecycle methods, prosody strip),
+`eliana_memory.py` (`wipe`/`store_counts`, capsule store, `weaken`/`retire_memory`
+/`weaken_memory`), `executor.py` (`ElianaState.session_id`; `rotate_session` /
+`clear_session` / `wipe_data`; duplicate-delivery guard),
+`eliana_conversational.py` (`reset_caches`), `eliana_ui.py` (4 endpoints,
+`_reset_ui_transient`, `session` block in `ElianaUIState`), `eliana_context.py`
+(capsule block), `ui/{index.html,styles.css,app.js}` (menu),
+`ui/hume-voice.js` (prosody strip). **Tests:** `test_session_integrity.py` (16
+acceptance items, isolated temp store, consolidation + greeting stream mocked) +
+`test_voicefix.js` (mic/endpointing). Regression: `test_clm_parse`,
+`test_voicefix.py`, `test_canonical_history`, `test_consolidation`,
+`test_deterministic`, `test_turn_taking`, `test_ui` — all pass.
+**Manual live check still needed:** a real Hume EVI mic session (one greeting on
+connect, none on refresh/toggle; prosody never shown); and — per the request —
+running **Clear All Stored Eliana Data** on the currently contaminated live
+stores (the mechanism is verified in isolation; the real wipe is left for the
+user to trigger since it is irreversible on ~10 MB of real history/memory).
+
 ### Done — voicefix: bootstrap / endpointing / mic ownership (2026-09-02)
 
 **Small isolated voice/UI repair from a live test. Branch `voicefix` off `main`
@@ -1675,7 +1778,16 @@ eliana_memory/pending_threads.jsonl    open loops: active | waiting | resolved |
 eliana_memory/narrative_summary.txt    one concise running narrative
 eliana_memory/last_evaluation.json     most recent Conversational evaluation
 eliana_memory/thinking_state.json      Thinking-mode-only working state (phi + last Thinking eval)
+eliana_memory/session_capsules.jsonl   last ~8 previous-session capsules (immediate
+                                       continuity; written by eliana_consolidation on
+                                       New Session; NOT durable long-term memory)
 ```
+
+`canonical_history.jsonl` rows carry `meta.session_id`. A `--ui` process runs
+many SESSIONS without restarting: only the newest session's turns load as the
+working history; New Session freezes the rest as an archive; consolidation
+distils the frozen session into the curated stores + a capsule. See
+"Session lifecycle & data controls" and the 2026-09-02 checkpoint.
 
 Provenance (`created_at`, `last_confirmed`/`last_observed`, `source_turn_ids`,
 `observation_count`, `contradiction_count`) is optional and backward-compatible —
@@ -2906,6 +3018,38 @@ Things future sessions should not casually change without a real reason:
   once) if the silence persists; resumed speech continues the same turn.
   `applyState` must not adopt `voice_mic_on` / `voice_tts_on` into local intent.
   Spoken Replies (`ttsWanted`) stays independent of the mic.
+- **Prosody annotations are transport metadata — never user-visible, never
+  canonical.** Hume's structured prosody (`models.prosody.scores`) is kept as a
+  weak side-channel; a `{…}`/`[…]` affect annotation appended to the transcript
+  text is stripped before it reaches `onUser`/`onPartial` (browser) and in
+  `eliana_history.commit_user` (canonical boundary). The strip is precise — only
+  a bracketed block that looks like a prosody annotation.
+- **One `--ui` backend process = many sessions, one long-term memory.** A
+  conversational SESSION (its own `session_id`, working canonical history,
+  one-shot greeting) is NOT a backend process. `New Session` freezes the
+  completed session, runs consolidation ONCE, writes a capsule, resets transient
+  state, and starts a clean session — the backend never restarts, long-term
+  memory persists. `CanonicalTurn.meta.session_id` scopes the working history;
+  archived sessions stay in `canonical_history.jsonl` until `Clear All`.
+  `greeting_emitted` resets per session (so the NEW session gets one greeting;
+  `Clear Current Session` keeps the latch — same backend session).
+- **Destructive data wipes go through `eliana_memory.wipe(scope)` — the ONE
+  place that erases persistent Eliana data.** It refuses any path not directly
+  inside `eliana_memory/`; it never touches prompts, config, API keys, `.env`,
+  or `.claude/`. `Clear Current Session` (conversation only) and
+  `Clear Memories` (curated stores, keeps canonical history) are NON-consolidating
+  — a discarded session must not resurrect into memory. `Clear All` adds the
+  canonical history + capsules + the live session. Server enforces the confirm
+  strings, not just the UI dialog.
+- **Post-session consolidation: the model emits operations, code writes.**
+  `eliana_consolidation.run_session_consolidation` is ONE off-path call; it
+  returns `operations` (+ a capsule) and `apply_operations` is the ONLY thing
+  that mutates memory. `weak_inference` / `system_observation` can NEVER ADD a
+  durable fact; inferred motive/psychology needs an explicit statement. Prefer
+  UPDATE/SUPERSEDE over duplicate rows. Consolidation failure is non-destructive
+  and never blocks the new session. It does NOT run on `Clear Current Session`
+  or any wipe. It is NOT the per-turn `eliana_evaluator.apply_consolidation`
+  (that stays; this is the session-close sibling).
 - **Registered deterministic actions bypass Claude Agent.** Add to
   `ACTION_REGISTRY`, not to conditionals. Fast path = ACK (no LLM) →
   direct execute → COMPLETION reflecting the real result. The Mafia

@@ -189,6 +189,27 @@ def _compose_memory_section(retrieved: dict, state: "eliana_history.Conversation
 
     extra_blocks = []
 
+    # PREVIOUS-SESSION CAPSULE — immediate continuity when a new session opens.
+    # Fades once this session has its own substance (the live dialogue above is
+    # always authoritative). Separate from durable long-term memory.
+    if state is not None and getattr(state, "turn_count", 99) < 6:
+        try:
+            cap = memory.latest_session_capsule()
+        except Exception:
+            cap = None
+        if cap:
+            rendered = "\n".join(
+                f"- {label}: {(cap.get(key) or '').strip()}"
+                for label, key in (("What we were doing", "what_we_were_doing"),
+                                   ("What materially changed", "what_changed"),
+                                   ("Where things ended", "where_it_ended"),
+                                   ("What likely matters next", "likely_next"))
+                if (cap.get(key) or "").strip())
+            if rendered:
+                extra_blocks.append(
+                    "PREVIOUS SESSION (a compact recap for continuity — the live "
+                    "dialogue above is authoritative; do not force a callback):\n" + rendered)
+
     rel = retrieved.get("relationship") or []
     if rel:
         lines = "\n".join(f"- {e.get('text','')}" for e in rel if e.get("text"))

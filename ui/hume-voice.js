@@ -110,6 +110,24 @@
     return t;
   }
 
+  // A trailing vocal-affect annotation Hume can append to the transcript
+  // ("...random. {very slightly bored, calm}" / "[Concentration: 0.19]").
+  // METADATA — never user-visible, never canonical. Mirrors
+  // eliana_history.strip_prosody_tail (backend has its own structured prosody
+  // from models.prosody, so we just drop this).
+  const PROSODY_TAIL_RE = /\s*[\{\[]([^{}\[\]\n]{1,220})[\}\]]\s*[.!?…]*\s*$/;
+  const PROSODY_HINT_RE = /:\s*\d|=\s*\d|\b(?:calm|bored|focus\w*|concentrat\w*|interest\w*|excit\w*|anxi\w*|tired|amus\w*|confus\w*|content\w*|determin\w*|distress\w*|surprise\w*|joy|anger|angry|sad\w*|fear\w*|afraid|disgust\w*|nervous|awkward|doubt\w*|realization|contempt|pride|proud|relief|relieved|satisf\w*|desire|love|admiration|disappoint\w*|annoy\w*|irritat\w*|curious|curiosity|enthusias\w*|neutral|very slightly|slightly|somewhat|quite|extremely)\b/i;
+  function stripProsody(text) {
+    let t = (text || "").replace(/\s+$/, "");
+    for (let i = 0; i < 3; i++) {
+      const m = t.match(PROSODY_TAIL_RE);
+      if (!m || !PROSODY_HINT_RE.test(m[1])) break;
+      t = t.slice(0, m.index).replace(/\s+$/, "");
+    }
+    return t;
+  }
+  const cleanTranscript = (raw) => stripProsody(stripBootstrap(raw));
+
   class HumeVoice {
     constructor() {
       this.supported = supported;
@@ -282,9 +300,9 @@
           // handling. `interim:true` = a partial (stage 1); final = stage 2.
           vlog(m.interim ? "hume user_message PARTIAL (raw):" : "hume user_message FINAL (raw):",
                JSON.stringify(raw));
-          const content = stripBootstrap(raw);
-          if (content !== raw.trim()) vlog("  -> after stripBootstrap:", JSON.stringify(content));
-          if (!content) break;   // pure bootstrap/control text — not user speech
+          const content = cleanTranscript(raw);   // strip bootstrap + trailing prosody
+          if (content !== raw.trim()) vlog("  -> after clean (bootstrap/prosody):", JSON.stringify(content));
+          if (!content) break;   // pure bootstrap/control/annotation — not user speech
           if (m.interim) { this.h.onPartial && this.h.onPartial(content); break; }
           this.h.onPartial && this.h.onPartial("");
           this.h.onUser && this.h.onUser(content);

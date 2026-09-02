@@ -639,6 +639,9 @@ def _phrase_completion(exec_result: str) -> str:
 # an independent persistent turn (no history, no memory, no evaluation).
 # ─────────────────────────────────────────────────────────────────────────
 _SUPERSEDE_WINDOW = float(os.getenv("ELIANA_SUPERSEDE_WINDOW", "9"))
+# a byte-identical utterance within this window of a COMPLETED turn is a
+# duplicate delivery, not the user re-saying it.
+_DUP_DELIVERY_WINDOW = float(os.getenv("ELIANA_DUP_DELIVERY_WINDOW", "2.0"))
 _TAIL_FILLER_RE = eliana_history._TAIL_FILLER_RE
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -803,8 +806,22 @@ def register_incoming_turn(state: "ElianaState", turn: TurnContext) -> TurnConte
             continue
         recent = (turn.t_arrived - prev.t_arrived) <= _SUPERSEDE_WINDOW
         if (prev.status == "in_flight" or recent) and _is_revision(prev.norm_text, turn.norm_text):
-            _supersede(state, prev, turn)
-            turn.revised_prev = prev
+            # A byte-identical utterance arriving within ~2s of a turn we are
+            # already handling / have just answered is a duplicate DELIVERY
+            # (Hume / network re-sent the SAME request), not the user repeating
+            # themselves. Let `prev` run/finish; emit NOTHING for this one — no
+            # generation, no second canonical turn.
+            if (turn.norm_text and turn.norm_text == prev.norm_text
+                    and prev.status in ("in_flight", "committed", "completed")
+                    and (turn.t_arrived - prev.t_arrived) < _DUP_DELIVERY_WINDOW):
+                turn.status = "superseded"
+                turn.revised_prev = prev
+                _safe_mark(turn.trace, "turn.duplicate_delivery", of=prev.request_id)
+                print(f"[turn] {turn.request_id} is a duplicate delivery of "
+                      f"{prev.request_id} — emitting nothing", flush=True)
+            else:
+                _supersede(state, prev, turn)
+                turn.revised_prev = prev
         break  # only the single most-recent live turn is a candidate
     state.turn_ledger.append(turn)
     return turn
@@ -1236,6 +1253,13 @@ class ElianaState:
         # different version.
         self.history = eliana_history.ConversationHistory()
 
+        # Session identity. ONE backend process can run many conversational
+        # SESSIONS without restarting (New Session in the UI): each has its own
+        # id + working canonical history + one-shot greeting; long-term memory
+        # persists across all of them. `session_id` mirrors `history.session_id`.
+        self.session_id: str = self.history.session_id
+        self.session_started_at: float = _time.time()
+
         # Tiny in-memory task lock. While active and awaiting
         # clarification or permission, intent detection is skipped entirely
         # and input routes straight back to Task mode.
@@ -1307,6 +1331,115 @@ class ElianaState:
         return self._plain(self.history.recent_pairs(
             len(self.history.turns) + 4 or 1, exclude_pending_user=False,
             mode_filter=("TASK", "TASK_FAST", "TASK_LOCK")))
+
+    # ── session lifecycle: transient reset (shared by rotate + clear) ──────
+    def _reset_transient(self) -> None:
+        """Drop per-session working state. Long-term memory and the canonical
+        history file are NOT touched here (the caller decides history's fate)."""
+        self.task_state = {"active": False, "status": None}
+        self.turn_ledger.clear()
+        self.active_turn = None
+        self.pending_post_turn = None
+
+
+# ═════════════════════════════════════════════════════════════════════════
+# SESSION LIFECYCLE + centralized data controls
+#
+# The backend process is NOT restarted for any of these. `--ui` holds ONE
+# Session + ElianaState; these operate on it in place.
+# ═════════════════════════════════════════════════════════════════════════
+def _reset_derived_caches() -> None:
+    """Module-cached derived state that must not survive a session rotate /
+    data wipe (else a cleared store would still 'echo' for a turn or two)."""
+    try:
+        eliana_conversational.reset_caches()
+    except Exception as e:
+        print(f"[session] conversational cache reset skipped: {e}", flush=True)
+    try:
+        import eliana_affect
+        eliana_affect.reset_cache()
+    except Exception as e:
+        print(f"[session] affect cache reset skipped: {e}", flush=True)
+
+
+async def rotate_session(state: ElianaState) -> dict:
+    """NEW SESSION — freeze the completed session, run ONE off-path
+    consolidation pass, save a capsule, clear transient state, then start a
+    clean working session (which gets exactly one fresh bootstrap greeting).
+    Long-term memory is preserved. Consolidation failure is non-destructive."""
+    import eliana_consolidation
+
+    old_id = state.session_id
+    frozen = state.history.frozen_snapshot()
+    frozen_ids = [t.id for t in frozen]
+    consolidation: dict = {"applied": [], "skipped": [], "errors": [], "capsule_ok": False,
+                           "op_count": 0, "ran": False}
+    try:
+        result = await asyncio.to_thread(
+            eliana_consolidation.run_session_consolidation, frozen, session_id=old_id)
+        applied = await asyncio.to_thread(
+            eliana_consolidation.apply_operations, result,
+            session_id=old_id, source_turn_ids=frozen_ids)
+        consolidation = {**applied, "ran": True,
+                         "call_error": result.get("error"),
+                         "skipped_reason": result.get("skipped_reason")}
+    except Exception as e:  # noqa: BLE001 — never block the new session
+        print(f"[session] consolidation failed, memory untouched: "
+              f"{type(e).__name__}: {e}", flush=True)
+        consolidation["error"] = f"{type(e).__name__}: {e}"
+
+    # start the clean session
+    new_id = state.history.start_new_session()
+    state.session_id = new_id
+    state.session_started_at = _time.time()
+    state.greeting_emitted = False        # the NEW session gets one fresh greeting
+    state._reset_transient()
+    _reset_derived_caches()
+
+    print(f"[session] rotated {old_id} -> {new_id} "
+          f"(consolidation: {consolidation.get('op_count', 0)} ops, "
+          f"capsule={consolidation.get('capsule_ok')})", flush=True)
+    return {"old_session": old_id, "new_session": new_id,
+            "frozen_turns": len(frozen), "consolidation": consolidation}
+
+
+def clear_session(state: ElianaState) -> dict:
+    """CLEAR CURRENT SESSION — discard the visible conversation + the current
+    canonical session (in memory AND from the file) + transient buffers. NO
+    consolidation. Long-term memory and archived sessions are NOT touched. The
+    discarded conversation does not resurrect into memory."""
+    old_id = state.session_id
+    removed = state.history.clear_current_session()
+    state._reset_transient()
+    # keep the SAME session id + greeting latch — this is not a new backend
+    # session, so no fresh bootstrap greeting.
+    _reset_derived_caches()
+    print(f"[session] cleared current session {old_id} ({removed} turns, no consolidation)", flush=True)
+    return {"session": old_id, "turns_discarded": removed, "consolidated": False}
+
+
+def wipe_data(scope: str, state: "ElianaState | None" = None) -> dict:
+    """CLEAR MEMORIES ("memories") or CLEAR ALL STORED ELIANA DATA ("all").
+    Centralized, server-side. `eliana_memory.wipe` is the only code that
+    deletes files; it refuses anything outside eliana_memory/. Prompts, config,
+    API keys, and unrelated settings are never touched.
+
+    For scope "all", the currently-loaded live session is also cleared."""
+    import eliana_memory
+    result = eliana_memory.wipe(scope)
+    if scope == "all" and state is not None:
+        try:
+            state.history.clear_current_session()
+            state.history.start_new_session()
+            state.session_id = state.history.session_id
+            state.session_started_at = _time.time()
+            state.greeting_emitted = False
+            state._reset_transient()
+        except Exception as e:  # noqa: BLE001
+            result.setdefault("errors", []).append(
+                {"name": "live_session", "error": f"{type(e).__name__}: {e}"})
+    _reset_derived_caches()
+    return result
 
 
 async def process_user_turn(turn, session: Session, state: ElianaState):

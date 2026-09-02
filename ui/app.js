@@ -842,11 +842,94 @@
   // settings popover (reduce motion + renderer readout)
   const settingsToggle = $("#settings-toggle"), settingsPop = $("#settings-pop");
   settingsToggle.addEventListener("click", (e) => {
-    e.stopPropagation(); settingsPop.hidden = !settingsPop.hidden;
+    e.stopPropagation(); settingsPop.hidden = !settingsPop.hidden; sessionPop.hidden = true;
   });
   document.addEventListener("click", (e) => {
     if (!settingsPop.hidden && !settingsPop.contains(e.target) && e.target !== settingsToggle) settingsPop.hidden = true;
   });
+
+  // ─────────────── Session / Data menu ───────────────
+  const sessionToggle = $("#session-toggle"), sessionPop = $("#session-pop");
+  const spNote = $("#sp-note"), spBtns = $$(".sp-btn");
+  sessionToggle.addEventListener("click", (e) => {
+    e.stopPropagation();
+    sessionPop.hidden = !sessionPop.hidden; settingsPop.hidden = true;
+    if (!sessionPop.hidden) refreshSessionLine();
+  });
+  document.addEventListener("click", (e) => {
+    if (!sessionPop.hidden && !sessionPop.contains(e.target) && e.target !== sessionToggle) sessionPop.hidden = true;
+  });
+  function refreshSessionLine() {
+    const s = (LIVE_STATE && LIVE_STATE.session) || {};
+    const c = s.store_counts || {};
+    $("#sp-session-line").textContent =
+      `session ${(s.id || "?").slice(0, 12)} · ${s.canonical_turns || 0} turns` +
+      (c.memories != null ? ` · ${c.memories} memories` : "");
+  }
+  function setSpNote(text, cls) { spNote.textContent = text || ""; spNote.className = "sp-note" + (cls ? " " + cls : ""); }
+  function clearLocalTranscript() {
+    const box = $("#transcript");
+    box.querySelectorAll(".msg").forEach(n => n.remove());
+    rendered.clear();
+    clearVoiceHint && clearVoiceHint();
+    if (micSession && micSession.micWanted) micSession.disableMic();
+  }
+  async function sessionAction(act) {
+    let url, body = null, confirmMsg = null;
+    if (act === "new") { url = "/api/session/new"; }
+    else if (act === "clear") {
+      url = "/api/session/clear";
+      confirmMsg = "Discard the current conversation? Long-term memory is kept.";
+    } else if (act === "clear-memories") {
+      url = "/api/data/clear-memories"; body = { confirm: "CLEAR MEMORIES" };
+      confirmMsg = "Delete ALL of Eliana's long-term memory, user model, self model, " +
+                   "relationship model, narrative and pending threads?\n\nThe current " +
+                   "conversation and canonical history are kept. This cannot be undone.";
+    } else if (act === "clear-all") {
+      url = "/api/data/clear-all"; body = { confirm: "DELETE EVERYTHING" };
+      confirmMsg = "Permanently delete EVERYTHING Eliana stores — canonical history, " +
+                   "all memory, user & self model, relationship, narrative, pending " +
+                   "threads, session capsules, affect state.\n\nThis is irreversible.";
+    } else return;
+
+    if (confirmMsg && !window.confirm(confirmMsg)) return;
+    if (act === "clear-all") {
+      const typed = window.prompt('Second confirmation. Type  I AM SURE  to permanently delete all stored Eliana data:');
+      if ((typed || "").trim().toUpperCase() !== "I AM SURE") { setSpNote("cancelled", "err"); return; }
+      body.confirm2 = "I AM SURE";
+    }
+
+    spBtns.forEach(b => b.disabled = true);
+    setSpNote(act === "new" ? "consolidating & starting a new session…" : "working…", "busy");
+    try {
+      const r = await fetch(url, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: body ? JSON.stringify(body) : "{}",
+      });
+      const j = await r.json();
+      if (!r.ok || j.error) { setSpNote(j.error || ("failed (" + r.status + ")"), "err"); return; }
+      clearLocalTranscript();
+      LIVE_STATE = null;
+      if (act === "new") {
+        const c = j.consolidation || {};
+        setSpNote(`new session · consolidation: ${c.op_count || 0} change(s)` +
+          (c.capsule_ok ? " + capsule" : "") + (c.error || c.call_error ? " (consolidation had an error — memory untouched)" : ""), "ok");
+      } else if (act === "clear") {
+        setSpNote(`cleared ${j.turns_discarded || 0} turn(s) · memory untouched`, "ok");
+      } else if (act === "clear-memories") {
+        setSpNote(`removed ${(j.removed || []).length} store file(s)`, "ok");
+      } else {
+        setSpNote(`all stored data cleared · fresh session ${(j.new_session || "").slice(0, 12)}`, "ok");
+      }
+      try { const s = await (await fetch("/api/state")).json(); if (!s.error) { LIVE_STATE = s; applyState(s); } } catch {}
+      refreshSessionLine();
+    } catch (e) {
+      setSpNote("request failed — " + (e && e.message || e), "err");
+    } finally {
+      spBtns.forEach(b => b.disabled = false);
+    }
+  }
+  spBtns.forEach(b => b.addEventListener("click", () => sessionAction(b.dataset.act)));
 
   // voice backend indicator + engine selection — honest about which engine is live
   initVoiceEngine();

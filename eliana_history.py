@@ -44,6 +44,41 @@ _HISTORY_PATH = _DIR / "canonical_history.jsonl"
 _LOCK = threading.RLock()
 
 
+def _gen_session_id() -> str:
+    return "sess_" + uuid.uuid4().hex[:12]
+
+
+# A trailing vocal-affect / prosody annotation Hume can append to a spoken
+# transcript, e.g. "It's random. {very slightly bored, calm}" or
+# "...random. [Concentration: 0.19]". It is TRANSPORT METADATA, never literal
+# user speech — a last-line-of-defense strip at the canonical boundary
+# (eliana_voice._split_transcript_and_prosody strips it first for the CLM path;
+# this catches anything that still reaches commit_user, e.g. via a future path).
+_PROSODY_TAIL_RE = re.compile(r"\s*[\{\[]([^{}\[\]\n]{1,220})[\}\]]\s*[.!?…]*\s*$")
+_PROSODY_HINT_RE = re.compile(
+    r":\s*\d|=\s*\d|\b(?:calm|bored|focus\w*|concentrat\w*|interest\w*|excit\w*|"
+    r"anxi\w*|tired|amus\w*|confus\w*|content\w*|determin\w*|distress\w*|surprise\w*|"
+    r"joy|anger|angry|sad\w*|fear\w*|afraid|disgust\w*|nervous|awkward|doubt\w*|"
+    r"realization|contempt|pride|proud|relief|relieved|satisf\w*|desire|love|"
+    r"admiration|disappoint\w*|annoy\w*|irritat\w*|curious|curiosity|enthusias\w*|"
+    r"neutral|very slightly|slightly|somewhat|quite|extremely)\b",
+    re.IGNORECASE)
+
+
+def strip_prosody_tail(text: str) -> str:
+    """Remove up to 3 trailing {...}/[...] annotation blocks — but ONLY when the
+    bracketed block actually looks like a Hume prosody annotation (a `Name: 0.x`
+    score, or affect / intensity vocabulary). A stray bracketed phrase in real
+    speech ("the set is {a, b, c}") is left alone."""
+    t = (text or "").rstrip()
+    for _ in range(3):
+        m = _PROSODY_TAIL_RE.search(t)
+        if not m or not _PROSODY_HINT_RE.search(m.group(1)):
+            break
+        t = t[:m.start()].rstrip()
+    return t
+
+
 # ─────────────────────────────────────────────────────────────────────────
 # Text normalisation + revision detection (single source of truth — executor
 # re-exports these so its TurnContext-level revision handling and this
@@ -218,17 +253,25 @@ class ConversationHistory:
         re.IGNORECASE)
     _REVISION_WINDOW_S = float(os.getenv("ELIANA_HISTORY_REVISION_WINDOW", "12"))
 
-    def __init__(self, path: Optional[Path] = None, load: bool = True):
+    def __init__(self, path: Optional[Path] = None, load: bool = True,
+                 session_id: Optional[str] = None):
         self.path = Path(path) if path is not None else _HISTORY_PATH
         self.turns: list[CanonicalTurn] = []
+        self.session_id: str = session_id or _gen_session_id()
         self._persist = os.getenv("ELIANA_HISTORY_PERSIST", "1") not in ("0", "false", "False", "")
         if load:
             self._load()
 
     # -- persistence --------------------------------------------------------
     def _load(self) -> None:
+        """Load ONLY the most-recent session's turns as the working history.
+        Prior sessions stay in the file as an archive (New Session freezes and
+        keeps them; Clear All wipes the file). A restart therefore resumes the
+        current session, not the whole lifetime. Legacy rows with no
+        meta.session_id are treated as one implicit session."""
         if not self._persist or not self.path.exists():
             return
+        rows: list[dict] = []
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -236,11 +279,56 @@ class ConversationHistory:
                     if not line:
                         continue
                     try:
-                        self.turns.append(CanonicalTurn.from_dict(json.loads(line)))
-                    except (json.JSONDecodeError, TypeError, KeyError):
+                        rows.append(json.loads(line))
+                    except json.JSONDecodeError:
                         continue
         except OSError as e:
             print(f"[history warning: could not read {self.path.name}: {e}]")
+            return
+        if not rows:
+            return
+        last_sid = None
+        for d in reversed(rows):
+            sid = (d.get("meta") or {}).get("session_id")
+            if sid:
+                last_sid = sid
+                break
+        self.session_id = last_sid or self.session_id
+        for d in rows:
+            sid = (d.get("meta") or {}).get("session_id")
+            if last_sid is not None and sid != last_sid:
+                continue        # an older, frozen session — archived, not loaded
+            try:
+                self.turns.append(CanonicalTurn.from_dict(d))
+            except (TypeError, KeyError):
+                continue
+
+    def _stamp(self, turn: CanonicalTurn) -> CanonicalTurn:
+        turn.meta = dict(turn.meta or {})
+        turn.meta.setdefault("session_id", self.session_id)
+        return turn
+
+    def _archived_rows(self) -> list[dict]:
+        """Rows in the file belonging to OTHER (frozen) sessions — preserved
+        verbatim across a _rewrite of the current session."""
+        if not self.path.exists():
+            return []
+        out = []
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if (d.get("meta") or {}).get("session_id") != self.session_id:
+                        out.append(d)
+        except OSError:
+            pass
+        return out
 
     def _append_line(self, turn: CanonicalTurn) -> None:
         if not self._persist:
@@ -257,13 +345,52 @@ class ConversationHistory:
             return
         try:
             self.path.parent.mkdir(exist_ok=True)
+            archived = self._archived_rows()
             tmp = self.path.with_suffix(".jsonl.tmp")
             with open(tmp, "w", encoding="utf-8") as f:
+                for d in archived:
+                    f.write(json.dumps(d) + "\n")
                 for t in self.turns:
                     f.write(json.dumps(t.to_dict()) + "\n")
             os.replace(tmp, self.path)
         except OSError as e:
             print(f"[history warning: could not rewrite {self.path.name}: {e}]")
+
+    # -- session lifecycle ----------------------------------------------
+    def frozen_snapshot(self) -> list["CanonicalTurn"]:
+        """A copy of the current session's turns — the completed session handed
+        to post-session consolidation BEFORE it is cleared."""
+        with _LOCK:
+            return list(self.turns)
+
+    def start_new_session(self, new_id: Optional[str] = None) -> str:
+        """Freeze the current session (its rows stay in the file as an archive)
+        and begin a clean working history. Long-term memory is untouched."""
+        with _LOCK:
+            self.session_id = new_id or _gen_session_id()
+            self.turns = []
+            _log(f"started new session {self.session_id} (previous session archived)")
+            return self.session_id
+
+    def clear_current_session(self) -> int:
+        """Discard the current session's conversation entirely — in memory AND
+        drop its rows from the file (archived sessions + long-term memory are
+        NOT touched). No consolidation. Returns rows removed from disk."""
+        with _LOCK:
+            removed = len(self.turns)
+            self.turns = []
+            if self._persist and self.path.exists():
+                archived = self._archived_rows()
+                try:
+                    tmp = self.path.with_suffix(".jsonl.tmp")
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        for d in archived:
+                            f.write(json.dumps(d) + "\n")
+                    os.replace(tmp, self.path)
+                except OSError as e:
+                    print(f"[history warning: clear_current_session rewrite failed: {e}]")
+            _log(f"cleared current session {self.session_id} ({removed} turn(s) discarded, no consolidation)")
+            return removed
 
     # -- commit / mutate --------------------------------------------------
     def is_bootstrap_text(self, text: str) -> bool:
@@ -277,9 +404,9 @@ class ConversationHistory:
         """Record a semantic USER turn. A Hume transcript revision, or a
         premature-endpoint fragment immediately followed by the real thing,
         UPDATES the same turn in place instead of adding a second one. Synthetic
-        bootstrap control strings are dropped. Returns the canonical turn (or
-        None if it was a dropped bootstrap string)."""
-        text = (text or "").strip()
+        bootstrap control strings AND trailing prosody annotations are dropped.
+        Returns the canonical turn (or None if it was a dropped control string)."""
+        text = strip_prosody_tail((text or "").strip()).strip()
         if not text or self.is_bootstrap_text(text):
             return None
         with _LOCK:
@@ -306,7 +433,7 @@ class ConversationHistory:
                 self._rewrite()
                 _log(f"revision updated canonical turn {last.id} -> {last.text[:60]!r}")
                 return last
-            turn = CanonicalTurn("user", text, mode=mode, request_ids=request_ids)
+            turn = self._stamp(CanonicalTurn("user", text, mode=mode, request_ids=request_ids))
             self.turns.append(turn)
             self._append_line(turn)
             _log(f"committed user turn {turn.id} ({'substantive' if turn.substantive else 'filler'}) "
@@ -321,8 +448,8 @@ class ConversationHistory:
         interrupted turn, `text` is already the delivered fragment only — the
         unspoken remainder is not persisted."""
         with _LOCK:
-            turn = CanonicalTurn("assistant", text, mode=mode, request_ids=request_ids,
-                                 status=status, delivered_text=delivered_text, turn_id=turn_id)
+            turn = self._stamp(CanonicalTurn("assistant", text, mode=mode, request_ids=request_ids,
+                                             status=status, delivered_text=delivered_text, turn_id=turn_id))
             self.turns.append(turn)
             self._append_line(turn)
             if status == "interrupted":
@@ -358,9 +485,9 @@ class ConversationHistory:
                 u = (p.get("input") or "").strip()
                 a = (p.get("response") or "").strip()
                 if u and not self.is_bootstrap_text(u):
-                    self.turns.append(CanonicalTurn("user", u, mode=p.get("mode")))
+                    self.turns.append(self._stamp(CanonicalTurn("user", u, mode=p.get("mode"))))
                 if a:
-                    self.turns.append(CanonicalTurn("assistant", a, mode=p.get("mode", "CONVERSATIONAL")))
+                    self.turns.append(self._stamp(CanonicalTurn("assistant", a, mode=p.get("mode", "CONVERSATIONAL"))))
             self._rewrite()
 
     # -- views ----------------------------------------------------------

@@ -155,6 +155,21 @@ def _remember_window(w: _TurnWindow):
         del _WINDOWS[:-_WINDOWS_MAX]
 
 
+def _reset_ui_transient() -> None:
+    """Drop the UI's per-session working state (inspector windows, modality
+    map, live-phase flags). Voice PREFERENCES (mic/tts/engine) survive — those
+    are the user's, not the session's. Called on New Session / Clear Session /
+    Clear All."""
+    _WINDOWS.clear()
+    _TURN_SOURCE.clear()
+    _CLM_WINDOWS.clear()
+    _LIVE.update({
+        "phase": "idle", "source": None, "route": None, "streaming": False,
+        "interrupted": False, "partial_transcript": "", "last_turn_id": None,
+        "last_error": None,
+    })
+
+
 def _window_for(turn_id_or_reqid: str) -> Optional[_TurnWindow]:
     for w in reversed(_WINDOWS):
         if turn_id_or_reqid in (w.turn_id, w.request_id, w.assistant_id, w.user_id):
@@ -543,6 +558,27 @@ def _conversation_view(el_state: "executor.ElianaState", limit: int = 60) -> lis
     return out
 
 
+def _mem_counts() -> dict:
+    try:
+        import eliana_memory
+        return eliana_memory.store_counts()
+    except Exception:
+        return {}
+
+
+def _capsule_preview() -> "dict | None":
+    try:
+        import eliana_memory
+        cap = eliana_memory.latest_session_capsule()
+        if not cap:
+            return None
+        return {k: cap.get(k) for k in
+                ("session_id", "ended_at", "what_we_were_doing", "what_changed",
+                 "where_it_ended", "likely_next")}
+    except Exception:
+        return None
+
+
 def build_ui_state(*, include_conversation: bool = True) -> dict:
     st = _STATE_REF.get("eliana")
     if st is None:
@@ -554,9 +590,14 @@ def build_ui_state(*, include_conversation: bool = True) -> dict:
         "kind": "ElianaUIState",
         "generated_at": time.time(),
         "session": {
+            "id": getattr(st, "session_id", None),
+            "started_at": getattr(st, "session_started_at", None),
+            "greeting_emitted": bool(getattr(st, "greeting_emitted", False)),
             "canonical_turns": len(st.history.turns),
             "task_lock": dict(st.task_state),
             "turn_version": st.turn_version,
+            "store_counts": _mem_counts(),
+            "previous_capsule": _capsule_preview(),
         },
         "interaction": {
             "phase": _LIVE["phase"],
@@ -1149,6 +1190,74 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         _set_phase("listening", source="voice", interrupted=True)
         return JSONResponse({"ok": True})
 
+    # ═══════════════ Session / Data controls ═══════════════
+    # All operate on the ONE in-process Session + ElianaState — the backend is
+    # never restarted. Destructive actions require an exact confirm string in
+    # the POST body (server-side enforcement, independent of the UI dialog).
+    async def _json_body(request: Request) -> dict:
+        try:
+            return await request.json() or {}
+        except Exception:
+            return {}
+
+    async def _broadcast_state() -> None:
+        with contextlib.suppress(Exception):
+            await HUB.broadcast("state", build_ui_state())
+
+    async def api_session_new(request: Request):
+        """NEW SESSION — freeze + consolidate the completed session (ONE
+        off-path call), save a capsule, clear transient state, start a clean
+        session that gets exactly one fresh bootstrap greeting. Long-term
+        memory preserved; consolidation failure is non-destructive."""
+        result = await executor.rotate_session(state)
+        _reset_ui_transient()
+        _set_phase("idle", source=None, route=None, streaming=False, last_turn_id=None)
+        await _broadcast_state()
+        return JSONResponse({"ok": True, **result})
+
+    async def api_session_clear(request: Request):
+        """CLEAR CURRENT SESSION — discard the visible conversation + the
+        current canonical session + transient buffers. NO consolidation, NO
+        long-term erase. The discarded conversation does not resurrect."""
+        result = executor.clear_session(state)
+        _reset_ui_transient()
+        _set_phase("idle", source=None, route=None, streaming=False, last_turn_id=None)
+        await _broadcast_state()
+        return JSONResponse({"ok": True, **result})
+
+    async def api_data_clear_memories(request: Request):
+        """CLEAR MEMORIES — delete persistent memories / user-model / narrative
+        / relationship / self-model / pending-threads / affect. Keeps the
+        current conversation + canonical history + config + keys."""
+        body = await _json_body(request)
+        if (body.get("confirm") or "").strip().upper() != "CLEAR MEMORIES":
+            return JSONResponse({"error": "confirmation required: "
+                                 'POST {"confirm": "CLEAR MEMORIES"}'}, status_code=400)
+        result = executor.wipe_data("memories")
+        await _broadcast_state()
+        return JSONResponse({"ok": True, **result, "store_counts": _mem_counts()})
+
+    async def api_data_clear_all(request: Request):
+        """CLEAR ALL STORED ELIANA DATA — the strongest option. Deletes every
+        durable conversational artifact: canonical history, memories, user
+        model, relationship / self model, narrative, pending threads, session
+        capsules, affect, thinking state. Also clears the live session. Needs a
+        deliberate DOUBLE confirmation. Never touches prompts / config / keys /
+        unrelated settings."""
+        body = await _json_body(request)
+        c1 = (body.get("confirm") or "").strip().upper()
+        c2 = (body.get("confirm2") or "").strip().upper()
+        if c1 != "DELETE EVERYTHING" or c2 != "I AM SURE":
+            return JSONResponse({"error": "double confirmation required: "
+                                 'POST {"confirm": "DELETE EVERYTHING", "confirm2": "I AM SURE"}'},
+                                status_code=400)
+        result = executor.wipe_data("all", state)
+        _reset_ui_transient()
+        _set_phase("idle", source=None, route=None, streaming=False, last_turn_id=None)
+        await _broadcast_state()
+        return JSONResponse({"ok": True, **result, "store_counts": _mem_counts(),
+                             "new_session": state.session_id})
+
     async def ws_endpoint(ws: WebSocket):
         await ws.accept()
         HUB.add(ws)
@@ -1176,6 +1285,10 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         Route("/api/voice/backend", api_voice_backend),
         Route("/api/voice/hume/token", api_voice_hume_token, methods=["POST"]),
         Route("/api/voice/interruption", api_voice_interruption, methods=["POST"]),
+        Route("/api/session/new", api_session_new, methods=["POST"]),
+        Route("/api/session/clear", api_session_clear, methods=["POST"]),
+        Route("/api/data/clear-memories", api_data_clear_memories, methods=["POST"]),
+        Route("/api/data/clear-all", api_data_clear_all, methods=["POST"]),
         WebSocketRoute("/ws", ws_endpoint),
     ]
 
