@@ -264,6 +264,20 @@ async def main():
           H.ConversationHistory().turns == [] and M.load_memories() == []
           and M.latest_session_capsule() is None)
 
+    # ═══ legacy contaminated data: rows with NO session_id load as the current
+    #     working session and CLEAR fully (file too), not archived forever ═══
+    H._HISTORY_PATH.write_text(
+        "".join(json.dumps({"id": f"leg{i}", "role": "user" if i % 2 == 0 else "assistant",
+                            "text": f"legacy contaminated line {i}", "status": "final"}) + "\n"
+                for i in range(6)), encoding="utf-8")
+    legacy_hist = H.ConversationHistory()
+    check("legacy: rows with no session_id load as the working history",
+          len(legacy_hist.turns) == 6)
+    legacy_hist.clear_current_session()
+    check("legacy: clear_current_session empties the working history", len(legacy_hist.turns) == 0)
+    check("legacy: clear_current_session drops the legacy rows from the file too",
+          H.ConversationHistory().turns == [], H.ConversationHistory().turns)
+
     print()
     print("ALL PASS" if not _fails else f"{_fails} FAILURE(S)")
 

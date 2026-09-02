@@ -299,18 +299,25 @@ class ConversationHistory:
             if last_sid is not None and sid != last_sid:
                 continue        # an older, frozen session — archived, not loaded
             try:
-                self.turns.append(CanonicalTurn.from_dict(d))
+                t = CanonicalTurn.from_dict(d)
             except (TypeError, KeyError):
                 continue
+            # legacy rows (no session_id) belong to the session we just
+            # resolved — stamp them so _rewrite / clear treat them as current.
+            self._stamp(t)
+            self.turns.append(t)
 
     def _stamp(self, turn: CanonicalTurn) -> CanonicalTurn:
         turn.meta = dict(turn.meta or {})
-        turn.meta.setdefault("session_id", self.session_id)
+        turn.meta["session_id"] = turn.meta.get("session_id") or self.session_id
         return turn
 
     def _archived_rows(self) -> list[dict]:
-        """Rows in the file belonging to OTHER (frozen) sessions — preserved
-        verbatim across a _rewrite of the current session."""
+        """Rows in the file belonging to OTHER (frozen, NAMED) sessions —
+        preserved verbatim across a _rewrite / clear of the current session. A
+        row with NO session_id is legacy data that belongs to the CURRENT
+        working session (see _load), so it is NOT archived — it clears with the
+        current session."""
         if not self.path.exists():
             return []
         out = []
@@ -324,7 +331,8 @@ class ConversationHistory:
                         d = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    if (d.get("meta") or {}).get("session_id") != self.session_id:
+                    sid = (d.get("meta") or {}).get("session_id")
+                    if sid and sid != self.session_id:
                         out.append(d)
         except OSError:
             pass
