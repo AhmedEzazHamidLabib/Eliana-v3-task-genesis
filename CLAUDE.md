@@ -78,6 +78,88 @@ crash fallback and must never be deleted. See "Avatar Animation Phase" below.
 
 ## Current Work / Status
 
+### Done — conversational evaluator upgrade: evidence hierarchy (2026-09-02)
+
+**`eliana_evaluator.py` only. The JSON output schema, all six memory-maintenance
+responsibilities' stores, the affect mechanics (`eliana_affect`), and the
+Thinking / Task evaluators are UNCHANGED. Branch `evaluator-upgrade`.**
+
+- **History window** — was an implicit `history[-5:-1]` (4 previous exchanges).
+  Now an explicit constant `eliana_evaluator.CONV_EVAL_HISTORY_EXCHANGES`
+  (`ELIANA_EVAL_HISTORY_EXCHANGES` env), **default 6**. The just-completed turn
+  is still supplied separately as CURRENT USER MESSAGE / ELIANA'S RESPONSE.
+  Deliberately NOT larger — 6 recent exchanges + retrieved long-term context is
+  enough; the fix is reasoning, not history volume. Thinking / Task keep their
+  own smaller windows (unrelated).
+- **Main failure fixed — circular relationship-model reinforcement.** Live
+  failure: repeated abrasive insults (`"fucking useless bot lol"`) were graded
+  as playful testing with high amusement / near-zero irritation, partly because
+  a stored relationship note already said *"the user tests Eliana"*. The
+  rewrite makes a stored belief a **PRIOR, never evidence that re-validates
+  itself**:
+  - **Responsibility 7.A EVIDENCE HIERARCHY** — five tiers: (1) the current
+    message + response, (2) the immediately preceding local conversation, (3)
+    directly established facts / explicit norms, (4) the retrieved user +
+    relationship models as **fallible priors**, (5) previous evaluator feedback
+    as the **weakest source** — and explicitly NOT evidence about the user's
+    intent / personality / relationship (only a check on whether Eliana fixed a
+    prior behavioural problem). Named **NO CIRCULAR REINFORCEMENT** rule with
+    the exact "the model says X → so this is X → so this confirms X" pattern
+    spelled out and forbidden.
+  - `_build_evaluator_input` relabels the input into `TIER 1-2 · DIRECT
+    EVIDENCE` / `TIER 3-4 · PRIORS (fallible)` / `TIER 5 · WEAKEST SOURCE`, each
+    prior marked "never re-confirm itself".
+  - the **shared** memory-maintenance block (user model + relationship) gets the
+    same rule: an existing entry strengthens ONLY on fresh independent evidence
+    from the current interaction; a single ambiguous exchange almost never mints
+    a stable pattern; do not store `"the user's insults are playful testing"`
+    unless actually established.
+- **Responsibility 7 reorganised** (was ~15 flat, locally repetitive rules)
+  into **A evidence hierarchy · B interaction interpretation · C Eliana
+  response · D affect · E durable cognition · F scoring**. Every prior concept
+  preserved (relational intelligence, epistemic precision, autonomy, pride,
+  intelligent defense, expressive force, humor, empathy accuracy, grounding,
+  continuity, causal grounding, naturalness, affect separation). New /
+  strengthened:
+  - **B: separate FOUR things** — surface act / likely intent / user affect /
+    Eliana affect. They may disagree: testing intent + abrasive language
+    co-occur; `"lol"` is weak evidence and does not neutralise several insults;
+    under uncertainty prefer *"abrasive surface; testing intent plausible"* over
+    *"playful testing"*; omit unsupported affect dimensions.
+  - **C: STALE MOTIF** — detect repeated-bit continuation, canned
+    internet-sassy cadence, compulsive comeback reflex, wit that stopped
+    responding to new information (the `hypothesis → prosecution → allegation →
+    your honor` example); performed vs expressed personality; target is
+    **SELF-DIRECTED** behaviour, not max aggression or max agreeableness.
+    AUTONOMY ≠ reflexive disagreement; PRIDE ≠ a comeback to every insult.
+  - **D: honest affect, not for the avatar.** Mixed Eliana affect
+    (amusement + irritation + pride at once) is normal; intellectually
+    recognising a test does not imply neutrality; do NOT manufacture irritation
+    just because an insult occurred; USER estimate conservative + current-words-
+    primary; relationship history contextualises, never overrides.
+  - **F: explicit calibration bands** — 0.50 ordinary … >0.95 rare;
+    `response_quality` = "did it work for THIS moment" not "was there a good
+    line"; `agi` = "did a self-directed person make a context-sensitive
+    judgment" not "did she resist the user"; `social_signal` heavily weighs
+    surface-vs-inferred-intent; a clever comeback can score mediocre `agi` if
+    repetitive / canned / ungrounded.
+- **Tests** — `test_evaluator_reasoning.py`: Part 1 (55 structural checks, no
+  API) + Part 2 (10 real-evaluator scenarios, gated on `OPENAI_API_KEY`,
+  asserting the reasoning distinction not hardcoded values). Live Part 2 result:
+  the transcript case → mixed user `amusement 0.42 + irritation 0.28`, no
+  "playful testing" pattern minted; relationship-prior-vs-hostile → prior does
+  not override; prior-evaluator-"playful"-vs-hostile → not inherited (`anger
+  0.72`); stale courtroom motif → `humor 0.24` + failure flagged; legit
+  correction → `agi 0.84 / phi 0.96` (no sycophancy penalty); genuine running
+  joke → `social_signal 0.95` (history correctly helps). Regression:
+  `test_evaluator_model`, `test_affect`, `test_consolidation`,
+  `test_deterministic`, `test_canonical_history`, `test_session_integrity`,
+  `test_voicefix`, `test_clm_parse`, `test_turn_taking`, `test_ui`,
+  `test_thinking_escalation`, `test_aec*` — all pass. `test_personhood.py`
+  evaluator asserts all pass (its one generation-side failure — scenario G, "Ship
+  of Theseus is a…" phrasing — is a pre-existing generation flake, ~1-in-4, not
+  in the evaluator path; re-rolls confirmed).
+
 ### Done — session integrity + session-memory lifecycle (2026-09-02)
 
 **Branch `session-integrity` off `voicefix` (so it carries the voicefix fixes).
@@ -2926,6 +3008,24 @@ Things future sessions should not casually change without a real reason:
   score ALONE must never add or change a `self_model.jsonl` entry — that needs
   evidence from Eliana's own expressed judgment. A stable well-established
   hypothesis (any store) resists one isolated contradiction.
+- **The conversational evaluator judges by an EVIDENCE HIERARCHY, and a stored
+  belief is never its own evidence.** Order: (1) current message + response,
+  (2) local conversation, (3) established facts / explicit norms, (4) user +
+  relationship models as fallible priors, (5) previous evaluator feedback
+  (weakest — NOT evidence about the user, only a check on whether Eliana fixed a
+  prior problem). Current direct evidence can override a prior. NO CIRCULAR
+  REINFORCEMENT: never let "the model says the user tests Eliana" become the
+  reason "this exchange is a test" become the reason "this confirms the
+  pattern". A user/relationship entry strengthens ONLY on fresh independent
+  evidence from the current interaction. The evaluator separates FOUR things —
+  surface act / likely intent / user affect / Eliana affect — which may
+  disagree (deliberate testing can use genuinely abrasive language; `"lol"` does
+  not neutralise insults; mixed Eliana affect is normal). Scoring uses explicit
+  bands (0.50 ordinary … >0.95 rare); a repeated clever bit / canned sassy
+  cadence scores LOW; `agi` ≠ resisting the user, `response_quality` ≠ "had a
+  good line". History window = `CONV_EVAL_HISTORY_EXCHANGES` (default 6). See
+  responsibility 7.A-F in `eliana_evaluator.EVALUATOR_PROMPT`; JSON schema and
+  affect mechanics unchanged.
 - **The V-Model web interface (`eliana_ui.py` + `ui/`) is a read-only VIEW, not
   an engine.** It adds NO cognition, NO LLM call, NO memory/evaluator/prompt
   changes. Text and browser-voice turns BOTH go through
