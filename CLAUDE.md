@@ -155,10 +155,13 @@ Thinking / Task evaluators are UNCHANGED. Branch `evaluator-upgrade`.**
   `test_evaluator_model`, `test_affect`, `test_consolidation`,
   `test_deterministic`, `test_canonical_history`, `test_session_integrity`,
   `test_voicefix`, `test_clm_parse`, `test_turn_taking`, `test_ui`,
-  `test_thinking_escalation`, `test_aec*` — all pass. `test_personhood.py`
-  evaluator asserts all pass (its one generation-side failure — scenario G, "Ship
-  of Theseus is a…" phrasing — is a pre-existing generation flake, ~1-in-4, not
-  in the evaluator path; re-rolls confirmed).
+  `test_thinking_escalation`, `test_aec*` — all pass. `test_personhood_sharp.py`
+  (real Terra + real evaluator, L–W + evaluator-consistency) — **ALL PASS**,
+  incl. scenario S: a generic "sassy AI" comeback scored `response_quality 0.34
+  / agi 0.48 / humor 0.22` vs a grounded one at `0.82 / 0.86 / 0.72`.
+  `test_personhood.py` evaluator asserts all pass (its one generation-side
+  failure — scenario G, "Ship of Theseus is a…" phrasing — is a pre-existing
+  generation flake, ~1-in-4, not in the evaluator path; re-rolls confirmed).
 
 ### Done — session integrity + session-memory lifecycle (2026-09-02)
 
