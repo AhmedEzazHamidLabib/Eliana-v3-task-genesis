@@ -31,6 +31,12 @@
   const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x == null ? 0 : x));
   const lerp = (a, b, t) => a + (b - a) * t;
   const approach = (cur, to, tau, dt) => (tau <= 0 ? to : lerp(cur, to, 1 - Math.exp(-dt / tau)));
+  // 3-term incommensurate-frequency sum, ≈ [-1,1] — cheap value-noise so the
+  // idle drift never visibly loops (A1). f sets the base rate; p are phases.
+  const noise3 = (t, f, p) =>
+      Math.sin(t * f + p[0]) * 0.5
+    + Math.sin(t * f * 0.37 + p[1]) * 0.32
+    + Math.sin(t * f * 0.211 + p[2]) * 0.18;
   const SVGNS = "http://www.w3.org/2000/svg";
 
   // ── expression base poses ──────────────────────────────────────────────
@@ -58,6 +64,19 @@
   };
   const baseFor = (n) => EXPR[n] || EXPR.neutral;
 
+  // ── per-phase posture signature (A2) ── whole-figure only, eased on a phase
+  // change so it never snaps. tx: + leans toward the side she attends to
+  // (matches the listening/speaking gaze bias); - turns away/inward.
+  // ty: + = settle down at rest · - = lift/lean toward the user.
+  // roll: small tilt. breathRate/settleMul/amp scale the A1 motion by state.
+  const PH = {
+    idle:      { tx:  0.00, ty:  0.03, roll:  0.00, breathRate: 1.00, settleMul: 1.10, amp: 1.00 },
+    listening: { tx:  0.14, ty: -0.10, roll:  0.05, breathRate: 1.06, settleMul: 0.70, amp: 1.14 },
+    thinking:  { tx: -0.12, ty:  0.07, roll: -0.05, breathRate: 1.00, settleMul: 2.30, amp: 0.50 },
+    speaking:  { tx:  0.04, ty: -0.05, roll:  0.02, breathRate: 1.05, settleMul: 0.85, amp: 1.22 },
+  };
+  const phFor = (n) => PH[n] || PH.idle;
+
   // ── AvatarController — the renderer-independent behavioural layer ────────
   class AvatarController {
     constructor(renderer) {
@@ -75,6 +94,13 @@
       this.blink = 0; this.nextBlink = 1.5 + Math.random() * 3;
       this.gaze = { x: 0, y: 0, tx: 0, ty: 0, nextShift: 0 };
       this.headBob = 0;
+      // postural "settle" (A1, cadence raised in A3) — a transient weight-shift
+      // every ~8–24s (× per-phase settleMul): the target (tx/ty/tr) jumps then
+      // decays to 0 while the value (x/y/r) eases toward it → a smooth ~5–7s
+      // bump rather than a step.
+      this.settle = { x: 0, y: 0, r: 0, tx: 0, ty: 0, tr: 0, next: 5 + Math.random() * 7 };
+      // smoothed per-phase posture (A2) — eased toward PH[phase] every frame
+      this.php = { ...PH.idle };
       this.pose = null;
     }
     setRenderer(r) { this.renderer = r; }
@@ -103,8 +129,39 @@
       s.phase = t.phase;
       this.audioSm = approach(this.audioSm, this.audio, 0.05, dt);
 
+      // ── per-phase posture (A2) ── ease the whole PH signature so a phase
+      // change reads as a move into a posture, not a jump.
+      const wantPh = phFor(s.phase);
+      for (const k in this.php)
+        this.php[k] = approach(this.php[k], wantPh[k], rm ? 0.2 : 0.7, dt);
+      const php = this.php;
+
       const dyn = s.dyn, energy = dyn.energy;
-      const motionScale = rm ? 0.12 : lerp(0.55, 1.35, energy) * lerp(1, 0.5, dyn.tension);
+      let motionScale = rm ? 0.12 : lerp(0.55, 1.35, energy) * lerp(1, 0.5, dyn.tension);
+      if (!rm) motionScale *= php.amp;
+
+      // ── postural settle (A1) ── an occasional slow weight-shift — the cue
+      // that most reads as a living person rather than a loop.
+      if (rm) {
+        this.settle.x = this.settle.y = this.settle.r = 0;
+        this.settle.tx = this.settle.ty = this.settle.tr = 0;
+      } else {
+        this.settle.next -= dt;
+        if (this.settle.next <= 0) {
+          const reach = lerp(0.55, 1.25, energy) * lerp(1, 0.55, dyn.tension) * php.amp;
+          this.settle.tx = (Math.random() * 2 - 1) * 0.64 * reach;
+          this.settle.ty = (Math.random() * 2 - 1) * 0.40 * reach;
+          this.settle.tr = (Math.random() * 2 - 1) * 0.50 * reach;
+          // cadence: alert states shift more often, thinking holds a pose
+          this.settle.next = lerp(17, 8.5, energy) * (0.7 + Math.random() * 0.9) * php.settleMul;
+        }
+        this.settle.tx = approach(this.settle.tx, 0, 3.5, dt);
+        this.settle.ty = approach(this.settle.ty, 0, 3.5, dt);
+        this.settle.tr = approach(this.settle.tr, 0, 3.5, dt);
+      }
+      this.settle.x = approach(this.settle.x, this.settle.tx, 0.9, dt);
+      this.settle.y = approach(this.settle.y, this.settle.ty, 0.9, dt);
+      this.settle.r = approach(this.settle.r, this.settle.tr, 1.1, dt);
 
       // blink — natural, randomised, kept even under reduced motion
       this.nextBlink -= dt;
@@ -137,10 +194,18 @@
         ? Math.sin(this.t * 5.2) * 0.09 * (0.4 + this.audioSm) * lerp(0.6, 1.15, dyn.playfulness) : 0;
       this.headBob = approach(this.headBob, bobT, 0.08, dt);
 
-      const breath = rm ? 0.5 : Math.sin(this.t * (s.phase === "thinking" ? 0.85 : 1.3)) * 0.5 + 0.5;
-      const sway = rm ? 0 : Math.sin(this.t * 0.55) * 0.02 * motionScale
-                          + Math.sin(this.t * 0.22 + 1.7) * 0.013 * motionScale;
-      const microNod = rm ? 0 : Math.sin(this.t * 0.85 + 0.5) * 0.014 * motionScale;
+      // ── layered breathing (A1) ── a slow primary + a small faster chest
+      // component, under a very-slow envelope so the DEPTH of breath itself
+      // drifts. Peak deviation still ±0.5 (unchanged); typical is shallower.
+      // rate rises a little with arousal (calmer = slower breath), A3
+      const bRate = (s.phase === "thinking" ? 0.85 : 1.30) * php.breathRate * lerp(0.90, 1.20, energy);
+      const bEnv = 0.80 + 0.20 * Math.sin(this.t * 0.19 + 0.6);   // ~0.03 Hz depth drift
+      const breath = rm ? 0.5 : 0.5 + bEnv * (
+          Math.sin(this.t * bRate) * 0.44
+        + Math.sin(this.t * bRate * 2.7 + 1.1) * 0.06);
+      // ── non-repeating idle drift (A1) ── 3-term incommensurate noise ──
+      const sway = rm ? 0 : noise3(this.t, 0.55, [0, 1.7, 4.1]) * 0.044 * motionScale;
+      const microNod = rm ? 0 : noise3(this.t, 0.63, [0.5, 2.9, 5.3]) * 0.022 * motionScale;
 
       const b = this.exprBase;
       const inten = 0.35 + 0.65 * s.intensity;
@@ -161,9 +226,12 @@
                           + (s.phase === "listening" ? 0.05 : 0)
                           + (s.phase === "thinking" ? -0.04 : 0), -1, 1),
         headRoll:  clamp(b.tiltBias * inten * lerp(0.5, 1.25, dyn.playfulness)
-                          + Math.sin(this.t * 0.5) * 0.02 * motionScale, -1, 1),
-        headTx:    clamp(this.gaze.x * 0.20 + sway * 1.4, -1, 1),
-        headTy:    clamp((breath - 0.5) * 0.5 + this.headBob * 0.7 - dyn.vulnerability * 0.06, -1, 1),
+                          + Math.sin(this.t * 0.5) * 0.02 * motionScale
+                          + this.settle.r * 0.8 + php.roll, -1, 1),
+        headTx:    clamp(this.gaze.x * 0.20 + sway * 1.4 + this.settle.x * 1.1
+                          + php.tx * 0.9, -1, 1),
+        headTy:    clamp((breath - 0.5) * 0.5 + this.headBob * 0.7 - dyn.vulnerability * 0.06
+                          + this.settle.y * 0.8 + php.ty * 0.8, -1, 1),
         gazeX: this.gaze.x, gazeY: this.gaze.y,
         eyeOpen: eyeOpenBase * (1 - this.blink),
         eyeOpenL: eyeOpenBase * (1 - this.blink),
@@ -179,9 +247,22 @@
         breath, sway,
         audioLevel: this.audioSm,
         shoulder: clamp(0.5 + conf * 0.16 - dyn.vulnerability * 0.14 + (breath - 0.5) * 0.1),
-        rim: clamp(0.35 + energy * 0.35 + (s.phase === "speaking" ? this.audioSm * 0.3 : 0)
-                   + (s.phase === "listening" ? 0.12 : 0)),
-        shade: clamp(0.12 + tension * 0.5 + dyn.vulnerability * 0.15),
+        // ── cinematic light intent (A4) — renderer-independent; the flat
+        // renderer maps these to the .ap-rim / .ap-shade / .ap-cool overlays,
+        // a rig could map them to real key/fill lights. Warm key opens on
+        // LISTENING + swells with breath; cools + dims on THINKING; tracks
+        // speaking energy on SPEAKING.
+        rim: clamp(0.34 + energy * 0.34 + warmth * 0.08
+                   + (breath - 0.5) * 0.10
+                   + (s.phase === "speaking" ? this.audioSm * 0.32 : 0)
+                   + (s.phase === "listening" ? 0.14 : 0)
+                   - (s.phase === "thinking" ? 0.10 : 0)),
+        shade: clamp(0.12 + tension * 0.48 + dyn.vulnerability * 0.15
+                     + (s.phase === "thinking" ? 0.10 : 0)
+                     - (breath - 0.5) * 0.06),
+        coolLight: clamp((s.phase === "thinking" ? 0.55 : 0)
+                         + (1 - energy) * 0.12 + tension * 0.10
+                         - warmth * 0.15 - (s.phase === "speaking" ? 0.20 : 0)),
         warmthGlow: warmth,
         energy, tension, phase: s.phase, reducedMotion: rm,
       };
@@ -567,7 +648,7 @@
       this.rm = false;
       this.mount = null; this.root = null; this.el = null;
       this._m = { tx: 0, ty: 0, roll: 0, scale: 1, breath: 0.5,
-                  rim: 0.4, shade: 0.14, energy: 0.35 };
+                  rim: 0.4, shade: 0.14, energy: 0.35, warm: 0.5, cool: 0 };
     }
     async init(mountEl) {
       this.mount = mountEl;
@@ -604,17 +685,22 @@
 
       // renderer-level LIGHT overlays — these sit ABOVE the artwork and only
       // modulate perceived lighting/depth; they never alter the PNG itself.
+      //   .ap-rim   warm upper-left key light (screen blend)
+      //   .ap-shade shadow-side depth / cool fill (normal blend)
+      //   .ap-cool  soft cool wash for THINKING introspection (soft-light) [A4]
       const rim = document.createElement("div"); rim.className = "ap-rim";
       const shade = document.createElement("div"); shade.className = "ap-shade";
+      const cool = document.createElement("div"); cool.className = "ap-cool";
 
-      root.append(fig, rim, shade);
+      root.append(fig, shade, cool, rim);   // rim on top so the key reads
       mountEl.appendChild(root);
-      this.root = root; this.el = fig; this.rimEl = rim; this.shadeEl = shade;
+      this.root = root; this.el = fig;
+      this.rimEl = rim; this.shadeEl = shade; this.coolEl = cool;
     }
     setReducedMotion(b) { this.rm = !!b; }
     destroy() {
       if (this.root && this.root.parentNode) this.root.parentNode.removeChild(this.root);
-      this.root = this.el = this.rimEl = this.shadeEl = null;
+      this.root = this.el = this.rimEl = this.shadeEl = this.coolEl = null;
     }
     frame(p) {
       if (!this.el) return;
@@ -623,38 +709,73 @@
       const energy = p.energy == null ? 0.35 : p.energy;
       const phase = p.phase || "idle";
 
-      // whole-figure translation only — a few px of parallax from head motion +
-      // gaze, plus breathing lift. Never enough to reveal a hard PNG edge.
-      const amp = k * lerp(0.7, 1.25, clamp(energy));
-      m.tx     = ez(m.tx,    (p.headTx * 5.5 + (p.gazeX || 0) * 2.4) * amp, 0.05);
-      m.ty     = ez(m.ty,    (p.headTy * 4.5 - (p.breath - 0.5) * 3.0) * amp, 0.05);
-      m.roll   = ez(m.roll,  (p.headRoll || 0) * 0.9 * amp, 0.04);
+      // whole-figure translation only (A3 — amplitudes raised from the
+      // perception floor to clearly readable; affect-energy band widened so
+      // calm vs animated reads). The .ap-figure bleed inset (-4%/-7% ≈ 30px)
+      // absorbs this with room to spare; a hard PNG edge is never revealed.
+      const amp = k * lerp(0.50, 1.80, clamp(energy));
+      m.tx     = ez(m.tx,    (p.headTx * 9.0 + (p.gazeX || 0) * 4.0) * amp, 0.055);
+      m.ty     = ez(m.ty,    (p.headTy * 7.0 - (p.breath - 0.5) * 9.0) * amp, 0.06);
+      m.roll   = ez(m.roll,  (p.headRoll || 0) * 1.7 * amp, 0.045);
       m.breath = ez(m.breath, p.breath == null ? 0.5 : p.breath, 0.07);
       m.energy = ez(m.energy, clamp(energy), 0.04);
       m.rim    = ez(m.rim,   p.rim == null ? 0.4 : p.rim, 0.05);
       m.shade  = ez(m.shade, p.shade == null ? 0.14 : p.shade, 0.05);
+      m.warm   = ez(m.warm,  p.warmthGlow == null ? 0.5 : p.warmthGlow, 0.03);
+      m.cool   = ez(m.cool,  p.coolLight == null ? 0 : p.coolLight, 0.035);
 
-      // per-phase "presence" scale — attentive lean-in when listening, a hair
-      // smaller / settled when thinking, gentle life when speaking.
-      const phaseScale = phase === "listening" ? 1.014
-                       : phase === "thinking"  ? 0.996
-                       : phase === "speaking"  ? 1.005 : 1.0;
-      const breatheAmp = this.rm ? 0.0012 : 0.006;
+      // per-phase "presence" scale + its own settle time (A2) — snaps to
+      // attention when listening, sinks back slowly into thinking, gentle life
+      // when speaking. Spread widened from ±0.6% to ±1.0% so the four states
+      // read distinctly; still well within the .ap-figure bleed inset.
+      const psRaw      = phase === "listening" ? 1.020
+                       : phase === "thinking"  ? 0.990
+                       : phase === "speaking"  ? 1.008 : 1.000;
+      // reduced motion: keep a faint state-scale for legibility, not the full ±1%
+      const phaseScale = this.rm ? 1 + (psRaw - 1) * 0.4 : psRaw;
+      const scaleTau   = phase === "listening" ? 0.090
+                       : phase === "thinking"  ? 0.022
+                       : phase === "speaking"  ? 0.055 : 0.032;
+      const breatheAmp = this.rm ? 0.0018 : 0.011;   // A3: chest rise now reads
       const target = phaseScale * (1 + (m.breath - 0.5) * breatheAmp);
-      m.scale = ez(m.scale, target, 0.045);
+      m.scale = ez(m.scale, target, this.rm ? 0.02 : scaleTau);
 
       this.el.style.transform =
         `translate3d(${m.tx.toFixed(2)}px, ${m.ty.toFixed(2)}px, 0)`
-        + ` rotate(${(m.roll * 0.5).toFixed(3)}deg)`
+        + ` rotate(${(m.roll * 0.7).toFixed(3)}deg)`
         + ` scale(${m.scale.toFixed(4)})`;
 
-      // restrained warm key-light from upper-left; brighter while speaking/
-      // listening, dimmer while idle/thinking. Kept well below "glowing".
-      const rimO = 0.045 + m.rim * 0.11
-                   + (phase === "speaking" ? (p.audioLevel || 0) * 0.05 : 0);
-      this.rimEl.style.opacity = clamp(rimO, 0, 0.22).toFixed(3);
-      // shadow-side depth — deepens with guardedness/tension.
-      this.shadeEl.style.opacity = clamp(0.10 + m.shade * 0.24, 0, 0.42).toFixed(3);
+      // ── cinematic light choreography (A4) ── the key light + shadow are
+      // no longer near-static: the warm key breathes with her, opens on
+      // LISTENING, tracks voice energy on SPEAKING, and cools + recedes into a
+      // soft introspective wash on THINKING. Overlays only — never the pixels.
+      const par = this.rm ? 0 : 1;
+      const bSwell = this.rm ? 0 : (m.breath - 0.5);   // -0.5..0.5, 0 under rm
+      // restrained counter-parallax (A3) + a breath-linked swell of the light
+      // pool (A4): the key expands a hair as she inhales.
+      this.rimEl.style.transform =
+        `translate3d(${(-m.tx * 0.22 * par).toFixed(2)}px, ${(-m.ty * 0.16 * par).toFixed(2)}px, 0)`
+        + ` scale(${(1 + bSwell * 0.03).toFixed(4)})`;
+      this.shadeEl.style.transform =
+        `translate3d(${(m.tx * 0.12 * par).toFixed(2)}px, ${(m.ty * 0.09 * par).toFixed(2)}px, 0)`;
+      this.coolEl.style.transform =
+        `translate3d(${(-m.tx * 0.10 * par).toFixed(2)}px, ${(m.ty * 0.06 * par).toFixed(2)}px, 0)`;
+
+      // warm key opacity — base + intent + a live breath shimmer + speaking energy.
+      const rimO = 0.04 + m.rim * 0.13 + bSwell * 0.018
+                   + (phase === "speaking" ? (p.audioLevel || 0) * 0.06 : 0);
+      this.rimEl.style.opacity = clamp(rimO, 0, 0.24).toFixed(3);
+      // warm/cool cast on the key: warmer + a touch more saturated when she is
+      // warm / speaking; paler and cooler (hue toward silver) on THINKING.
+      this.rimEl.style.filter =
+        `saturate(${(1 + (m.warm - 0.5) * 0.5 - m.cool * 0.35).toFixed(3)}) `
+        + `hue-rotate(${(-m.cool * 10).toFixed(1)}deg) `
+        + `brightness(${(1 + (m.warm - 0.5) * 0.12 - m.cool * 0.10).toFixed(3)})`;
+
+      // shadow-side depth — deepens with guardedness/tension + THINKING.
+      this.shadeEl.style.opacity = clamp(0.09 + m.shade * 0.26, 0, 0.44).toFixed(3);
+      // cool introspective wash — essentially only present on THINKING / low energy.
+      this.coolEl.style.opacity = clamp(m.cool * 0.17, 0, 0.17).toFixed(3);
     }
   }
 

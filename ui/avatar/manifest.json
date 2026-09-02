@@ -25,12 +25,13 @@
     "browRaise", "browFurrow", "browAsym",
     "mouthOpen", "mouthCurve", "mouthAsym",
     "lidTension", "shoulder",
-    "rim", "shade", "warmthGlow",
+    "rim", "shade", "warmthGlow", "coolLight",
     "energy (arousal)", "tension", "reducedMotion"
   ],
   "params_used_by_flat_renderer": [
     "phase", "headTx", "headTy", "headRoll", "gazeX",
-    "breath", "energy", "audioLevel", "rim", "shade", "reducedMotion"
+    "breath", "energy", "audioLevel",
+    "rim", "shade", "warmthGlow", "coolLight", "reducedMotion"
   ],
   "params_ignored_by_flat_renderer": [
     "expression / expression_intensity (no facial geometry to move)",

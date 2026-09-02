@@ -98,24 +98,35 @@ button,textarea,input{font-family:inherit;color:inherit}
   animation:ap-fade .55s var(--ease);             /* no fill-mode: a throttled tab still ends up opaque */
 }
 @keyframes ap-fade{from{opacity:0}to{opacity:1}}
-/* warm gold key light from the upper-left — additive, restrained, pose-driven */
+/* warm gold key light from the upper-left. opacity + a warm/cool `filter` cast +
+   a breath-linked scale + counter-parallax are ALL set per frame by
+   ImagePortraitRenderer and smoothed there (eased `m.*`); no CSS transition, so
+   nothing double-eases or lags behind the JS (same rule as .ap-figure). */
 .ap-rim{
-  position:absolute;inset:0;pointer-events:none;mix-blend-mode:screen;opacity:.09;
+  position:absolute;inset:-2%;pointer-events:none;mix-blend-mode:screen;opacity:.09;
   background:radial-gradient(58% 46% at 24% 26%,
     rgba(244,220,160,.55) 0%, rgba(201,162,75,.20) 42%, transparent 72%);
-  transition:opacity .6s var(--ease);
+  transform-origin:26% 26%;will-change:opacity,transform,filter;
 }
 /* shadow-side depth / cool fill — normal blend, low opacity, pose-driven */
 .ap-shade{
-  position:absolute;inset:0;pointer-events:none;opacity:.16;
+  position:absolute;inset:-2%;pointer-events:none;opacity:.16;
   background:
     radial-gradient(66% 60% at 78% 60%, rgba(4,6,12,.55) 0%, transparent 62%),
     linear-gradient(90deg, transparent 46%, rgba(4,5,10,.5) 100%);
-  transition:opacity .6s var(--ease);
+  will-change:opacity,transform;
 }
-@media (prefers-reduced-motion: reduce){
-  .ap-figure,.ap-rim,.ap-shade{transition-duration:.01s}
+/* soft cool introspective wash — essentially only visible during THINKING (A4).
+   soft-light so it desaturates + cools the midtones without crushing them. */
+.ap-cool{
+  position:absolute;inset:-2%;pointer-events:none;mix-blend-mode:soft-light;opacity:0;
+  background:radial-gradient(72% 62% at 34% 20%,
+    rgba(150,172,212,.55) 0%, rgba(96,116,156,.20) 46%, transparent 76%);
+  will-change:opacity,transform;
 }
+/* the global prefers-reduced-motion rule (top of file) already damps every
+   animation/transition; ImagePortraitRenderer additionally zeroes the
+   breath-swell + parallax on these overlays when reduced motion is set. */
 .stage-vignette{
   position:absolute;inset:0;pointer-events:none;z-index:2;
   background:
