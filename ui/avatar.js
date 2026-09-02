@@ -64,6 +64,19 @@
   };
   const baseFor = (n) => EXPR[n] || EXPR.neutral;
 
+  // ── per-phase posture signature (A2) ── whole-figure only, eased on a phase
+  // change so it never snaps. tx: + leans toward the side she attends to
+  // (matches the listening/speaking gaze bias); - turns away/inward.
+  // ty: + = settle down at rest · - = lift/lean toward the user.
+  // roll: small tilt. breathRate/settleMul/amp scale the A1 motion by state.
+  const PH = {
+    idle:      { tx:  0.00, ty:  0.03, roll:  0.00, breathRate: 1.00, settleMul: 1.20, amp: 0.90 },
+    listening: { tx:  0.14, ty: -0.10, roll:  0.05, breathRate: 1.06, settleMul: 0.70, amp: 1.06 },
+    thinking:  { tx: -0.12, ty:  0.07, roll: -0.05, breathRate: 1.00, settleMul: 2.30, amp: 0.55 },
+    speaking:  { tx:  0.04, ty: -0.05, roll:  0.02, breathRate: 1.05, settleMul: 0.85, amp: 1.14 },
+  };
+  const phFor = (n) => PH[n] || PH.idle;
+
   // ── AvatarController — the renderer-independent behavioural layer ────────
   class AvatarController {
     constructor(renderer) {
@@ -85,6 +98,8 @@
       // the target (tx/ty/tr) jumps then decays to 0 while the value (x/y/r)
       // eases toward it, giving a smooth ~5–7s bump rather than a step.
       this.settle = { x: 0, y: 0, r: 0, tx: 0, ty: 0, tr: 0, next: 7 + Math.random() * 9 };
+      // smoothed per-phase posture (A2) — eased toward PH[phase] every frame
+      this.php = { ...PH.idle };
       this.pose = null;
     }
     setRenderer(r) { this.renderer = r; }
@@ -113,8 +128,16 @@
       s.phase = t.phase;
       this.audioSm = approach(this.audioSm, this.audio, 0.05, dt);
 
+      // ── per-phase posture (A2) ── ease the whole PH signature so a phase
+      // change reads as a move into a posture, not a jump.
+      const wantPh = phFor(s.phase);
+      for (const k in this.php)
+        this.php[k] = approach(this.php[k], wantPh[k], rm ? 0.2 : 0.7, dt);
+      const php = this.php;
+
       const dyn = s.dyn, energy = dyn.energy;
-      const motionScale = rm ? 0.12 : lerp(0.55, 1.35, energy) * lerp(1, 0.5, dyn.tension);
+      let motionScale = rm ? 0.12 : lerp(0.55, 1.35, energy) * lerp(1, 0.5, dyn.tension);
+      if (!rm) motionScale *= php.amp;
 
       // ── postural settle (A1) ── an occasional slow weight-shift — the cue
       // that most reads as a living person rather than a loop.
@@ -124,11 +147,12 @@
       } else {
         this.settle.next -= dt;
         if (this.settle.next <= 0) {
-          const reach = lerp(0.5, 1.15, energy) * lerp(1, 0.55, dyn.tension);
+          const reach = lerp(0.5, 1.15, energy) * lerp(1, 0.55, dyn.tension) * php.amp;
           this.settle.tx = (Math.random() * 2 - 1) * 0.50 * reach;
           this.settle.ty = (Math.random() * 2 - 1) * 0.32 * reach;
           this.settle.tr = (Math.random() * 2 - 1) * 0.40 * reach;
-          this.settle.next = lerp(22, 11, energy) * (0.7 + Math.random() * 0.9);
+          // cadence: alert states shift more often, thinking holds a pose
+          this.settle.next = lerp(22, 11, energy) * (0.7 + Math.random() * 0.9) * php.settleMul;
         }
         this.settle.tx = approach(this.settle.tx, 0, 3.5, dt);
         this.settle.ty = approach(this.settle.ty, 0, 3.5, dt);
@@ -172,7 +196,7 @@
       // ── layered breathing (A1) ── a slow primary + a small faster chest
       // component, under a very-slow envelope so the DEPTH of breath itself
       // drifts. Peak deviation still ±0.5 (unchanged); typical is shallower.
-      const bRate = s.phase === "thinking" ? 0.85 : 1.30;
+      const bRate = (s.phase === "thinking" ? 0.85 : 1.30) * php.breathRate;
       const bEnv = 0.80 + 0.20 * Math.sin(this.t * 0.19 + 0.6);   // ~0.03 Hz depth drift
       const breath = rm ? 0.5 : 0.5 + bEnv * (
           Math.sin(this.t * bRate) * 0.44
@@ -201,10 +225,11 @@
                           + (s.phase === "thinking" ? -0.04 : 0), -1, 1),
         headRoll:  clamp(b.tiltBias * inten * lerp(0.5, 1.25, dyn.playfulness)
                           + Math.sin(this.t * 0.5) * 0.02 * motionScale
-                          + this.settle.r * 0.8, -1, 1),
-        headTx:    clamp(this.gaze.x * 0.20 + sway * 1.4 + this.settle.x * 1.1, -1, 1),
+                          + this.settle.r * 0.8 + php.roll, -1, 1),
+        headTx:    clamp(this.gaze.x * 0.20 + sway * 1.4 + this.settle.x * 1.1
+                          + php.tx * 0.9, -1, 1),
         headTy:    clamp((breath - 0.5) * 0.5 + this.headBob * 0.7 - dyn.vulnerability * 0.06
-                          + this.settle.y * 0.8, -1, 1),
+                          + this.settle.y * 0.8 + php.ty * 0.8, -1, 1),
         gazeX: this.gaze.x, gazeY: this.gaze.y,
         eyeOpen: eyeOpenBase * (1 - this.blink),
         eyeOpenL: eyeOpenBase * (1 - this.blink),
@@ -675,14 +700,21 @@
       m.rim    = ez(m.rim,   p.rim == null ? 0.4 : p.rim, 0.05);
       m.shade  = ez(m.shade, p.shade == null ? 0.14 : p.shade, 0.05);
 
-      // per-phase "presence" scale — attentive lean-in when listening, a hair
-      // smaller / settled when thinking, gentle life when speaking.
-      const phaseScale = phase === "listening" ? 1.014
-                       : phase === "thinking"  ? 0.996
-                       : phase === "speaking"  ? 1.005 : 1.0;
+      // per-phase "presence" scale + its own settle time (A2) — snaps to
+      // attention when listening, sinks back slowly into thinking, gentle life
+      // when speaking. Spread widened from ±0.6% to ±1.0% so the four states
+      // read distinctly; still well within the .ap-figure bleed inset.
+      const psRaw      = phase === "listening" ? 1.020
+                       : phase === "thinking"  ? 0.990
+                       : phase === "speaking"  ? 1.008 : 1.000;
+      // reduced motion: keep a faint state-scale for legibility, not the full ±1%
+      const phaseScale = this.rm ? 1 + (psRaw - 1) * 0.4 : psRaw;
+      const scaleTau   = phase === "listening" ? 0.090
+                       : phase === "thinking"  ? 0.022
+                       : phase === "speaking"  ? 0.055 : 0.032;
       const breatheAmp = this.rm ? 0.0012 : 0.006;
       const target = phaseScale * (1 + (m.breath - 0.5) * breatheAmp);
-      m.scale = ez(m.scale, target, 0.045);
+      m.scale = ez(m.scale, target, this.rm ? 0.02 : scaleTau);
 
       this.el.style.transform =
         `translate3d(${m.tx.toFixed(2)}px, ${m.ty.toFixed(2)}px, 0)`
