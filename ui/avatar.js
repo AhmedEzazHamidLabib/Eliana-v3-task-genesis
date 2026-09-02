@@ -247,9 +247,22 @@
         breath, sway,
         audioLevel: this.audioSm,
         shoulder: clamp(0.5 + conf * 0.16 - dyn.vulnerability * 0.14 + (breath - 0.5) * 0.1),
-        rim: clamp(0.35 + energy * 0.35 + (s.phase === "speaking" ? this.audioSm * 0.3 : 0)
-                   + (s.phase === "listening" ? 0.12 : 0)),
-        shade: clamp(0.12 + tension * 0.5 + dyn.vulnerability * 0.15),
+        // ── cinematic light intent (A4) — renderer-independent; the flat
+        // renderer maps these to the .ap-rim / .ap-shade / .ap-cool overlays,
+        // a rig could map them to real key/fill lights. Warm key opens on
+        // LISTENING + swells with breath; cools + dims on THINKING; tracks
+        // speaking energy on SPEAKING.
+        rim: clamp(0.34 + energy * 0.34 + warmth * 0.08
+                   + (breath - 0.5) * 0.10
+                   + (s.phase === "speaking" ? this.audioSm * 0.32 : 0)
+                   + (s.phase === "listening" ? 0.14 : 0)
+                   - (s.phase === "thinking" ? 0.10 : 0)),
+        shade: clamp(0.12 + tension * 0.48 + dyn.vulnerability * 0.15
+                     + (s.phase === "thinking" ? 0.10 : 0)
+                     - (breath - 0.5) * 0.06),
+        coolLight: clamp((s.phase === "thinking" ? 0.55 : 0)
+                         + (1 - energy) * 0.12 + tension * 0.10
+                         - warmth * 0.15 - (s.phase === "speaking" ? 0.20 : 0)),
         warmthGlow: warmth,
         energy, tension, phase: s.phase, reducedMotion: rm,
       };
@@ -635,7 +648,7 @@
       this.rm = false;
       this.mount = null; this.root = null; this.el = null;
       this._m = { tx: 0, ty: 0, roll: 0, scale: 1, breath: 0.5,
-                  rim: 0.4, shade: 0.14, energy: 0.35 };
+                  rim: 0.4, shade: 0.14, energy: 0.35, warm: 0.5, cool: 0 };
     }
     async init(mountEl) {
       this.mount = mountEl;
@@ -672,17 +685,22 @@
 
       // renderer-level LIGHT overlays — these sit ABOVE the artwork and only
       // modulate perceived lighting/depth; they never alter the PNG itself.
+      //   .ap-rim   warm upper-left key light (screen blend)
+      //   .ap-shade shadow-side depth / cool fill (normal blend)
+      //   .ap-cool  soft cool wash for THINKING introspection (soft-light) [A4]
       const rim = document.createElement("div"); rim.className = "ap-rim";
       const shade = document.createElement("div"); shade.className = "ap-shade";
+      const cool = document.createElement("div"); cool.className = "ap-cool";
 
-      root.append(fig, rim, shade);
+      root.append(fig, shade, cool, rim);   // rim on top so the key reads
       mountEl.appendChild(root);
-      this.root = root; this.el = fig; this.rimEl = rim; this.shadeEl = shade;
+      this.root = root; this.el = fig;
+      this.rimEl = rim; this.shadeEl = shade; this.coolEl = cool;
     }
     setReducedMotion(b) { this.rm = !!b; }
     destroy() {
       if (this.root && this.root.parentNode) this.root.parentNode.removeChild(this.root);
-      this.root = this.el = this.rimEl = this.shadeEl = null;
+      this.root = this.el = this.rimEl = this.shadeEl = this.coolEl = null;
     }
     frame(p) {
       if (!this.el) return;
@@ -703,6 +721,8 @@
       m.energy = ez(m.energy, clamp(energy), 0.04);
       m.rim    = ez(m.rim,   p.rim == null ? 0.4 : p.rim, 0.05);
       m.shade  = ez(m.shade, p.shade == null ? 0.14 : p.shade, 0.05);
+      m.warm   = ez(m.warm,  p.warmthGlow == null ? 0.5 : p.warmthGlow, 0.03);
+      m.cool   = ez(m.cool,  p.coolLight == null ? 0 : p.coolLight, 0.035);
 
       // per-phase "presence" scale + its own settle time (A2) — snaps to
       // attention when listening, sinks back slowly into thinking, gentle life
@@ -725,22 +745,37 @@
         + ` rotate(${(m.roll * 0.7).toFixed(3)}deg)`
         + ` scale(${m.scale.toFixed(4)})`;
 
-      // restrained counter-parallax (A3) — the key light + shadow sit a touch
-      // "behind" the figure, lagging opposite its motion for a hint of depth.
-      // Sub-pixel-to-~1px; the stage vignette covers the outer edges anyway.
+      // ── cinematic light choreography (A4) ── the key light + shadow are
+      // no longer near-static: the warm key breathes with her, opens on
+      // LISTENING, tracks voice energy on SPEAKING, and cools + recedes into a
+      // soft introspective wash on THINKING. Overlays only — never the pixels.
       const par = this.rm ? 0 : 1;
+      const bSwell = this.rm ? 0 : (m.breath - 0.5);   // -0.5..0.5, 0 under rm
+      // restrained counter-parallax (A3) + a breath-linked swell of the light
+      // pool (A4): the key expands a hair as she inhales.
       this.rimEl.style.transform =
-        `translate3d(${(-m.tx * 0.22 * par).toFixed(2)}px, ${(-m.ty * 0.16 * par).toFixed(2)}px, 0)`;
+        `translate3d(${(-m.tx * 0.22 * par).toFixed(2)}px, ${(-m.ty * 0.16 * par).toFixed(2)}px, 0)`
+        + ` scale(${(1 + bSwell * 0.03).toFixed(4)})`;
       this.shadeEl.style.transform =
         `translate3d(${(m.tx * 0.12 * par).toFixed(2)}px, ${(m.ty * 0.09 * par).toFixed(2)}px, 0)`;
+      this.coolEl.style.transform =
+        `translate3d(${(-m.tx * 0.10 * par).toFixed(2)}px, ${(m.ty * 0.06 * par).toFixed(2)}px, 0)`;
 
-      // restrained warm key-light from upper-left; brighter while speaking/
-      // listening, dimmer while idle/thinking. Kept well below "glowing".
-      const rimO = 0.045 + m.rim * 0.11
-                   + (phase === "speaking" ? (p.audioLevel || 0) * 0.05 : 0);
-      this.rimEl.style.opacity = clamp(rimO, 0, 0.22).toFixed(3);
-      // shadow-side depth — deepens with guardedness/tension.
-      this.shadeEl.style.opacity = clamp(0.10 + m.shade * 0.24, 0, 0.42).toFixed(3);
+      // warm key opacity — base + intent + a live breath shimmer + speaking energy.
+      const rimO = 0.04 + m.rim * 0.13 + bSwell * 0.018
+                   + (phase === "speaking" ? (p.audioLevel || 0) * 0.06 : 0);
+      this.rimEl.style.opacity = clamp(rimO, 0, 0.24).toFixed(3);
+      // warm/cool cast on the key: warmer + a touch more saturated when she is
+      // warm / speaking; paler and cooler (hue toward silver) on THINKING.
+      this.rimEl.style.filter =
+        `saturate(${(1 + (m.warm - 0.5) * 0.5 - m.cool * 0.35).toFixed(3)}) `
+        + `hue-rotate(${(-m.cool * 10).toFixed(1)}deg) `
+        + `brightness(${(1 + (m.warm - 0.5) * 0.12 - m.cool * 0.10).toFixed(3)})`;
+
+      // shadow-side depth — deepens with guardedness/tension + THINKING.
+      this.shadeEl.style.opacity = clamp(0.09 + m.shade * 0.26, 0, 0.44).toFixed(3);
+      // cool introspective wash — essentially only present on THINKING / low energy.
+      this.coolEl.style.opacity = clamp(m.cool * 0.17, 0, 0.17).toFixed(3);
     }
   }
 
