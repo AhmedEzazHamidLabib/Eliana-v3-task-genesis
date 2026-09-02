@@ -1,0 +1,424 @@
+/* ELIANA V-Model — browser Hume EVI voice client.
+ *
+ *   browser mic ──▶ AudioWorklet ──▶ linear16 PCM (base64)
+ *              ──▶ wss://api.hume.ai/v0/evi/chat   (real Hume: STT / VAD /
+ *                  endpointing / prosody / turn detection / TTS)
+ *              ──▶ Hume calls our CLM  POST /hume/chat/completions  (mounted in
+ *                  THIS ui process on the ONE shared Session + ElianaState)
+ *              ──▶ executor.process_user_turn  ──▶  Terra
+ *              ──▶ Hume synthesises the wardrobe voice
+ *   audio_output frames ──▶ decode ──▶ gapless playback ──▶ AnalyserNode RMS
+ *
+ * This is a hand-rolled EVI websocket client (no Hume JS SDK bundle) — the
+ * protocol is small and this keeps the UI dependency-free and fully inspectable.
+ * The conversation itself is 100% the existing production path; Hume is only
+ * transport + STT/TTS. `source:"voice"` is set on the CLM side.
+ *
+ * The browser NEVER sees a model or a prompt. It sends audio, shows transcripts,
+ * plays audio, and reports phase / audio-level to the avatar.
+ */
+(function (global) {
+  "use strict";
+
+  const EVI_URL = "wss://api.hume.ai/v0/evi/chat";
+
+  // Voice-pipeline diagnostics. Off by default; enable with `?vdebug` in the
+  // URL (or `localStorage.eliana_vdebug = "1"`). Logs the RAW Hume ASR events
+  // exactly as delivered — the upstream end of the transcript pipeline, used to
+  // locate where a spoken word (e.g. profanity) is dropped. Never reconstructs
+  // or alters anything; purely observational.
+  let VDEBUG = false;
+  try {
+    VDEBUG = /[?&]vdebug\b/.test(location.search) || localStorage.getItem("eliana_vdebug") === "1";
+  } catch (_) {}
+  const vlog = (...a) => { if (VDEBUG) try { console.log("[VDEBUG]", ...a); } catch (_) {} };
+
+  const supported = !!(
+    global.WebSocket &&
+    navigator.mediaDevices && navigator.mediaDevices.getUserMedia &&
+    (global.AudioContext || global.webkitAudioContext)
+  );
+
+  // AudioWorklet processor (inlined as a blob so there is no extra asset).
+  // Emits Float32 frames of `frameSize` samples at the context sample rate.
+  const WORKLET_SRC = `
+    class ElianaMicProcessor extends AudioWorkletProcessor {
+      constructor(opts) {
+        super();
+        this.frameSize = (opts.processorOptions && opts.processorOptions.frameSize) || 2048;
+        this._buf = new Float32Array(this.frameSize);
+        this._n = 0;
+      }
+      process(inputs) {
+        const ch = inputs[0] && inputs[0][0];
+        if (!ch) return true;
+        for (let i = 0; i < ch.length; i++) {
+          this._buf[this._n++] = ch[i];
+          if (this._n >= this.frameSize) {
+            this.port.postMessage(this._buf.slice(0));
+            this._n = 0;
+          }
+        }
+        return true;
+      }
+    }
+    registerProcessor("eliana-mic", ElianaMicProcessor);
+  `;
+
+  function f32ToInt16LE(f32) {
+    const out = new Int16Array(f32.length);
+    for (let i = 0; i < f32.length; i++) {
+      let s = Math.max(-1, Math.min(1, f32[i]));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return out;
+  }
+  function bytesToBase64(bytes) {
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+  function base64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  // Hume EVI injects a synthetic user turn to prompt the CLM greeting on
+  // connect ("Speak your greeting to the user.") and emits it as a
+  // `user_message` to clients too. It is PROTOCOL METADATA, never user speech —
+  // it must never reach onUser/onPartial. Mirrors eliana_voice._BOOTSTRAP_RE.
+  const BOOTSTRAP_RE = /^\s*(?:please\s+)?(speak your greeting to the user|generate (?:a|your) greeting|greet the user|begin the conversation|start the conversation|say hello to the user|introduce yourself to the user)\s*[.!]?\s*$/i;
+  function stripBootstrap(text) {
+    let t = (text || "").trim();
+    if (BOOTSTRAP_RE.test(t)) return "";
+    // EVI sometimes prepends the control string to the real transcript
+    const m = t.match(/^\s*(?:please\s+)?speak your greeting to the user\s*[.!]?\s+/i);
+    if (m) t = t.slice(m[0].length).trim();
+    return t;
+  }
+
+  class HumeVoice {
+    constructor() {
+      this.supported = supported;
+      this.running = false;
+      this._starting = false;       // guards start() between invocation and ws.onopen
+      this.state = "idle";          // idle|connecting|listening|generating|speaking|error
+      this.h = {};                  // handlers
+      this.ws = null;
+      this.micStream = null;
+      this.audioCtx = null;
+      this.workletNode = null;
+      this.srcNode = null;
+      this.playGain = null;
+      this.analyser = null;
+      this._analyserBuf = null;
+      this._playCursor = 0;
+      this._liveSources = new Set();
+      this._assistantEnded = false;
+      this._levelRaf = 0;
+      this._closing = false;
+      this.chatId = null;
+      this.micOn = false;
+      this.voiceName = null;
+    }
+
+    // handlers: { onPhase(p), onPartial(text), onUser(text), onAssistant(text),
+    //             onLevel(rms 0..1), onError(msg), onClose(), onMeta(info) }
+    async start(handlers) {
+      // ONE session. A second start() while a session is running OR still
+      // connecting (ws not yet open) is a no-op — otherwise a fast double-tap
+      // opens a second websocket / mic / AudioContext and Hume replays the
+      // bootstrap greeting on each.
+      if (this.running || this._starting) return;
+      this._starting = true;
+      this.h = handlers || {};
+      this._closing = false;
+      this._setState("connecting");
+      let info;
+      try {
+        info = await fetch("/api/voice/hume/token", { method: "POST" }).then(r => r.json());
+        if (!info || !info.access_token) throw new Error(info && info.error || "no access token");
+      } catch (e) {
+        this._fail("token endpoint failed: " + (e.message || e));
+        return;
+      }
+      this.voiceName = info.voice_name || null;
+
+      // ── audio graph ──
+      try {
+        const AC = global.AudioContext || global.webkitAudioContext;
+        this.audioCtx = new AC();
+        if (this.audioCtx.state === "suspended") await this.audioCtx.resume();
+        this.playGain = this.audioCtx.createGain();
+        this.analyser = this.audioCtx.createAnalyser();
+        this.analyser.fftSize = 512;
+        this._analyserBuf = new Float32Array(this.analyser.fftSize);
+        this.playGain.connect(this.analyser);
+        this.analyser.connect(this.audioCtx.destination);
+        this._playCursor = this.audioCtx.currentTime;
+      } catch (e) {
+        this._fail("audio context failed: " + (e.message || e));
+        return;
+      }
+
+      // ── mic ──
+      try {
+        this.micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true, noiseSuppression: true,
+            autoGainControl: true, channelCount: 1,
+          },
+        });
+      } catch (e) {
+        this._fail("microphone permission denied: " + (e.message || e));
+        return;
+      }
+
+      const sampleRate = this.audioCtx.sampleRate;   // sent to Hume as-is; no resample
+      try {
+        const blobUrl = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "application/javascript" }));
+        await this.audioCtx.audioWorklet.addModule(blobUrl);
+        URL.revokeObjectURL(blobUrl);
+        this.srcNode = this.audioCtx.createMediaStreamSource(this.micStream);
+        this.workletNode = new AudioWorkletNode(this.audioCtx, "eliana-mic", {
+          processorOptions: { frameSize: 2048 },
+        });
+        this.workletNode.port.onmessage = (ev) => this._onMicFrame(ev.data);
+        this.srcNode.connect(this.workletNode);
+        // worklet must be pulled by the graph; route to a muted gain so it runs
+        const sink = this.audioCtx.createGain();
+        sink.gain.value = 0;
+        this.workletNode.connect(sink);
+        sink.connect(this.audioCtx.destination);
+      } catch (e) {
+        this._fail("audio worklet failed: " + (e.message || e));
+        return;
+      }
+
+      // stop() may have been called during the awaits above (token / mic /
+      // worklet) — don't then open a socket that nobody will close.
+      if (this._closing) { this._teardown(); return; }
+
+      // ── EVI websocket ──
+      const url = EVI_URL + "?access_token=" + encodeURIComponent(info.access_token)
+        + (info.config_id ? "&config_id=" + encodeURIComponent(info.config_id) : "");
+      try {
+        this.ws = new WebSocket(url);
+      } catch (e) {
+        this._fail("websocket construct failed: " + (e.message || e));
+        return;
+      }
+      this.ws.onopen = () => {
+        this._starting = false;
+        // pin the wardrobe voice + declare the mic audio format
+        this._send({
+          type: "session_settings",
+          audio: { encoding: "linear16", sample_rate: Math.round(sampleRate), channels: 1 },
+          ...(info.voice_id ? { voice_id: info.voice_id } : {}),
+        });
+        this.running = true;
+        this.micOn = true;
+        this._setState("listening");
+        this._startLevelLoop();
+        try { navigator.sendBeacon &&
+          navigator.sendBeacon("/api/voice/state",
+            new Blob([JSON.stringify({ engine: "hume_evi_browser", mic_on: true, phase: "listening" })],
+              { type: "application/json" })); } catch (_) {}
+      };
+      this.ws.onmessage = (ev) => this._onEviMessage(ev);
+      this.ws.onerror = () => { if (!this._closing) this.h.onError && this.h.onError("Hume websocket error"); };
+      this.ws.onclose = (ev) => {
+        if (this._closing) return;
+        // unexpected close — surface + fall back
+        this._teardown();
+        this.h.onClose && this.h.onClose(ev && ev.code, ev && ev.reason);
+      };
+    }
+
+    stop() {
+      this._closing = true;
+      try {
+        this._postState({ engine: null, mic_on: false, phase: "idle" });
+      } catch (_) {}
+      this._teardown();
+      this.h.onClose && this.h.onClose(1000, "client stop");
+    }
+
+    isRunning() { return this.running; }
+
+    // ── mic → Hume ──
+    _onMicFrame(f32) {
+      if (!this.ws || this.ws.readyState !== 1) return;
+      const i16 = f32ToInt16LE(f32);
+      const b64 = bytesToBase64(new Uint8Array(i16.buffer));
+      this._send({ type: "audio_input", data: b64 });
+    }
+
+    // ── Hume → browser ──
+    _onEviMessage(ev) {
+      let m;
+      try { m = JSON.parse(ev.data); } catch { return; }
+      switch (m.type) {
+        case "chat_metadata":
+          this.chatId = m.chat_id || null;
+          this.h.onMeta && this.h.onMeta({ chat_id: m.chat_id, chat_group_id: m.chat_group_id });
+          break;
+        case "user_message": {
+          const raw = (m.message && m.message.content) || "";
+          // STAGE 1/2 — the raw Hume ASR transcript, verbatim, before any of our
+          // handling. `interim:true` = a partial (stage 1); final = stage 2.
+          vlog(m.interim ? "hume user_message PARTIAL (raw):" : "hume user_message FINAL (raw):",
+               JSON.stringify(raw));
+          const content = stripBootstrap(raw);
+          if (content !== raw.trim()) vlog("  -> after stripBootstrap:", JSON.stringify(content));
+          if (!content) break;   // pure bootstrap/control text — not user speech
+          if (m.interim) { this.h.onPartial && this.h.onPartial(content); break; }
+          this.h.onPartial && this.h.onPartial("");
+          this.h.onUser && this.h.onUser(content);
+          this._assistantEnded = false;
+          this._setState("generating");
+          break;
+        }
+        case "assistant_message": {
+          const content = (m.message && m.message.content) || "";
+          if (content) this.h.onAssistant && this.h.onAssistant(content);
+          break;
+        }
+        case "audio_output":
+          if (this.state !== "speaking") this._setState("speaking");
+          this._enqueueAudio(m.data);
+          break;
+        case "assistant_end":
+          this._assistantEnded = true;
+          this._maybeFinishSpeaking();
+          break;
+        case "user_interruption":
+          this._flushPlayback();
+          this._setState("listening");
+          try { fetch("/api/voice/interruption", { method: "POST" }); } catch (_) {}
+          break;
+        case "error":
+          this.h.onError && this.h.onError("Hume: " + (m.message || m.code || "unknown error"));
+          break;
+        default:
+          break;   // tool_call / assistant_prosody / etc — not needed here
+      }
+    }
+
+    async _enqueueAudio(b64) {
+      if (!b64 || !this.audioCtx) return;
+      let buf;
+      try {
+        const bytes = base64ToBytes(b64);
+        buf = await this.audioCtx.decodeAudioData(bytes.buffer.slice(0));
+      } catch (e) {
+        // raw linear16 fallback (24k mono) if a chunk isn't WAV-wrapped
+        try {
+          const pcm = new Int16Array(base64ToBytes(b64).buffer);
+          buf = this.audioCtx.createBuffer(1, pcm.length, 24000);
+          const ch = buf.getChannelData(0);
+          for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 0x8000;
+        } catch (e2) { return; }
+      }
+      const src = this.audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(this.playGain);
+      const now = this.audioCtx.currentTime;
+      const startAt = Math.max(now, this._playCursor);
+      src.start(startAt);
+      this._playCursor = startAt + buf.duration;
+      this._liveSources.add(src);
+      src.onended = () => {
+        this._liveSources.delete(src);
+        this._maybeFinishSpeaking();
+      };
+    }
+
+    _flushPlayback() {
+      for (const s of this._liveSources) { try { s.stop(); } catch (_) {} }
+      this._liveSources.clear();
+      this._playCursor = this.audioCtx ? this.audioCtx.currentTime : 0;
+    }
+
+    _maybeFinishSpeaking() {
+      if (!this._assistantEnded) return;
+      if (this._liveSources.size > 0) return;
+      if (this.state === "speaking" || this.state === "generating") {
+        const next = this.micOn ? "listening" : "idle";
+        this._setState(next);
+      }
+    }
+
+    // ── audio level → avatar ──
+    _startLevelLoop() {
+      cancelAnimationFrame(this._levelRaf);
+      const tick = () => {
+        if (!this.running) return;
+        let rms = 0;
+        if (this.analyser && this._liveSources.size > 0) {
+          this.analyser.getFloatTimeDomainData(this._analyserBuf);
+          let sum = 0;
+          for (let i = 0; i < this._analyserBuf.length; i++) {
+            const v = this._analyserBuf[i]; sum += v * v;
+          }
+          rms = Math.sqrt(sum / this._analyserBuf.length);
+        }
+        this.h.onLevel && this.h.onLevel(Math.min(1, rms * 2.2));
+        this._levelRaf = requestAnimationFrame(tick);
+      };
+      this._levelRaf = requestAnimationFrame(tick);
+    }
+
+    _send(obj) {
+      if (this.ws && this.ws.readyState === 1) {
+        try { this.ws.send(JSON.stringify(obj)); } catch (_) {}
+      }
+    }
+    _postState(patch) {
+      try {
+        fetch("/api/voice/state", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify(patch), keepalive: true,
+        });
+      } catch (_) {}
+    }
+    _setState(s) {
+      if (this.state === s) return;
+      this.state = s;
+      this.h.onPhase && this.h.onPhase(s);
+      if (s === "listening" || s === "idle" || s === "speaking") {
+        this._postState({ phase: s });
+      }
+    }
+    _fail(msg) {
+      this.state = "error";
+      this.h.onError && this.h.onError(msg);
+      this._teardown();
+    }
+    _teardown() {
+      this.running = false;
+      this._starting = false;
+      this.micOn = false;
+      cancelAnimationFrame(this._levelRaf); this._levelRaf = 0;
+      this.h.onLevel && this.h.onLevel(0);
+      if (this.ws) {
+        try { this.ws.onclose = null; this.ws.onerror = null; this.ws.close(); } catch (_) {}
+        this.ws = null;
+      }
+      this._flushPlayback && this._flushPlayback();
+      if (this.workletNode) { try { this.workletNode.port.onmessage = null; this.workletNode.disconnect(); } catch (_) {} this.workletNode = null; }
+      if (this.srcNode) { try { this.srcNode.disconnect(); } catch (_) {} this.srcNode = null; }
+      if (this.micStream) { this.micStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} }); this.micStream = null; }
+      if (this.audioCtx) { try { this.audioCtx.close(); } catch (_) {} this.audioCtx = null; }
+      this.analyser = null; this.playGain = null; this._liveSources.clear();
+      if (this.state !== "error") this.state = "idle";
+    }
+  }
+
+  global.ElianaHumeVoice = new HumeVoice();
+})(window);

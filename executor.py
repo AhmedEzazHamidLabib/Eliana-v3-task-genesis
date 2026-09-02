@@ -1,0 +1,2061 @@
+"""
+Eliana-JARVIS executor: talks to Claude Code via the Agent SDK.
+
+Design:
+- A small ALLOWED set of tool patterns (things we've verified are safe:
+  launching apps/games, opening URLs, reading files) are pre-approved
+  and run instantly, no friction.
+- Anything NOT on that list goes through `can_use_tool` — see "Permission
+  model" below for the current (risk-based) logic. Genuinely destructive
+  actions still ask a human directly, exactly as before.
+- Later: swap the destructive-prompt branch of `can_use_tool` to route
+  through Eliana instead of a raw terminal prompt. Nothing else in this
+  file needs to change.
+- Session persists across turns (so "close it" can resolve using
+  context from a few turns ago), but recycles automatically after
+  MAX_TURNS_PER_SESSION to keep context from growing unbounded.
+
+Cognitive layer + automatic routing:
+- Eliana's cognition (eliana_conversational.py / eliana_thinking.py /
+  eliana_task.py) sits ABOVE this executor, not inside it. This file
+  remains the hands — the only thing that ever calls Session.send() and
+  therefore the only thing that ever touches ALLOWED_TOOLS/can_use_tool.
+- Plain input with no prefix now goes through a fast LLM classifier
+  (classify_mode) that routes it to CONVERSATIONAL, THINKING, or TASK.
+  Raw passthrough is no longer the default — use "/raw <text>" for that
+  explicitly.
+- "/conversation <text>", "/think <text>", and "/task <text>" remain as
+  explicit manual overrides/debugging tools — using one skips the
+  classifier entirely.
+- Once Task mode is awaiting clarification or permission from THIS user,
+  the classifier is skipped and the next input routes straight back to
+  Task mode (see task_state / run_task_turn) — short replies like "yes"
+  or "the second one" would otherwise misclassify.
+- "/conversation" and "/think" are pure cognition — they never reach the
+  executor session at all, no machine action possible.
+- Task mode (whether reached via "/task", automatic routing, or the task
+  lock) is the only path with hands: Eliana produces a
+  user_facing_response (printed) plus a structured executor_instruction,
+  which gets serialized into ONE plain instruction string and handed to
+  the *same* Session.send() used by "/raw" — so it goes through the
+  identical allow-list, permission callback, and session recycling as
+  everything else. Claude Code never sees the user's raw phrasing in this
+  path, only Eliana's already-resolved instruction.
+
+Permission model (risk-based, not blanket):
+- ALLOWED_TOOLS (unchanged): pre-approved by the SDK itself, before
+  can_use_tool is even invoked.
+- Everything else used to stop and ask a human for EVERY call. That was
+  too much friction for harmless, reversible steps (checking if a
+  package is installed, resolving a path) and produced 6-7 prompts for
+  a single benign task.
+- Now: anything reaching can_use_tool is checked against
+  DESTRUCTIVE_PATTERNS. No match -> runs free-form, no prompt, but is
+  ALWAYS logged to action_log.jsonl (not optional — since nothing pauses
+  for a human to see it live anymore, the log is the only record).
+  Match -> still asks a human directly, exactly as before. See
+  DESTRUCTIVE_PATTERNS and can_use_tool below for the actual logic.
+"""
+
+import asyncio
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import threading
+import time as _time
+import uuid
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from dotenv import load_dotenv
+from claude_agent_sdk import ClaudeSDKClient, ClaudeAgentOptions, PermissionResultAllow, PermissionResultDeny
+
+import eliana_conversational
+import eliana_thinking
+import eliana_task
+import eliana_history      # canonical semantic conversation ledger + live state
+import eliana_context      # the one shared context-assembly layer
+import eliana_trace as trace  # diagnostic latency instrumentation only (no cognition)
+
+load_dotenv()
+
+# Model output (Eliana's replies, serialized task instructions) routinely
+# contains em dashes, arrows, curly quotes — characters the Windows console
+# (cp1252) can't encode, which otherwise raises UnicodeEncodeError mid-turn.
+# Degrade un-encodable chars instead of crashing. Console display only; the
+# actual strings sent to Hume / the executor are untouched.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
+PROJECT_DIR = r"C:\AIProjects\Eliana-JARVIS"
+MAX_TURNS_PER_SESSION = 8
+
+ACTION_LOG_PATH = Path(PROJECT_DIR) / "action_log.jsonl"
+PENDING_PERMISSIONS_PATH = Path(PROJECT_DIR) / "pending_permissions.json"
+
+# Scopes this project's Claude Code calls to API billing under this key,
+# without ever setting a global ANTHROPIC_API_KEY env var (which would
+# switch ALL Claude Code usage on this machine, everywhere, to API
+# billing). Passed explicitly via ClaudeAgentOptions(env=...) below so it
+# only applies to the subprocess this Session spawns. If unset, this
+# stays empty and Claude Code falls back to whatever auth it normally
+# uses (e.g. your Pro/Max login) — nothing breaks either way.
+_anthropic_key = os.getenv("ANTHROPIC_API_KEY")
+SDK_ENV = {"ANTHROPIC_API_KEY": _anthropic_key} if _anthropic_key else {}
+
+# Pre-approved, no prompt — only things we've actually verified are safe.
+ALLOWED_TOOLS = [
+    "Bash(start:*)",
+    "Bash(Start-Process:*)",
+    "Read",
+    "Glob",
+    "Grep",
+]
+
+# Anything matching these ALWAYS requires explicit approval, no exceptions.
+# Keep this list visible and easy to edit — it is the one safety net for
+# free-form execution below. When in doubt, ADD to this list, don't remove
+# from it. Matching is a case-insensitive substring check against the tool
+# name + a flattened dump of its input — deliberately simple, not a parser.
+DESTRUCTIVE_PATTERNS = [
+    # File/data deletion
+    "rm ", "del ", "remove-item", "rd ", "rmdir",
+    # Process termination
+    "stop-process", "taskkill", "kill ",
+    # System-level / disk / registry changes
+    "format ", "diskpart", "reg add", "reg delete", "bcdedit",
+    # Shutdown/restart
+    "shutdown", "restart-computer", "logoff",
+    # Destructive git operations
+    "push --force", "reset --hard", "git clean",
+    # Permission/security/account changes
+    "icacls", "takeown", "net user",
+    # Installing new software (supply-chain risk — allow only what's
+    # already explicitly allow-listed, e.g. python-docx; anything else
+    # installing something new should ask)
+    "pip install", "npm install", "winget install", "choco install",
+    # Meta: changes to the permission/config system itself.
+    ".claude/settings.json", "claude.md",
+]
+
+
+def matches_destructive_pattern(tool_name: str, tool_input: dict) -> str | None:
+    """Returns the matched pattern, or None if nothing matched."""
+    haystack = f"{tool_name} " + " ".join(str(v) for v in tool_input.values())
+    haystack = haystack.lower()
+    for pattern in DESTRUCTIVE_PATTERNS:
+        if pattern.lower() in haystack:
+            return pattern
+    return None
+
+
+def log_action(tool_name: str, tool_input: dict, decision: str) -> None:
+    """Every free-form (auto-approved) action gets logged — not optional,
+    not a user choice. This is the only record now that nothing pauses
+    for a human to see it live."""
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "decision": decision,
+    }
+    with open(ACTION_LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def save_pending_permission(tool_name: str, tool_input: dict, pattern: str) -> None:
+    """'save' during a destructive-pattern prompt: records the request for
+    a human to review later and decide whether it should become a
+    permanent DESTRUCTIVE_PATTERNS exception or ALLOWED_TOOLS entry. This
+    is a record for later review, not a silent bypass — nothing here
+    changes what's auto-approved going forward on its own."""
+    pending = []
+    if PENDING_PERMISSIONS_PATH.exists():
+        try:
+            pending = json.loads(PENDING_PERMISSIONS_PATH.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            pending = []
+    pending.append({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "matched_pattern": pattern,
+    })
+    PENDING_PERMISSIONS_PATH.write_text(json.dumps(pending, indent=2), encoding="utf-8")
+
+
+async def can_use_tool(tool_name: str, tool_input: dict, context=None):
+    """
+    Called live for anything NOT in ALLOWED_TOOLS (the SDK auto-approves
+    ALLOWED_TOOLS entries before this is even reached). Risk-based, not
+    blanket:
+
+    - Doesn't match DESTRUCTIVE_PATTERNS -> runs free-form, no prompt,
+      but is unconditionally logged to action_log.jsonl. This is the
+      exact point where Eliana's judgment will eventually replace this
+      free-form auto-approval with something more considered (Stage 3
+      of the roadmap) — swapping that in later is a one-branch change
+      here, not a redesign.
+    - Matches DESTRUCTIVE_PATTERNS -> still asks a human directly, same
+      as every action used to. This is the one place a human (later:
+      Eliana) still gets asked.
+
+    'all' approves this AND every remaining DESTRUCTIVE prompt for the
+    CURRENT instruction only (benign actions never prompted in the first
+    place, so this only ever applies to the destructive path now).
+    'save' approves just this one, and records it to
+    pending_permissions.json for a human to review and decide whether it
+    should become a permanent exception — not a silent bypass.
+    """
+    pattern = matches_destructive_pattern(tool_name, tool_input)
+
+    if pattern is None:
+        log_action(tool_name, tool_input, decision="auto-approved (no destructive pattern matched)")
+        return PermissionResultAllow(updated_input=tool_input)
+
+    if can_use_tool.auto_approve_rest:
+        print(f"[auto-approved: {tool_name}] (matched destructive pattern {pattern!r}, but 'all' is active for this task)")
+        log_action(tool_name, tool_input, decision=f"auto-approved via 'all' (matched {pattern!r})")
+        return PermissionResultAllow(updated_input=tool_input)
+
+    if pattern in can_use_tool.saved_patterns:
+        print(f"[auto-approved: {tool_name}] (matched destructive pattern {pattern!r}, previously saved for this task)")
+        log_action(tool_name, tool_input, decision=f"auto-approved via saved pattern {pattern!r}")
+        return PermissionResultAllow(updated_input=tool_input)
+
+    print(f"\n[Permission needed] Claude Code wants to use: {tool_name}")
+    print(f"Details: {tool_input}")
+    print(f"Matched destructive pattern: {pattern!r}")
+    answer = input("Allow this? (y / all / save / n): ").strip().lower()
+
+    if answer == "all":
+        can_use_tool.auto_approve_rest = True
+        log_action(tool_name, tool_input, decision=f"approved by user, 'all' activated (matched {pattern!r})")
+        return PermissionResultAllow(updated_input=tool_input)
+    if answer == "save":
+        can_use_tool.saved_patterns.add(pattern)
+        save_pending_permission(tool_name, tool_input, pattern)
+        log_action(tool_name, tool_input, decision=f"approved by user, saved pattern {pattern!r} for review")
+        return PermissionResultAllow(updated_input=tool_input)
+    if answer == "y":
+        log_action(tool_name, tool_input, decision=f"approved by user (matched {pattern!r})")
+        return PermissionResultAllow(updated_input=tool_input)
+
+    log_action(tool_name, tool_input, decision=f"denied by user (matched {pattern!r})")
+    return PermissionResultDeny(message="Denied by user.")
+
+
+can_use_tool.auto_approve_rest = False
+can_use_tool.saved_patterns = set()
+
+
+class Session:
+    def __init__(self):
+        self.client = None
+        self.turn_count = 0
+
+    async def _ensure_client(self):
+        if self.client is None:
+            self.client = ClaudeSDKClient(
+                options=ClaudeAgentOptions(
+                    permission_mode="default",
+                    allowed_tools=ALLOWED_TOOLS,
+                    can_use_tool=can_use_tool,
+                    cwd=PROJECT_DIR,
+                    env=SDK_ENV,
+                )
+            )
+            await self.client.__aenter__()
+            self.turn_count = 0
+
+    async def _recycle_if_needed(self):
+        if self.turn_count >= MAX_TURNS_PER_SESSION:
+            print(f"[session recycled after {self.turn_count} turns — starting fresh]")
+            await self.client.__aexit__(None, None, None)
+            self.client = None
+
+    async def send(self, instruction: str) -> str:
+        can_use_tool.auto_approve_rest = False  # reset trust per instruction
+        can_use_tool.saved_patterns = set()  # 'save' is scoped to one instruction, not persistent trust
+        await self._recycle_if_needed()
+        await self._ensure_client()
+
+        await self.client.query(instruction)
+        self.turn_count += 1
+
+        final_text = ""
+        async for message in self.client.receive_response():
+            # Stream assistant text live as it arrives
+            if hasattr(message, "content"):
+                for block in getattr(message, "content", []):
+                    text = getattr(block, "text", None)
+                    if text:
+                        print(text, end="", flush=True)
+            if hasattr(message, "result"):
+                final_text = message.result
+        print()
+        return final_text
+
+    async def close(self):
+        if self.client is not None:
+            await self.client.__aexit__(None, None, None)
+            self.client = None
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# AUTOMATIC MODE CLASSIFIER
+#
+# Fast, cheap, top-level routing only — no SOUL_PROTOCOL, no memory, no
+# narrative, no evaluator state. Just "which of the three cognitive modes
+# does this input belong to," using the last few global turns for context.
+# Reuses eliana_conversational.call_model rather than duplicating a 4th
+# provider-branching function.
+# ─────────────────────────────────────────────────────────────────────────
+MODE_CLASSIFIER_PROMPT = """You route input between three Eliana cognitive modes.
+
+CONVERSATIONAL:
+Normal interaction with Eliana. Includes casual conversation, emotional discussion, opinions, advice, interpretation, relationship discussion, explanations, debate, and ordinary analysis that can naturally occur in conversation.
+
+A question can involve reasoning without requiring Thinking mode.
+Example:
+"Why do you think she responded like that?"
+is CONVERSATIONAL.
+
+THINKING:
+Deliberate structural reasoning is itself the primary need. Use for genuinely difficult analysis, architecture reasoning, formal logic, complex comparison, deep technical reasoning, contradiction analysis, research synthesis, or problems where high-Phi reasoning materially improves the answer.
+
+Do not route ordinary conversational interpretation into Thinking merely because the user asks "why."
+
+TASK:
+The user wants something acted upon or changed rather than merely discussed. This includes machine actions, opening or launching things, creating/modifying files or projects, running commands, searching or operating external systems, scheduling, sending, installing, deleting, changing configuration, or other executable actions.
+
+Return exactly one word:
+
+CONVERSATIONAL
+THINKING
+TASK
+"""
+
+VALID_MODES = {"CONVERSATIONAL", "THINKING", "TASK"}
+
+
+def classify_mode(user_input: str, recent_history: deque) -> str:
+    """Never raises — falls back to CONVERSATIONAL on any failure or
+    unexpected output, since that's the safest default (no machine action)."""
+    history_text = ""
+    for entry in list(recent_history)[-3:]:
+        history_text += f"\nUser: {entry['input']}\nEliana: {entry['response']}\n"
+
+    user_message = f"RECENT INTERACTIONS:\n{history_text or 'None.'}\n\nCURRENT INPUT:\n{user_input}"
+
+    trace.span_start("classifier")
+    try:
+        raw = eliana_conversational.call_model(MODE_CLASSIFIER_PROMPT, user_message, max_tokens=10)
+        mode = raw.strip().upper()
+        if mode in VALID_MODES:
+            trace.span_end("classifier", result=mode, streamed=False)
+            return mode
+        trace.span_end("classifier", result=f"unexpected:{raw!r}", streamed=False)
+        print(f"[classifier warning: unexpected output {raw!r} — defaulting to CONVERSATIONAL]")
+    except Exception as e:
+        trace.span_end("classifier", result=f"error:{e}", streamed=False)
+        print(f"[classifier warning: {e} — defaulting to CONVERSATIONAL]")
+    return "CONVERSATIONAL"
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# LOCAL INTENT ESCALATION DETECTOR
+#
+# Eliana is CONVERSATIONAL by default. THINKING and TASK are activities she
+# steps into from conversation on a clear signal — not gates she must pass
+# before she is allowed to speak. This detector is deterministic and local:
+# NO model call. It only fires on an obvious imperative/action opener (TASK)
+# or an explicit request for deliberate reasoning (THINKING). Anything
+# ambiguous stays CONVERSATIONAL — that is the safe default (no machine
+# action, no added latency). `classify_mode()` above is kept for
+# fallback/debugging but is no longer on the normal conversational path.
+# ─────────────────────────────────────────────────────────────────────────
+
+# Optional politeness / vocative lead-in that can precede an imperative verb.
+_LEAD_IN = r"(?:(?:hey|ok|okay|yo|hi|so|alright|eliana|please|now|could you|can you|would you|will you|i want you to|i need you to|i'd like you to|let's)\b[\s,]*)*"
+
+# Action verbs that, when they OPEN the utterance (after an optional lead-in),
+# signal an executable request.
+_TASK_VERBS = r"(open|launch|start|run|play|close|quit|kill|shut\s+down|reopen|relaunch|" \
+              r"fire\s+up|boot|" \
+              r"create|make|build|write|draft|generate|save|export|" \
+              r"delete|remove|rename|move|copy|organi[sz]e|" \
+              r"send|email|message|text|call|" \
+              r"search|google|look\s+up|find|browse|navigate|go\s+to|pull\s+up|" \
+              r"set|change|adjust|increase|decrease|raise|lower|mute|unmute|" \
+              r"turn(?=\s+(?:\w+\s+){0,3}(?:up|down|on|off)\b)|turn\s+(?:it\s+)?(?:up|down|on|off)|" \
+              r"install|update|upgrade|schedule|remind|add|put|download)"
+
+_TASK_RE = re.compile(rf"^\s*{_LEAD_IN}{_TASK_VERBS}\b", re.IGNORECASE)
+
+# §7: an action request embedded LATER in a spoken sentence, e.g.
+# "okay that's not what I meant, but can you open mafia?". High-precision:
+# a modal + (optional "you") + an action verb + at least one more word.
+_TASK_EMBEDDED_RE = re.compile(
+    rf"\b(?:can|could|would|will|would\s+you\s+mind)\s+(?:you\s+)?(?:please\s+)?"
+    rf"(?:go\s+(?:ahead\s+)?and\s+|just\s+)?{_TASK_VERBS}\s+\S",
+    re.IGNORECASE,
+)
+
+# Explicit requests for the deliberate reasoning pipeline. Deliberately
+# narrow: a plain "why do you think..." or "do you think..." is ordinary
+# conversation, NOT a Thinking request. Must stay deterministic (no LLM).
+_THINKING_RE = re.compile(
+    r"\b("
+    r"think\s+(?:carefully|hard|deeply|rigorously|properly|thoroughly|step[-\s]by[-\s]step)"
+    r"|think\s+(?:it\s+|this\s+|that\s+)?through\b"
+    r"|think\s+really\s+(?:carefully|hard|deeply)"
+    r"|really\s+think\s+(?:about|through)"
+    r"|reason\s+(?:carefully|rigorously|deeply|thoroughly|through|it\s+out|about\s+this)"
+    r"|work\s+(?:this|it)\s+(?:out|through)\s+(?:carefully|properly|rigorously|step[-\s]by[-\s]step)"
+    r"|take\s+your\s+time\s+(?:and|to)\s+(?:think|reason)"
+    r"|deliberate\s+(?:on|about|over)"
+    r"|do\s+(?:a|some)\s+deep\s+(?:dive|analysis|reasoning)"
+    r"|deep\s+dive\s+(?:on|into|about)"
+    r"|use\s+deep\s+reasoning"
+    r"|deep\s+reasoning\s+(?:on|about|for|here)"
+    # explicit "thinking mode" regime request
+    r"|(?:use|using|switch(?:ing)?\s+to|go(?:ing)?\s+(?:in)?to|enter|activate|turn\s+on)\s+thinking\s+mode"
+    r"|thinking\s+mode\s+(?:please|instead|for\s+this|on\s+this|here)"
+    r"|walk\s+(?:me\s+)?through\s+.*\s+step[-\s]by[-\s]step"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Subject extraction for an explicit THINKING request: everything after an
+# "about / on / of / over / regarding" pivot that follows a reasoning trigger.
+# A trivial referent ("this", "that", "it", ...) is treated as "no subject" so
+# the active/recent unresolved objective is recovered instead.
+_THINKING_TRIGGER = (
+    r"think(?:ing)?|reason(?:ing)?|deliberat\w*|analy[sz]e|analysis|"
+    r"deep\s+(?:dive|analysis|reasoning)|deep\s+reasoning|thinking\s+mode"
+)
+# subject after an "about/on/of/over/regarding" pivot following a reasoning trigger
+_THINKING_SUBJECT_RE = re.compile(
+    rf"\b(?:{_THINKING_TRIGGER})\b[\w\s'’-]*?\b(?:about|on|of|over|regarding)\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+# subject as the direct object of an analysis verb ("... and analyze X", "figure out X")
+_THINKING_SUBJECT_VERB_RE = re.compile(
+    r"\b(?:analy[sz]e|examine|evaluate|assess|figure\s+out|work\s+out|break\s+down|"
+    r"look\s+(?:closely\s+)?at)\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_TRIVIAL_SUBJECT_RE = re.compile(
+    r"^\s*(?:this|that|it|this\s+one|that\s+one|the\s+(?:thing|question|problem|topic|matter)"
+    r"|everything|all\s+of\s+(?:this|it|that)|the\s+above|my\s+question)\s*[.?!]*\s*$",
+    re.IGNORECASE,
+)
+_BARE_ACK_RE = re.compile(
+    r"^\s*(?:yeah|yes|no|nope|ok|okay|kk|k|sure|right|got\s+it|thanks?|ty|cool|nice|"
+    r"mhm|uh\s*huh|yep|yup)\s*[.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_thinking_escalation(text: str) -> bool:
+    """Deterministic: does this utterance explicitly ask for the deliberate
+    reasoning pipeline (incl. 'use thinking mode')? Same matcher the intent
+    detector uses — one source of truth, no LLM."""
+    return bool(_THINKING_RE.search((text or "").strip()))
+
+
+def thinking_request_subject(text: str) -> "str | None":
+    """The subject an explicit THINKING request carries in its own words, e.g.
+    'think deeply about whether X' -> 'whether X'. Returns None when the request
+    is a bare regime switch ('use thinking mode', 'think this through') or only
+    references a pronoun — the caller then recovers the unresolved objective."""
+    t = text or ""
+    m = _THINKING_SUBJECT_RE.search(t) or _THINKING_SUBJECT_VERB_RE.search(t)
+    if not m:
+        return None
+    subj = m.group(1).strip().strip(" .?!,:;")
+    if not subj or _TRIVIAL_SUBJECT_RE.match(subj) or len(subj.split()) < 2:
+        return None
+    return subj
+
+
+# "do you think ... through", "why does he think it through" — a question ABOUT
+# thinking, not a request TO think. Stays conversational even if _THINKING_RE hits
+# on a "think ... through" fragment — UNLESS it is an explicit regime request.
+_THINKING_QUESTION_RE = re.compile(
+    r"\b(?:do|does|did|don'?t|doesn'?t|would|wouldn'?t|why\s+do|why\s+does|"
+    r"how\s+do|how\s+does|when\s+do)\s+(?:you|he|she|they|we|i)\s+"
+    r"(?:ever\s+|really\s+|even\s+)?think\b",
+    re.IGNORECASE)
+_THINKING_MODE_PHRASE_RE = re.compile(
+    r"\b(?:thinking\s+mode|deep\s+reasoning|deep\s+analysis|deep\s+dive|deliberate|"
+    r"(?:think|reason)\s+(?:carefully|hard|deeply|rigorously|properly|thoroughly))",
+    re.IGNORECASE)
+
+
+def detect_intent_escalation(text: str) -> Optional[str]:
+    """Returns "TASK", "THINKING", or None (stay conversational). Pure local
+    logic — never makes a network call. NO conversational classifier LLM."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    if _THINKING_RE.search(t) and not (
+            _THINKING_QUESTION_RE.search(t) and not _THINKING_MODE_PHRASE_RE.search(t)):
+        return "THINKING"
+    if _TASK_RE.search(t) or _TASK_EMBEDDED_RE.search(t):
+        return "TASK"
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# §8 — DETERMINISTIC ACTION REGISTRY
+#
+# Known, verified machine actions run through a direct local executor — NO
+# Claude Agent reasoning, NO Task-cognition LLM call. Anything not in the
+# registry (open-ended / needs procedure) still falls through to Claude.
+# Small and extensible: add an entry, not a conditional.
+# ─────────────────────────────────────────────────────────────────────────
+ACTION_REGISTRY = {
+    "mafia": {
+        "aliases": ["mafia definitive edition", "mafia: definitive edition",
+                    "mafia de", "mafia"],
+        "kind": "steam_game",
+        "display_name": "Mafia: Definitive Edition",
+        "app_id": "1030840",                       # verified — do not change
+        "launch_uri": "steam://run/1030840",       # verified — do not change
+        "process_names": ["mafiadefinitiveedition"],
+    },
+}
+
+_ACTION_VERB_RE = re.compile(
+    r"\b(open|launch|start|run|play|fire\s+up|boot|pull\s+up|bring\s+up)\b", re.I)
+# past-tense / hypothetical / "question about" phrasings that must NOT fire
+_ACTION_NEGATIVE_RE = re.compile(
+    r"\b(opened|launched|started|ran|played|"
+    r"can you believe|what happens when|why does|why do you|remember when|"
+    r"used to|how do (?:you|i)|what does it (?:mean|do)|is it true that)\b", re.I)
+
+
+def resolve_registered_action(text: str) -> Optional[dict]:
+    """Deterministic: returns a registry entry or None. Needs an action verb
+    + a registered name, and rejects past-tense / hypothetical / asking-about
+    phrasings ("I opened Mafia yesterday", "can you believe I opened Mafia?",
+    "what happens when you open Mafia?")."""
+    t = (text or "").lower()
+    if not _ACTION_VERB_RE.search(t) or _ACTION_NEGATIVE_RE.search(t):
+        return None
+    for entry in ACTION_REGISTRY.values():
+        if any(re.search(rf"\b{re.escape(a)}\b", t) for a in entry["aliases"]):
+            return entry
+    return None
+
+
+def _is_process_running(process_names) -> bool:
+    """Cheap best-effort 'already running?' check (Windows tasklist)."""
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=4,
+        ).stdout.lower()
+    except Exception:
+        return False
+    return any(f"{n.lower()}.exe" in out or n.lower() in out for n in process_names)
+
+
+def _launch_uri(uri: str):
+    """Hand a URI (steam://, https://, ...) to the Windows shell. Returns
+    (ok, error_string)."""
+    try:
+        os.startfile(uri)  # ShellExecute — same mechanism as `start <uri>`
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+
+
+# ── Immediate acknowledgments for escalated turns ────────────────────────
+# §9: a task has distinct phases — ACK (instant, no LLM) -> EXECUTE ->
+# COMPLETE (reflects the ACTUAL result). Ack never promises a future tense
+# that execution has already fulfilled by the time it's spoken.
+_TASK_ACKS = [
+    "Yeah, one sec.",
+    "On it.",
+    "Sure, give me a moment.",
+    "Got it, hang on.",
+    "Okay, one sec.",
+    "Yep, one moment.",
+]
+_THINKING_ACKS = [
+    "Hmm, let me actually think about this.",
+    "Give me a second with this one.",
+    "Okay, let me sit with that for a moment.",
+    "One sec, thinking it through properly.",
+    "Right, let me work through this.",
+]
+_LAUNCH_DONE = [
+    "It's launching now.",
+    "It's opening.",
+    "Steam's bringing it up.",
+    "There it goes.",
+]
+_TASK_DONE_GENERIC = ["Okay, that's done.", "Done.", "Alright, handled."]
+
+
+def acknowledgment(kind: str) -> str:
+    return random.choice(_TASK_ACKS if kind == "TASK" else _THINKING_ACKS)
+
+
+def _phrase_completion(exec_result: str) -> str:
+    """Turn a raw executor result into a short natural completion line. No
+    LLM — template + light success/failure detection."""
+    r = (exec_result or "").strip()
+    low = r.lower()
+    if any(w in low for w in ("error", "failed", "could not", "couldn't", "unable to", "denied")):
+        first = r.split("\n", 1)[0][:180]
+        return f"That didn't go through — {first}"
+    if not r:
+        return random.choice(_TASK_DONE_GENERIC)
+    # keep it to one natural sentence
+    first = r.split("\n", 1)[0].strip()
+    if len(first) <= 160 and first:
+        return first if first[-1] in ".!?" else first + "."
+    return random.choice(_TASK_DONE_GENERIC)
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# §1 + §2 — REQUEST-LOCAL SEMANTIC TURN + Hume partial/revised handling
+#
+# Hume EVI can end a user turn early (premature endpointing on a pause or a
+# trailing "but"/"and") and then, when the user keeps talking, send a SECOND
+# CLM request with the fuller transcript. The first request must NOT become
+# an independent persistent turn (no history, no memory, no evaluation).
+# ─────────────────────────────────────────────────────────────────────────
+_SUPERSEDE_WINDOW = float(os.getenv("ELIANA_SUPERSEDE_WINDOW", "9"))
+_TAIL_FILLER_RE = eliana_history._TAIL_FILLER_RE
+
+# ─────────────────────────────────────────────────────────────────────────
+# TURN-TAKING / EXPLICIT-USER-OVERRIDE INTERRUPTION POLICY (2026-08-30)
+#
+# Eliana does NOT yield the floor merely because the user starts talking over
+# her. Three distinct events are told apart at CLM-request arrival:
+#
+#   TRANSCRIPT_REVISION  same utterance getting more complete (Hume premature
+#                        endpointing). Handled by _is_revision/_supersede as
+#                        before — the partial never becomes its own turn.
+#   ORDINARY_OVERLAP     the user speaks while Eliana is mid-answer, no force
+#                        phrase. Eliana keeps the floor: a short in-character
+#                        pushback, then she RESUMES the ORIGINAL response from
+#                        where it was cut (never regenerated). The overlap
+#                        request creates no turn of its own — history, memory
+#                        and the evaluator are untouched.
+#   FORCE_INTERRUPT      the transcript contains "Eliana stop" (case-insensitive,
+#                        punctuation-tolerant, may be embedded mid-sentence).
+#                        Absolute override: the active answer is abandoned (its
+#                        unspoken remainder is NOT persisted as delivered) and
+#                        the remainder of the user's utterance becomes the new
+#                        authoritative turn.
+#
+# Hume's own server-side VAD still stops TTS + aborts the in-flight CLM SSE
+# when the user talks past `interruption.min_interruption_ms` (config-level,
+# max 2000 ms — we can't disable it). So by the time we see a barge-in CLM
+# request, Hume has ALREADY stopped audio; our job is to decide whether to
+# resume the original text (overlap) or drop it (force), and Hume re-synthes-
+# izes whatever we stream back. The provider stream itself is preserved by a
+# background "pump" that fills turn.response_buffer to completion regardless
+# of whether the original SSE consumer is still attached.
+# ─────────────────────────────────────────────────────────────────────────
+_OVERLAP_WINDOW = float(os.getenv("ELIANA_OVERLAP_WINDOW", "15"))
+
+# "Eliana stop" — the explicit force-override phrase. Case-insensitive; only
+# punctuation / whitespace may sit between the two words (so "Eliana, can you
+# stop the music" does NOT match — that's an ordinary request). Matches even
+# when embedded in a longer sentence. Only the COMPLETE word "stop" triggers,
+# so a still-arriving partial ("Eliana", "Eliana sto") never fires early.
+_FORCE_INTERRUPT_RE = re.compile(
+    r"\beliana\b[\s,.\-–—:;!?]*\bstop\b[\s,.\-–—:;!?]*", re.IGNORECASE)
+_FORCE_REMAINDER_LEADIN_RE = re.compile(
+    r"^(?:because|and|but|so|then|,|for)\s+", re.IGNORECASE)
+
+
+def split_force_interrupt(text: str) -> tuple[bool, str]:
+    """(matched, remainder). `remainder` is everything after "Eliana stop",
+    with a single dangling lead-in conjunction trimmed so it reads as its own
+    turn. Deterministic — no LLM."""
+    if not text:
+        return False, ""
+    m = _FORCE_INTERRUPT_RE.search(text)
+    if not m:
+        return False, ""
+    remainder = text[m.end():].strip()
+    remainder = _FORCE_REMAINDER_LEADIN_RE.sub("", remainder).strip()
+    return True, remainder
+
+
+# Short, playful, personality-consistent floor-retention lines. NOT a single
+# hardcoded sentence — rotated so overlap after overlap doesn't sound canned.
+_OVERLAP_PUSHBACKS = [
+    "Hey, let me finish my thought — rude. If it's actually important, say 'Eliana stop'.",
+    "Oi, let me finish.",
+    "Rude. Let me finish the thought.",
+    "Hang on, I'm still talking.",
+    "Let me get through this — if it's urgent, 'Eliana stop' and I'm all yours.",
+    "You can bully the floor away from me with 'Eliana stop' if it matters. Otherwise let me finish.",
+    "One sec, still talking.",
+]
+_overlap_pushback_last = {"i": -1}
+
+
+def _overlap_pushback() -> str:
+    choices = [i for i in range(len(_OVERLAP_PUSHBACKS)) if i != _overlap_pushback_last["i"]]
+    i = random.choice(choices)
+    _overlap_pushback_last["i"] = i
+    return _OVERLAP_PUSHBACKS[i]
+
+
+def _sentence_boundary_before(text: str, pos: int) -> int:
+    """Largest index <= pos that starts a fresh sentence, so a resumed
+    response doesn't restart mid-word. 0 if none found."""
+    if pos <= 0 or pos > len(text):
+        pos = len(text)
+    cut = max((text.rfind(s, 0, pos) for s in (". ", "! ", "? ", ".\n", "!\n", "?\n", "\n")),
+              default=-1)
+    return cut + 1 if cut > 0 else 0
+
+
+# Text normalisation + revision detection live in eliana_history (single
+# source of truth — the canonical layer and this TurnContext-level machinery
+# must agree). Re-exported so existing call sites / tests keep working.
+_normalize_turn_text = eliana_history.normalize_turn_text
+_is_revision = eliana_history.is_revision
+
+
+class TurnContext:
+    """Everything REQUEST-LOCAL for one semantic turn. Concurrent CLM
+    requests get separate instances; nothing they mutate is shared, so
+    request A can never overwrite request B's trace / route / response."""
+
+    __slots__ = ("request_id", "raw_text", "norm_text", "prosody", "is_bootstrap",
+                 "route", "t_arrived", "status", "response", "trace", "task",
+                 "pending_eval", "turn_version", "source",
+                 # turn-taking / resume (2026-08-30)
+                 "response_buffer", "delivered_chars", "stream_done", "stream_error",
+                 "pump", "interrupted", "t_interrupted", "revised_prev",
+                 "history_snapshot", "ctx", "committed", "t_committed",
+                 # explicit THINKING-mode escalation (mid-response regime switch)
+                 "escalation_objective",
+                 # canonical-history turn ids this request produced (provenance)
+                 "canonical_user_id", "canonical_assistant_id")
+
+    def __init__(self, text, *, request_id=None, prosody=None,
+                 is_bootstrap=False, source="voice"):
+        self.raw_text = (text or "").strip()
+        self.norm_text = _normalize_turn_text(self.raw_text)
+        self.request_id = request_id or ("t-" + uuid.uuid4().hex[:8])
+        self.prosody = prosody or {}
+        self.is_bootstrap = bool(is_bootstrap)
+        self.source = source
+        self.route = None
+        self.t_arrived = _time.monotonic()
+        # in_flight|committed|superseded|cancelled|error|force_interrupted|overlap_ack
+        self.status = "in_flight"
+        self.response = ""
+        self.trace = None
+        self.task = None            # asyncio.Task running this turn (cancel target)
+        self.pending_eval = None    # this turn's off-path evaluator Task
+        self.turn_version = -1
+        # ── turn-taking / interruption-resume state ──
+        self.response_buffer = []   # every generated delta, filled to completion
+                                    # by the background pump even if the SSE detaches
+        self.delivered_chars = 0    # chars actually forwarded to Hume by the live SSE
+        self.stream_done = False
+        self.stream_error = None
+        self.pump = None            # asyncio.Task owning the provider stream
+        self.interrupted = False    # Hume told us the user talked over this turn
+        self.t_interrupted = None
+        self.revised_prev = None    # TurnContext this one superseded as a revision
+        self.history_snapshot = None
+        self.ctx = None
+        self.committed = False
+        self.t_committed = None
+        # set when an explicit "use thinking mode" barge-in abandons an active
+        # conversational turn: the FALLBACK objective THINKING runs on only when
+        # canonical history is unavailable/corrupted.
+        self.escalation_objective = None
+        self.canonical_user_id = None
+        self.canonical_assistant_id = None
+
+
+def register_incoming_turn(state: "ElianaState", turn: TurnContext) -> TurnContext:
+    """Called at request arrival, BEFORE dispatch. If `turn` revises a recent
+    still-live turn, mark the old one superseded (it will not commit) and, if
+    it already committed, undo its history/eval. Returns `turn`."""
+    for prev in reversed(state.turn_ledger):
+        if prev is turn or prev.status in ("superseded", "cancelled", "overlap_ack",
+                                           "force_interrupted"):
+            continue
+        recent = (turn.t_arrived - prev.t_arrived) <= _SUPERSEDE_WINDOW
+        if (prev.status == "in_flight" or recent) and _is_revision(prev.norm_text, turn.norm_text):
+            _supersede(state, prev, turn)
+            turn.revised_prev = prev
+        break  # only the single most-recent live turn is a candidate
+    state.turn_ledger.append(turn)
+    return turn
+
+
+def _prev_live_turn(state: "ElianaState", exclude: "TurnContext | None" = None) -> "TurnContext | None":
+    """Most recent turn that is still live or freshly finished — the candidate
+    an incoming barge-in would interrupt or resume."""
+    for t in reversed(state.turn_ledger):
+        if t is exclude:
+            continue
+        # A turn flagged `interrupted` stays a valid barge-in target even if
+        # the SSE-disconnect race left its status at "cancelled"/"completed"
+        # (the pump may still be filling it, or it just committed).
+        if (t.status in ("superseded", "cancelled", "overlap_ack",
+                         "force_interrupted", "error")
+                and not t.interrupted):
+            continue
+        return t
+    return None
+
+
+def _is_interruptible(prev: "TurnContext", turn: "TurnContext") -> bool:
+    """Is `prev` a conversational answer that `turn` (a barge-in) can resume?
+
+    Requires a real Hume `user_interruption` on `prev` (prev.interrupted) — two
+    genuinely concurrent-but-independent CLM requests (which Hume also sends)
+    must NOT be mistaken for the user talking over Eliana."""
+    if prev.is_bootstrap or prev.route != "CONVERSATIONAL":
+        return False
+    if not (prev.interrupted or prev.status == "interrupted"):
+        return False
+    if (turn.t_arrived - prev.t_arrived) > _OVERLAP_WINDOW:
+        return False
+    generated = sum(len(x) for x in prev.response_buffer)
+    has_remainder = generated > prev.delivered_chars or not prev.stream_done
+    return has_remainder
+
+
+def _safe_mark(_tr, _event: str, **meta) -> None:
+    """Best-effort trace mark. Diagnostics are NOT allowed to terminate a live
+    voice session: a metadata key that collides with TurnTrace.mark's own
+    positional parameter (the original AEC-verdict `label` crash) — or any other
+    trace failure — is caught, every meta key is re-namespaced and retried once,
+    and a final failure is logged and swallowed. Never raises. (The signature
+    uses `_event`, not `label`, so a literal `label=` in `meta` reaches the
+    retry path rather than colliding here.)"""
+    if _tr is None:
+        return
+    try:
+        _tr.mark(_event, **meta)
+        return
+    except TypeError:
+        try:
+            _tr.mark(_event, **{f"m_{k}": v for k, v in meta.items()})
+            return
+        except Exception as e:
+            _log_trace_failure(_event, e)
+    except Exception as e:
+        _log_trace_failure(_event, e)
+
+
+def _log_trace_failure(event: str, exc: BaseException) -> None:
+    try:
+        print(f"[trace warning: mark({event!r}) failed, continuing: "
+              f"{type(exc).__name__}: {exc}]", flush=True)
+    except Exception:
+        pass
+
+
+def classify_turn_relationship(state: "ElianaState", turn: "TurnContext") -> str:
+    """'force_interrupt' | 'thinking_escalation' | 'overlap' | 'normal'.
+
+    Preserves four distinct events. Order matters:
+      1. FORCE_INTERRUPT   — "Eliana stop" (absolute override)
+      2. TRANSCRIPT_REVISION — same utterance getting fuller (turn.revised_prev
+         is already set by register_incoming_turn); maps to 'normal' here so it
+         is never re-classified / duplicated as a THINKING escalation.
+      3. THINKING_ESCALATION — an explicit "use thinking mode" / "reason deeply
+         about this" spoken WHILE a conversational answer is still in flight:
+         abandon that answer (no ordinary-overlap pushback/resume) and reroute
+         the unresolved objective to THINKING.
+      4. ORDINARY_OVERLAP  — the user talks over a live answer with no force /
+         regime phrase: Eliana keeps the floor and resumes.
+    Deterministic — no LLM."""
+    matched, _ = split_force_interrupt(turn.raw_text)
+    if matched:
+        return "force_interrupt"
+    if turn.revised_prev is not None:
+        return "normal"
+    if is_thinking_escalation(turn.raw_text):
+        prev = _prev_live_turn(state, exclude=turn)
+        if (prev is not None and prev.route == "CONVERSATIONAL"
+                and not prev.is_bootstrap and not prev.committed
+                and prev.status in ("in_flight", "interrupted")
+                and (turn.t_arrived - prev.t_arrived) <= _OVERLAP_WINDOW):
+            return "thinking_escalation"
+        return "normal"   # a fresh THINKING turn — normal dispatch routes it
+    prev = _prev_live_turn(state, exclude=turn)
+    if prev is not None and _is_interruptible(prev, turn):
+        return "overlap"
+    return "normal"
+
+
+def _recent_unresolved_objective(state: "ElianaState",
+                                 exclude_turn: "TurnContext | None" = None) -> "str | None":
+    """FALLBACK ONLY (canonical history unavailable / corrupted): the last
+    substantive user turn to hand THINKING when an explicit escalation carries
+    no subject of its own. Canonical history + eliana_context.resolve_thinking_
+    objective are the primary mechanism. Deterministic — no LLM."""
+    try:
+        t = state.history.last_substantive_user()
+        if t is not None:
+            return t.text
+    except Exception:
+        pass
+    ex = exclude_turn.raw_text if exclude_turn is not None else None
+    for tc in reversed(state.turn_ledger):
+        if tc is exclude_turn:
+            continue
+        txt = (tc.raw_text or "").strip()
+        if txt and txt != ex and eliana_history.is_substantive(txt):
+            return txt
+    return None
+
+
+def _delivered_fragment(turn: "TurnContext") -> str:
+    """The assistant content actually delivered to Hume so far, backed up to
+    the last sentence boundary — 'as far as the current Hume integration can
+    reliably determine'. Never includes the unspoken remainder."""
+    buf = "".join(turn.response_buffer)
+    n = min(turn.delivered_chars, len(buf))
+    cut = _sentence_boundary_before(buf, n)
+    frag = buf[:cut].strip() if cut > 0 else buf[:n].strip()
+    return frag
+
+
+def apply_thinking_escalation(state: "ElianaState",
+                              turn: "TurnContext") -> "TurnContext | None":
+    """THINKING_ESCALATION: an explicit 'use thinking mode' spoken while a
+    conversational answer is streaming. Abandon that answer WITHOUT the
+    ordinary-overlap pushback/resume — the user asked for a different cognitive
+    regime, not a repeat. The abandoned turn is SUPERSEDED (its assistant text
+    is never committed to canonical history — see canonical-turn lifecycle);
+    the user turn it was answering stays in canonical history, so THINKING
+    resolves the referent from the dialogue. Distinct from FORCE_INTERRUPT
+    ('Eliana stop') and ORDINARY_OVERLAP."""
+    prev = _prev_live_turn(state, exclude=turn)
+    if prev is None or prev.committed:
+        return None
+    # fallback objective only — used if canonical history turns out empty
+    try:
+        lsu = state.history.last_substantive_user()
+        turn.escalation_objective = lsu.text if lsu is not None else prev.raw_text
+    except Exception:
+        turn.escalation_objective = prev.raw_text
+    prev.status = "superseded"   # reuses the pump's no-commit guard
+    _safe_mark(prev.trace, "thinking_escalation.abandoned_active_turn", by=turn.request_id)
+    if prev.pump is not None and not prev.pump.done():
+        prev.pump.cancel()
+    if prev.pending_eval is not None and not prev.pending_eval.done():
+        prev.pending_eval.cancel()
+    if state.active_turn is prev:
+        state.active_turn = None
+    return prev
+
+
+def _aec_echo_verdict() -> "dict | None":
+    """Acoustic-only self-echo read from eliana_aec, for the SECONDARY guard
+    below. Returns None if the AEC path isn't running. Never raises."""
+    try:
+        import eliana_aec
+        return eliana_aec.echo_likelihood()
+    except Exception:
+        return None
+
+
+def note_hume_interruption(state: "ElianaState") -> "TurnContext | None":
+    """Called from the EVI websocket loop on a `user_interruption` message —
+    the user talked over Eliana. Flags the active turn so the follow-up CLM
+    request is recognised as ORDINARY_OVERLAP even if its SSE has already been
+    torn down by Hume.
+
+    SECONDARY self-echo guard (acoustic echo cancellation is the PRIMARY
+    mechanism — see `eliana_aec`): if the AEC path is running and its purely
+    acoustic read of the last ~450 ms says this was almost certainly Eliana's
+    own speaker echo (reference was active, the APM's own VAD heard no
+    near-field voice AFTER cancellation, and the AEC had to remove most of the
+    mic energy), the interruption is dropped and Eliana keeps the floor. This
+    NEVER consults the transcript and NEVER suppresses genuine speech — the
+    decision is energy + VAD only. When AEC is off/unavailable the verdict is
+    None and the normal flow proceeds unchanged."""
+    prev = state.active_turn or _prev_live_turn(state)
+    verdict = _aec_echo_verdict()
+    if verdict is not None:
+        print(f"[AEC] user_interruption  ref_active={verdict.get('ref_active')} "
+              f"apm_voice={verdict.get('apm_voice')} echo_score={verdict.get('echo_score')} "
+              f"removed_db={verdict.get('removed_db')} -> {verdict.get('label')}",
+              flush=True)
+        # The AEC verdict dict contains its OWN `label` key, which collides with
+        # TurnTrace.mark()'s positional `label` param — namespace every verdict
+        # key (aec_*) and route through _safe_mark so a trace failure here can
+        # never terminate the live voice session.
+        if prev is not None:
+            _safe_mark(prev.trace, "aec.interruption_class",
+                       **{f"aec_{k}": verdict[k] for k in
+                          ("label", "echo_score", "ref_active", "apm_voice",
+                           "removed_db", "voice_frac", "resid_rms") if k in verdict})
+        try:
+            import eliana_aec
+            drop_at = eliana_aec.ECHO_DROP_THRESHOLD
+        except Exception:
+            drop_at = 0.85
+        if (verdict.get("label") == "LIKELY_ECHO"
+                and not verdict.get("apm_voice")
+                and float(verdict.get("echo_score", 0.0)) >= drop_at):
+            print("[AEC] dropping suspected self-echo interruption (reference active, "
+                  "no near-field voice post-AEC) - Eliana keeps the floor", flush=True)
+            if prev is not None:
+                _safe_mark(prev.trace, "aec.interruption_dropped_as_echo")
+            return prev  # do NOT flag prev.interrupted
+
+    if prev is not None:
+        prev.interrupted = True
+        prev.t_interrupted = _time.monotonic()
+        if prev.status in ("in_flight", "cancelled", "completed"):
+            prev.status = "interrupted"
+        _safe_mark(prev.trace, "hume.user_interruption")
+    print("[OVERLAP] Hume user_interruption signal"
+          + (f" (active turn {prev.request_id})" if prev is not None else " (no active turn)"),
+          flush=True)
+    return prev
+
+
+def apply_force_interrupt(state: "ElianaState", turn: "TurnContext") -> "TurnContext | None":
+    """FORCE_INTERRUPT: abandon the active answer. The unspoken remainder is
+    NEVER persisted. What WAS delivered to Hume (backed to the last sentence
+    boundary) is committed to canonical history as an INTERRUPTED assistant
+    turn — the autobiographical truth: the user asked, Eliana started, the user
+    cut her off. `prev.committed` stays False (this was not a natural
+    completion)."""
+    prev = _prev_live_turn(state, exclude=turn)
+    if prev is None:
+        return None
+    prev.status = "force_interrupted"
+    _safe_mark(prev.trace, "force_interrupt.abandoned_active_turn", by=turn.request_id)
+    if prev.pump is not None and not prev.pump.done():
+        prev.pump.cancel()
+    if prev.pending_eval is not None and not prev.pending_eval.done():
+        prev.pending_eval.cancel()
+    if not prev.committed and (prev.route or "CONVERSATIONAL") == "CONVERSATIONAL":
+        frag = _delivered_fragment(prev)
+        if frag:
+            try:
+                a = state.history.commit_assistant(
+                    frag, mode=prev.route or "CONVERSATIONAL",
+                    request_ids=[prev.request_id], status="interrupted",
+                    delivered_text=frag)
+                prev.canonical_assistant_id = a.id
+            except Exception as e:
+                print(f"[HISTORY] force-interrupt commit failed (non-fatal): {e}", flush=True)
+    if state.active_turn is prev:
+        state.active_turn = None
+    return prev
+
+
+def _supersede(state: "ElianaState", prev: TurnContext, new: TurnContext) -> None:
+    print(f"[turn] {new.request_id} supersedes partial turn {prev.request_id}: "
+          f"{prev.raw_text!r} -> {new.raw_text!r}")
+    prev.status = "superseded"
+    # a revised explicit-THINKING escalation inherits the objective the first
+    # one abandoned, so the fuller phrasing still reruns the SAME question.
+    if getattr(prev, "escalation_objective", None) and not new.escalation_objective:
+        new.escalation_objective = prev.escalation_objective
+    _safe_mark(prev.trace, "turn.superseded", by=new.request_id)
+    # cooperative stop — NOT task.cancel(); the old _run_* checks status per
+    # delta and returns cleanly so its SSE still ends with [DONE]. A superseded
+    # turn's assistant text is never committed (canonical commit is guarded on
+    # status). The user turn it revised is folded in commit_user().
+    if prev.pending_eval is not None and not prev.pending_eval.done():
+        prev.pending_eval.cancel()
+    if getattr(prev, "pump", None) is not None and not prev.pump.done():
+        prev.pump.cancel()
+    # If `prev` ALREADY committed its canonical user+assistant pair before this
+    # revision landed (Hume's first endpoint was short -> fast Terra -> commit,
+    # then Hume sent the fuller transcript a beat later), the cooperative stop
+    # above is too late. Retract those turns so ONE spoken utterance leaves
+    # exactly ONE canonical pair — the fuller `new` turn's own.
+    #
+    # Guard tightly: retract ONLY when this really is a premature-endpoint
+    # fragment growing into the full utterance — `new` is a genuinely FULLER
+    # version of `prev` (longer by a real margin) and `prev` was not itself a
+    # completed barge-in exchange. A bare retry / an exact-text repeat / the
+    # user simply saying the same thing again is a NEW turn, not a retract.
+    fuller = (len((new.norm_text or "")) > len((prev.norm_text or "")) + 3)
+    committed_ids = [i for i in (getattr(prev, "canonical_user_id", None),
+                                 getattr(prev, "canonical_assistant_id", None)) if i]
+    if committed_ids and fuller and not getattr(prev, "interrupted", False):
+        try:
+            state.history.retract(committed_ids)
+        except Exception as e:
+            print(f"[HISTORY] retract of superseded turn failed (non-fatal): {e}", flush=True)
+        prev.canonical_user_id = None
+        prev.canonical_assistant_id = None
+
+
+# ── sync generator -> async iterator bridge ──────────────────────────────
+async def _aiter_sync_gen(make_gen):
+    """Drive a blocking sync generator (e.g. an SSE stream from the provider)
+    on a worker thread and yield its items into the async world as they
+    arrive. Upstream exceptions are re-raised on the async side."""
+    q: asyncio.Queue = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    _SENTINEL = object()
+
+    def worker():
+        try:
+            for item in make_gen():
+                loop.call_soon_threadsafe(q.put_nowait, item)
+        except BaseException as e:  # surface provider errors to the consumer
+            loop.call_soon_threadsafe(q.put_nowait, e)
+        finally:
+            loop.call_soon_threadsafe(q.put_nowait, _SENTINEL)
+
+    threading.Thread(target=worker, name="eliana-stream", daemon=True).start()
+    while True:
+        item = await q.get()
+        if item is _SENTINEL:
+            return
+        if isinstance(item, BaseException):
+            raise item
+        yield item
+
+
+def _spawn_bg(coro, name: str) -> asyncio.Task:
+    """Schedule a background task (off-path evaluator/persistence) and make
+    any failure LOUD — a diagnostic requirement: an exception escaping a
+    fire-and-forget task must never be silently swallowed. Returns the task
+    so the §4 barrier can still await it."""
+    task = asyncio.create_task(coro, name=name)
+
+    def _done(t: asyncio.Task):
+        if t.cancelled():
+            print(f"[bg-task {name}] CANCELLED")
+            return
+        exc = t.exception()
+        if exc is not None:
+            import traceback
+            print(f"[bg-task {name}] EXCEPTION {type(exc).__name__}: {exc}")
+            traceback.print_exception(type(exc), exc, exc.__traceback__)
+
+    task.add_done_callback(_done)
+    return task
+
+
+async def run_task_turn(turn: "TurnContext", session: Session, state: "ElianaState",
+                         task_state: dict, defer_finalize: bool = False) -> dict:
+    """
+    Runs one open-ended Task-mode cognition turn (Claude Agent path — used
+    only when the deterministic registry doesn't cover the request), then —
+    if ready_to_execute — hands the serialized instruction to Session.send().
+
+    Returns a dict: {"user_facing", "state", "executed", "exec_result"} so
+    the caller can speak a COMPLETION that reflects the ACTUAL result (§9).
+    Canonical history commits are done by _run_task, not here.
+    """
+    text = turn.raw_text
+    _tr = trace.get()
+    bundle = await asyncio.to_thread(_make_context, "TASK", turn, state)
+    _log_context(bundle)
+    src_ids = [i for i in (turn.canonical_user_id,) if i]
+    try:
+        with trace.span("task_cognition"):
+            result = await asyncio.to_thread(
+                eliana_task.generate_task_response,
+                text, bundle.history_pairs, defer_finalize, _tr,
+                bundle.retrieved, bundle.evaluator_feedback, src_ids,
+            )
+    except ValueError as e:
+        print(f"[ERROR] {e}")
+        return {"user_facing": f"[Task error: {e}]", "state": "failed",
+                "executed": False, "exec_result": str(e)}
+
+    user_facing = result.get("user_facing_response", "")
+    tstate = result.get("task_state", "complete")
+
+    if tstate in {"awaiting_clarification", "awaiting_permission"}:
+        task_state["active"] = True
+        task_state["status"] = tstate
+        return {"user_facing": user_facing, "state": tstate,
+                "executed": False, "exec_result": ""}
+
+    task_state["active"] = True
+    task_state["status"] = "executing"
+
+    executed, exec_result = False, ""
+    executor_instruction = result.get("executor_instruction")
+    if tstate == "ready_to_execute" and executor_instruction is not None:
+        serialized = eliana_task.serialize_executor_instruction(executor_instruction)
+        print(f"\n[executor instruction]: {serialized}")
+        trace.span_start("executor")
+        exec_result = await session.send(serialized)
+        trace.span_end("executor")
+        executed = True
+        print("\n--- Executor Result ---")
+        print(exec_result)
+
+    task_state["active"] = False
+    task_state["status"] = None
+    return {"user_facing": user_facing, "state": tstate,
+            "executed": executed, "exec_result": exec_result or ""}
+
+
+class ElianaState:
+    """
+    Everything one running Eliana-JARVIS process needs to carry between
+    turns, bundled so it can be handed to process_user_turn() by either
+    the typed CLI loop or the Hume voice adapter — both reach the exact
+    same state, not two parallel copies of it.
+    """
+
+    def __init__(self):
+        # THE canonical semantic conversation ledger — one cross-mode source of
+        # truth for "what conversation occurred". Persisted locally; loads any
+        # prior session's record on start. Transport artifacts (streamed chunks,
+        # transcript revisions, premature-endpoint fragments, bootstrap prompts,
+        # superseded generations, transition acks, overlap pushbacks) never
+        # enter it. Every regime gets a bounded VIEW via eliana_context, never a
+        # different version.
+        self.history = eliana_history.ConversationHistory()
+
+        # Tiny in-memory task lock. While active and awaiting
+        # clarification or permission, intent detection is skipped entirely
+        # and input routes straight back to Task mode.
+        self.task_state = {"active": False, "status": None}
+
+        # Serializes the COMMIT (history append) + dispatch so two genuinely
+        # concurrent turns can't interleave their history writes. Held only
+        # across dispatch, not across the whole SSE stream lifecycle.
+        self.turn_lock = asyncio.Lock()
+
+        # §1/§2: recent semantic turns (TurnContext) for partial/revised
+        # detection, and a monotonic version stamped on each committed turn
+        # so a slow off-path evaluator can't overwrite newer feedback (§11).
+        self.turn_ledger: "deque[TurnContext]" = deque(maxlen=8)
+        # CONTINUE the persisted affect/eval version rather than restarting at 0.
+        # `eliana_affect.commit_from_evaluation` version-guards each turn's affect
+        # update against the value stored in affect_state.json; if this counter
+        # restarted at 0 every process, the first ~N turns of every session
+        # (N = the persisted turn_version) would be silently rejected as "stale"
+        # and NEITHER text nor voice affect/sensitivities would move. Seeding it
+        # here keeps the guard comparing like-for-like while still giving intra-
+        # process stale-write protection (turn N+1 > turn N).
+        try:
+            import eliana_affect
+            self.turn_version = max(0, eliana_affect.committed_turn_version())
+        except Exception:
+            self.turn_version = 0
+
+        # Most recent off-path evaluator Task — handed to trace.end_turn so
+        # its timing lands in the log. NOT a barrier: no turn ever waits on
+        # it (§11).
+        self.pending_post_turn: Optional[asyncio.Task] = None
+
+        # The conversational turn currently generating / most-recently spoken —
+        # the target a barge-in (ORDINARY_OVERLAP / FORCE_INTERRUPT) acts on.
+        self.active_turn: Optional[TurnContext] = None
+
+    # ── read-only compat views over the canonical ledger ──────────────
+    # These derive from self.history — the single source of truth. Anything
+    # that used to MUTATE state.*_history now commits through self.history
+    # (via the _run_* / _commit_* functions).
+    @staticmethod
+    def _plain(pairs):
+        return [{"input": p.get("input", ""), "response": p.get("response", "")} for p in pairs]
+
+    @property
+    def conversational_history(self) -> list:
+        return self._plain(self.history.all_pairs())
+
+    @property
+    def recent_history(self) -> list:
+        return self._plain(self.history.all_pairs())
+
+    @property
+    def thinking_history(self) -> list:
+        return self._plain(self.history.recent_pairs(
+            len(self.history.turns) + 4 or 1, exclude_pending_user=False,
+            mode_filter=("THINKING",)))
+
+    @property
+    def task_history(self) -> list:
+        return self._plain(self.history.recent_pairs(
+            len(self.history.turns) + 4 or 1, exclude_pending_user=False,
+            mode_filter=("TASK", "TASK_FAST", "TASK_LOCK")))
+
+
+async def process_user_turn(turn, session: Session, state: ElianaState):
+    """
+    THE reusable boundary: process one user turn (typed OR spoken).
+
+    ASYNC GENERATOR — yields Eliana's spoken-aloud text as it is produced.
+    `turn` is a TurnContext (voice path builds it with request id + prosody
+    + bootstrap flag) OR a plain str (typed CLI). Yields nothing for a
+    superseded partial turn or paths with no spoken response (e.g. /raw).
+
+    §11: there is NO post-turn barrier — a turn never waits on a previous
+    turn's evaluator. Evaluator feedback is read whenever it is committed.
+    """
+    if isinstance(turn, str):
+        turn = TurnContext(turn, source="typed")
+    turn.task = asyncio.current_task()
+
+    _trace_started_here = turn.trace is None
+    if _trace_started_here:
+        turn.trace = trace.begin(turn.source, turn.raw_text)
+        register_incoming_turn(state, turn)  # voice path already registered
+
+    if turn.status == "superseded":
+        # A fuller utterance already replaced this partial one. Emit nothing.
+        trace.mark("turn.superseded")
+        if _trace_started_here:
+            trace.end_turn(outcome="superseded")
+        return
+
+    trace.mark("turn.start", request_id=turn.request_id)
+    try:
+        async for delta in _dispatch_user_turn(turn, session, state):
+            yield delta
+    except asyncio.CancelledError:
+        if turn.status == "in_flight":
+            # A live detachable pump means this is a barge-in / client
+            # disconnect, not a genuine cancel — the pump will still finish
+            # and commit the ORIGINAL response (or a FORCE_INTERRUPT drops
+            # it). Mark it so the barge-in classifier can still see it.
+            if getattr(turn, "pump", None) is not None and not turn.pump.done():
+                turn.status = "interrupted"
+            else:
+                turn.status = "cancelled"
+        trace.mark("turn.cancelled", status=turn.status)
+        raise
+    finally:
+        if turn.status == "in_flight":
+            turn.status = "completed"
+        if _trace_started_here:
+            trace.end_turn(pending_task=state.pending_post_turn, outcome=turn.status)
+
+
+def _committed(turn: TurnContext) -> bool:
+    """Skip a commit/yield if the turn was superseded or cancelled while
+    running (§1)."""
+    return turn.status not in ("superseded", "cancelled")
+
+
+def _commit_user_turn(turn: TurnContext, state: ElianaState, mode: "str | None" = None) -> None:
+    """Record the semantic USER turn in the canonical ledger. Idempotent
+    (guarded on turn.canonical_user_id). Skipped for the synthetic bootstrap
+    prompt. A Hume transcript revision folds into the same canonical turn
+    inside commit_user()."""
+    if turn.canonical_user_id or turn.is_bootstrap:
+        return
+    revises = turn.revised_prev.request_id if turn.revised_prev is not None else None
+    try:
+        c = state.history.commit_user(turn.raw_text, request_ids=[turn.request_id],
+                                      mode=mode, revises=revises)
+        turn.canonical_user_id = c.id if c is not None else None
+    except Exception as e:
+        print(f"[HISTORY] commit_user failed (non-fatal): {e}", flush=True)
+
+
+def _log_context(bundle, *, extra: str = "") -> None:
+    try:
+        st = bundle.conversation_state
+        print(f"[CONTEXT] mode={bundle.mode} recent_turns={len(bundle.history_turns)} "
+              f"memories={len((bundle.retrieved or {}).get('retrieved_memories', []))} "
+              f"user_model={len((bundle.retrieved or {}).get('retrieved_user_model', []))} "
+              f"relationship={len((bundle.retrieved or {}).get('relationship', []))} "
+              f"self={len((bundle.retrieved or {}).get('self_model', []))} "
+              f"threads={len(st.open_threads) if st else 0}{(' ' + extra) if extra else ''}",
+              flush=True)
+    except Exception:
+        pass
+
+
+def _make_context(mode: str, turn: TurnContext, state: ElianaState):
+    """Blocking (retrieval + embedding) — call via asyncio.to_thread."""
+    return eliana_context.build_context(
+        mode, turn.raw_text, state.history, None,
+        prosody=(turn.prosody or None))
+
+
+async def _pump_conversational(turn: TurnContext, state: ElianaState, system_prompt: str):
+    """Owns the provider stream for one conversational turn. Fills
+    turn.response_buffer to completion regardless of whether the original SSE
+    consumer is still attached — so an ORDINARY_OVERLAP can resume the exact
+    ORIGINAL response and a plain client disconnect still lands the turn in
+    memory. Commits the turn (history + off-path evaluator) on NATURAL
+    completion only — never when superseded or force-interrupted."""
+    ec = eliana_conversational
+    _cm = ec.conversational_model()
+    # The pump is a detached task; bind its trace calls explicitly rather
+    # than relying on the ContextVar propagating intact across create_task.
+    tr = trace.bind(turn.trace)
+    tr.span_start("final_llm", streamed=True, max_tokens=2200,
+                  model_alias=_cm["alias"], provider=_cm["provider"], model=_cm["model"])
+    aborted = None
+    try:
+        async for delta in _aiter_sync_gen(
+            lambda: ec.stream_model(system_prompt, turn.raw_text, 2200)
+        ):
+            if turn.status in ("superseded", "force_interrupted"):
+                aborted = turn.status
+                break
+            turn.response_buffer.append(delta)
+    except asyncio.CancelledError:
+        aborted = aborted or "cancelled"
+        turn.stream_done = True
+        tr.span_end("final_llm", streamed=True, aborted="cancelled",
+                    chars=sum(len(x) for x in turn.response_buffer))
+        raise
+    except BaseException as e:
+        turn.stream_error = e
+        turn.stream_done = True
+        tr.span_end("final_llm", streamed=True, error=f"{type(e).__name__}: {e}")
+        return
+    turn.stream_done = True
+    response = "".join(turn.response_buffer).strip() or "..."
+    turn.response = response
+    tr.span_end("final_llm", streamed=True, chars=len(response),
+                aborted=aborted or False)
+    if aborted or turn.status in ("superseded", "force_interrupted"):
+        return
+    _commit_conversational(turn, state, response)
+
+
+def _commit_conversational(turn: TurnContext, state: ElianaState, response: str) -> None:
+    """Synchronous (no await) so concurrent turn commits can't interleave on
+    the event loop. Idempotent. Commits the delivered assistant turn to the
+    canonical ledger, then schedules the off-path evaluator / consolidation."""
+    if turn.committed:
+        return
+    ec = eliana_conversational
+    state.turn_version += 1
+    turn.turn_version = state.turn_version
+    _commit_user_turn(turn, state, mode="CONVERSATIONAL")
+    try:
+        a = state.history.commit_assistant(response, mode="CONVERSATIONAL",
+                                           request_ids=[turn.request_id])
+        turn.canonical_assistant_id = a.id
+    except Exception as e:
+        print(f"[HISTORY] commit_assistant failed (non-fatal): {e}", flush=True)
+    turn.status = "committed"
+    turn.committed = True
+    turn.t_committed = _time.monotonic()
+    _tr = turn.trace
+    trace.bind(_tr).mark("evaluator.deferred")
+    src_ids = [i for i in (turn.canonical_user_id, turn.canonical_assistant_id) if i]
+    turn.pending_eval = _spawn_bg(
+        asyncio.to_thread(ec.finalize_turn, turn.raw_text, response,
+                          turn.history_snapshot, turn.ctx, _tr, turn.turn_version, src_ids),
+        name=f"finalize-conv-{_tr.turn_id if _tr else '?'}",
+    )
+    state.pending_post_turn = turn.pending_eval
+
+
+async def _consume_from_buffer(turn: TurnContext):
+    """The ORIGINAL SSE consumer: yield turn.response_buffer as the pump fills
+    it, tracking how much actually reached Hume (turn.delivered_chars)."""
+    idx = 0
+    while True:
+        while idx < len(turn.response_buffer):
+            piece = turn.response_buffer[idx]
+            idx += 1
+            turn.delivered_chars += len(piece)
+            yield piece
+        if turn.stream_done:
+            if turn.stream_error is not None and turn.delivered_chars == 0:
+                raise turn.stream_error
+            return
+        await asyncio.sleep(0.02)
+
+
+async def _run_conversational(turn: TurnContext, state: ElianaState):
+    """Default path. Retrieve context -> build the ONE generation prompt
+    (affective/reflective cognition folded in) -> STREAM that single call via
+    a detachable background pump (turn-taking / resume). Evaluator +
+    persistence scheduled AFTER the last token, off-path (§11)."""
+    ec = eliana_conversational
+    ec._ensure_last_evaluation_loaded()
+
+    if turn.is_bootstrap:
+        turn.route = "GREETING"
+        async for d in _run_greeting(turn, state):
+            yield d
+        return
+
+    turn.route = "CONVERSATIONAL"
+    trace.mark("route.forced", mode="CONVERSATIONAL")
+
+    bundle = await asyncio.to_thread(_make_context, "CONVERSATIONAL", turn, state)
+    if not _committed(turn):     # superseded during retrieval -> leave no trace
+        return
+    _commit_user_turn(turn, state, mode="CONVERSATIONAL")
+    _log_context(bundle)
+    # carry prosody into the off-path finalize so the evaluator's USER-affect
+    # estimate can use it (prosody lives on bundle.prosody, not bundle.retrieved)
+    turn.ctx = dict(bundle.retrieved or {})
+    turn.ctx["prosody"] = bundle.prosody
+    turn.history_snapshot = bundle.history_pairs
+    system_prompt = await asyncio.to_thread(
+        ec.build_streaming_generation, turn.raw_text, bundle.history_pairs,
+        {"memory_section": bundle.memory_section, "last_feedback": bundle.evaluator_feedback},
+        bundle.sensitivities, None, bundle.prosody, bundle.affect,
+    )
+    if not _committed(turn):
+        return
+    ec._last_system_prompt = system_prompt
+
+    turn.pump = _spawn_bg(
+        _pump_conversational(turn, state, system_prompt),
+        name=f"pump-conv-{turn.trace.turn_id if turn.trace else '?'}",
+    )
+    state.active_turn = turn
+
+    _tr = trace.bind(turn.trace)
+    first = True
+    async for delta in _consume_from_buffer(turn):
+        if turn.status in ("superseded", "force_interrupted"):   # cooperative stop
+            _tr.mark("final_llm.aborted", status=turn.status)
+            return
+        if first:
+            _tr.mark("final_llm.first_token", streamed=True)
+            first = False
+        yield delta
+
+
+async def stream_overlap_response(ack_turn: TurnContext, prev: "TurnContext | None",
+                                  state: ElianaState):
+    """ORDINARY_OVERLAP: Eliana keeps the floor. Yield a short in-character
+    pushback, then RESUME `prev`'s original response from where delivery
+    stopped (backed up to the last sentence boundary). `ack_turn` creates no
+    conversational turn of its own — prev's history entry / evaluator are
+    whatever the pump commits, untouched by this."""
+    print("[OVERLAP] user interrupted active assistant turn", flush=True)
+    if prev is not None and prev.trace is not None:
+        prev.trace.mark("overlap.detected", by=ack_turn.request_id)
+    trace.mark("overlap.detected", prev_turn=(prev.request_id if prev else None))
+
+    pushback = _overlap_pushback()
+    print("[OVERLAP] Eliana retains floor", flush=True)
+    trace.mark("overlap.retains_floor")
+    if prev is not None:
+        prev.interrupted = False   # this overlap consumes the signal
+    yield pushback
+
+    if prev is None:
+        return
+
+    consumed = len(prev.response_buffer)
+    so_far = "".join(prev.response_buffer[:consumed])
+    resume_at = _sentence_boundary_before(so_far, prev.delivered_chars)
+    tail = so_far[resume_at:]
+    resumed = False
+    if tail.strip():
+        resumed = True
+        print("[OVERLAP] original response resumed", flush=True)
+        if prev.trace is not None:
+            prev.trace.mark("overlap.resumed", from_char=resume_at)
+        trace.mark("overlap.resumed", from_char=resume_at)
+        prev.delivered_chars = len(so_far)
+        yield " " + tail
+
+    # keep streaming any still-arriving chunks of the ORIGINAL response
+    while not prev.stream_done or consumed < len(prev.response_buffer):
+        if consumed < len(prev.response_buffer):
+            piece = prev.response_buffer[consumed]
+            consumed += 1
+            prev.delivered_chars += len(piece)
+            if not resumed:
+                resumed = True
+                print("[OVERLAP] original response resumed", flush=True)
+                trace.mark("overlap.resumed")
+            yield piece
+            continue
+        await asyncio.sleep(0.02)
+
+    trace.mark("overlap.complete", resumed=resumed)
+
+
+async def _run_greeting(turn: TurnContext, state: ElianaState):
+    """§6: Hume's synthetic 'Speak your greeting to the user.' is a bootstrap
+    event, NOT user speech. Generate a real greeting, but do NOT feed the
+    fake user text to memory/user-model/narrative/evaluator."""
+    ec = eliana_conversational
+    turn.route = "GREETING"
+    trace.mark("route.forced", mode="GREETING")
+    bundle = await asyncio.to_thread(
+        eliana_context.build_context, "GREETING", "", state.history, None)
+    _log_context(bundle)
+    seed = ("[The voice session just started. Greet the user naturally as Eliana — "
+            "warm, brief, in your own voice, one or two sentences, no menu of options.]")
+    system_prompt = await asyncio.to_thread(
+        ec.build_streaming_generation, seed, bundle.history_pairs,
+        {"memory_section": bundle.memory_section, "last_feedback": bundle.evaluator_feedback},
+        bundle.sensitivities, None, None, bundle.affect,
+    )
+    _cm = ec.conversational_model()
+    trace.span_start("final_llm", streamed=True, max_tokens=400,
+                     model_alias=_cm["alias"], provider=_cm["provider"], model=_cm["model"])
+    parts, first = [], True
+    async for delta in _aiter_sync_gen(lambda: ec.stream_model(system_prompt, seed, 400)):
+        if first:
+            trace.mark("final_llm.first_token", streamed=True)
+            first = False
+        parts.append(delta)
+        yield delta
+    greeting = "".join(parts).strip() or "Hey — I'm here."
+    trace.span_end("final_llm", streamed=True, chars=len(greeting))
+    turn.response = greeting
+    turn.status = "committed"
+    # Eliana remembers she greeted (continuity) — an assistant-only canonical
+    # turn, mode=GREETING. The synthetic "Speak your greeting" control string
+    # never enters the ledger. No evaluator / no memory distillation.
+    try:
+        a = state.history.commit_assistant(greeting, mode="GREETING", status="greeting",
+                                           request_ids=[turn.request_id])
+        turn.canonical_assistant_id = a.id
+    except Exception as e:
+        print(f"[HISTORY] greeting commit failed (non-fatal): {e}", flush=True)
+    trace.mark("greeting.no_evaluator")
+
+
+async def _run_thinking(turn: TurnContext, state: ElianaState, ack: bool,
+                        recover_objective: bool = False):
+    """Thinking activity. Short transition ACK (no model call, NOT persisted as
+    dialogue), then the deliberate pipeline STREAMING only the final visible
+    answer, then the off-path Thinking evaluator + phi update.
+
+    `recover_objective` (auto-escalation + mid-response 'use thinking mode',
+    NOT the manual /think prefix): the message stays as the user said it; if it
+    is a bare mode-control phrase ('can you use thinking mode for this?'),
+    THINKING resolves the referent from the CANONICAL DIALOGUE it is handed —
+    we do NOT rewrite the utterance into a guessed old question. An explicit
+    subject in the request ('use thinking mode and analyze X') wins. The
+    escalation_objective / active_objective heuristic is used ONLY when
+    canonical history has no substantive user turn (empty / corrupted).
+    eliana_thinking.py / Phi are untouched.
+    """
+    turn.route = "THINKING"
+    trace.mark("route.forced", mode="THINKING")
+    # commit the user turn FIRST so the just-abandoned substantive question is
+    # visible to THINKING as prior (unanswered) dialogue; the escalation turn
+    # itself is the trailing pending turn that recent() excludes.
+    _commit_user_turn(turn, state, mode="THINKING")
+    if not _committed(turn):
+        return
+
+    bundle = await asyncio.to_thread(_make_context, "THINKING", turn, state)
+    if not _committed(turn):
+        return
+
+    subject = thinking_request_subject(turn.raw_text) if recover_objective else None
+    gen_message, src = eliana_context.resolve_thinking_objective(
+        turn.raw_text, state.history, bundle.conversation_state,
+        explicit_subject=subject,
+        escalation_objective=getattr(turn, "escalation_objective", None))
+    bundle.escalation_source = src
+    _log_context(bundle, extra=f"escalation_source={src}")
+    print(f"[THINKING] escalation source={src}", flush=True)
+    print(f"[THINKING] current={turn.raw_text!r}"
+          + (f"  gen_message={gen_message!r}" if gen_message != turn.raw_text else ""), flush=True)
+    trace.mark("thinking.objective", source=src,
+               rewritten=(gen_message != turn.raw_text))
+
+    if ack:
+        ack_text = acknowledgment("THINKING")
+        trace.mark("ack.emitted", kind="THINKING", text=ack_text)
+        yield ack_text
+    if not _committed(turn):
+        return
+
+    _tr = turn.trace
+    src_ids = [i for i in (turn.canonical_user_id,) if i]
+    trace.span_start("thinking_pipeline")
+    parts = []
+    spoke_any = False
+    async for frag in _aiter_sync_gen(lambda: eliana_thinking.stream_thinking(
+            gen_message, bundle.history_pairs, _tr,
+            retrieved=bundle.retrieved, evaluator_feedback=bundle.evaluator_feedback,
+            source_turn_ids=src_ids)):
+        if turn.status in ("superseded", "force_interrupted", "cancelled"):
+            trace.mark("thinking.aborted", status=turn.status)
+            return
+        if not frag:
+            continue
+        parts.append(frag)
+        if not spoke_any:
+            spoke_any = True
+            yield (" " if ack else "") + frag
+        else:
+            yield frag
+    trace.span_end("thinking_pipeline")
+    if not _committed(turn):
+        return
+
+    answer = "".join(parts).strip() or "I don't have an answer to give here."
+    turn.response = answer
+    turn.status = "committed"
+    try:
+        a = state.history.commit_assistant(answer, mode="THINKING",
+                                           request_ids=[turn.request_id])
+        turn.canonical_assistant_id = a.id
+    except Exception as e:
+        print(f"[HISTORY] thinking commit failed (non-fatal): {e}", flush=True)
+
+    trace.mark("evaluator.deferred")
+    turn.pending_eval = _spawn_bg(
+        asyncio.to_thread(eliana_thinking.run_pending_finalize),
+        name=f"finalize-thinking-{_tr.turn_id if _tr else '?'}",
+    )
+    state.pending_post_turn = turn.pending_eval
+
+
+async def _run_registered_game(turn: TurnContext, entry: dict, state: ElianaState):
+    """§8/§9 fast path: ACK -> direct launch (NO Claude Agent) -> COMPLETE
+    reflecting the actual result."""
+    turn.route = "TASK_FAST"
+    trace.mark("route.forced", mode="TASK_FAST", action=entry["display_name"])
+    _commit_user_turn(turn, state, mode="TASK_FAST")
+    ack = acknowledgment("TASK")
+    trace.mark("ack.emitted", kind="TASK", text=ack)
+    yield ack
+
+    trace.span_start("executor", kind="registered_steam_game")
+    running = await asyncio.to_thread(_is_process_running, entry["process_names"])
+    if running:
+        status, msg = "already_running", "It's already open."
+    else:
+        ok, err = await asyncio.to_thread(_launch_uri, entry["launch_uri"])
+        if ok:
+            status, msg = "launched", random.choice(_LAUNCH_DONE)
+        else:
+            status, msg = "failed", f"Couldn't launch it — {err}"
+    trace.span_end("executor", status=status)
+    trace.mark("task.completion_emitted", status=status)
+    print(f"[TASK_FAST] {entry['display_name']} -> {status}")
+    yield " " + msg
+
+    if _committed(turn):
+        state.turn_version += 1
+        turn.turn_version = state.turn_version
+        line = f"{ack} {msg}"
+        try:
+            a = state.history.commit_assistant(line, mode="TASK_FAST",
+                                               request_ids=[turn.request_id])
+            turn.canonical_assistant_id = a.id
+        except Exception as e:
+            print(f"[HISTORY] task-fast commit failed (non-fatal): {e}", flush=True)
+        turn.status = "committed"
+        turn.response = line
+    # No evaluator LLM for a trivial registered action.
+
+
+async def _run_task(turn: TurnContext, session: Session, state: ElianaState, ack: bool):
+    """Task activity. Registered deterministic actions take the fast path;
+    everything else: ACK (instant) -> Claude Agent cognition+execution ->
+    COMPLETION reflecting the actual result."""
+    entry = resolve_registered_action(turn.raw_text)
+    if entry is not None and entry.get("kind") == "steam_game":
+        async for d in _run_registered_game(turn, entry, state):
+            yield d
+        return
+
+    turn.route = "TASK"
+    trace.mark("route.forced", mode="TASK")
+    _commit_user_turn(turn, state, mode="TASK")
+    if ack:
+        ack_text = acknowledgment("TASK")
+        trace.mark("ack.emitted", kind="TASK", text=ack_text)
+        yield ack_text
+    if not _committed(turn):
+        return
+
+    result = await run_task_turn(turn, session, state, state.task_state, defer_finalize=True)
+    if not _committed(turn):
+        return
+
+    if state.task_state["active"]:
+        # awaiting clarification/permission — speak the question itself and
+        # record it as a delivered assistant turn (the follow-up reply pairs
+        # with it).
+        q = result.get("user_facing")
+        if q:
+            yield (" " if ack else "") + q
+            try:
+                a = state.history.commit_assistant(q, mode="TASK", request_ids=[turn.request_id])
+                turn.canonical_assistant_id = a.id
+            except Exception as e:
+                print(f"[HISTORY] task clarification commit failed (non-fatal): {e}", flush=True)
+        return
+
+    # completed — speak a completion that reflects the actual outcome
+    if result.get("executed"):
+        completion = _phrase_completion(result.get("exec_result", ""))
+    else:
+        completion = result.get("user_facing") or random.choice(_TASK_DONE_GENERIC)
+    trace.mark("task.completion_emitted")
+    yield (" " if ack else "") + completion
+    turn.status = "committed"
+    turn.response = completion
+    try:
+        a = state.history.commit_assistant(completion, mode="TASK", request_ids=[turn.request_id])
+        turn.canonical_assistant_id = a.id
+    except Exception as e:
+        print(f"[HISTORY] task commit failed (non-fatal): {e}", flush=True)
+
+    trace.mark("evaluator.deferred")
+    _tr = turn.trace
+    turn.pending_eval = _spawn_bg(
+        asyncio.to_thread(eliana_task.run_pending_finalize),
+        name=f"finalize-task-{_tr.turn_id if _tr else '?'}",
+    )
+    state.pending_post_turn = turn.pending_eval
+
+
+async def _dispatch_user_turn(turn: TurnContext, session: Session, state: ElianaState):
+    text = turn.raw_text
+    async with state.turn_lock:
+        trace.mark("turn_lock.acquired")
+
+        # ── manual overrides (typed CLI) — explicit, skip intent detection ──
+        if text.startswith("/conversation "):
+            turn.raw_text = text[len("/conversation "):]
+            trace.mark("route.forced", mode="CONVERSATIONAL")
+            async for d in _run_conversational(turn, state):
+                yield d
+            return
+        if text.startswith("/think "):
+            turn.raw_text = text[len("/think "):]
+            trace.mark("route.forced", mode="THINKING")
+            async for d in _run_thinking(turn, state, ack=False):
+                yield d
+            return
+        if text.startswith("/task "):
+            turn.raw_text = text[len("/task "):]
+            trace.mark("route.forced", mode="TASK")
+            async for d in _run_task(turn, session, state, ack=False):
+                yield d
+            return
+        if text.startswith("/raw "):
+            trace.mark("route.forced", mode="RAW")
+            result = await session.send(text[len("/raw "):])
+            print("\n--- Result ---")
+            print(result)
+            return
+
+        # ── bootstrap greeting (Hume synthetic) ──
+        if turn.is_bootstrap:
+            async for d in _run_greeting(turn, state):
+                yield d
+            return
+
+        # ── task lock: awaiting clarification/permission -> straight to Task ──
+        if state.task_state["active"] and state.task_state["status"] in {"awaiting_clarification", "awaiting_permission"}:
+            trace.mark("route.forced", mode="TASK_LOCK")
+            async for d in _run_task(turn, session, state, ack=False):
+                yield d
+            return
+
+        # ── DEFAULT: conversational. Local deterministic escalation only —
+        # NO classifier LLM. ──
+        trace.span_start("intent_detector")
+        escalation = detect_intent_escalation(text)
+        if escalation is None and resolve_registered_action(text) is not None:
+            escalation = "TASK"  # embedded imperative for a KNOWN action
+        trace.span_end("intent_detector", result=escalation or "CONVERSATIONAL")
+
+        if escalation == "TASK":
+            print("[escalated: TASK]")
+            async for d in _run_task(turn, session, state, ack=True):
+                yield d
+            return
+        if escalation == "THINKING":
+            print("[escalated: THINKING]")
+            # recover_objective: a bare "use thinking mode" / "think this
+            # through" reroutes the recent unresolved question; an explicit
+            # "think deeply about X" uses X directly.
+            async for d in _run_thinking(turn, state, ack=True, recover_objective=True):
+                yield d
+            return
+
+        async for d in _run_conversational(turn, state):
+            yield d
+
+
+def _print_inspection(cmd: str, state: "ElianaState") -> None:
+    """CLI-only continuity inspection. Prints concise views — never full private
+    stores with embeddings, never full prompts."""
+    import eliana_memory as _m
+    try:
+        if cmd == "/history":
+            for t in state.history.recent(20, exclude_pending_user=False):
+                tag = f"{t.role}/{t.mode or '-'}/{t.status}"
+                txt = t.visible_text.replace("\n", " ")
+                print(f"  [{t.id}] {tag:28} {txt[:110]}")
+            print(f"  ({len(state.history.turns)} canonical turns total)")
+        elif cmd == "/state":
+            print(json.dumps(state.history.snapshot_state(
+                _m.retrieve_pending_threads("")).as_dict(), indent=2))
+        elif cmd == "/relationship":
+            for e in _m.strip_embeddings(_m.load_relationship()):
+                print(f"  ({e.get('confidence',0):.2f} {e.get('stability','?'):9} "
+                      f"obs={e.get('observation_count',1)}) {e.get('text','')}")
+        elif cmd == "/self":
+            for e in _m.strip_embeddings(_m.load_self_model()):
+                print(f"  ({e.get('confidence',0):.2f} {e.get('stability','?'):9} "
+                      f"{e.get('kind','?')}) {e.get('text','')}")
+        elif cmd == "/threads":
+            for t in _m.strip_embeddings(_m.load_pending_threads()):
+                print(f"  [{t.get('status','?'):9}] ({t.get('importance',0):.2f}) {t.get('topic','')}")
+        elif cmd in ("/memory",):
+            for e in _m.strip_embeddings(_m.load_memories())[-20:]:
+                print(f"  ({e.get('confidence',0):.2f} obs={e.get('observation_count',1)}) {e.get('text','')}")
+        elif cmd == "/user":
+            for e in _m.strip_embeddings(_m.load_user_model()):
+                print(f"  ({e.get('confidence',0):.2f} {e.get('stability','?')}) {e.get('text','')}")
+        elif cmd == "/narrative":
+            print("  " + (_m.load_narrative() or "(none)"))
+        elif cmd == "/affect":
+            import eliana_affect as _af
+            print(_af.describe())
+    except Exception as e:
+        print(f"  [inspection error: {e}]")
+
+
+async def main():
+    session = Session()
+    state = ElianaState()
+
+    print("Eliana is conversational by default. She steps into TASK / THINKING on a clear cue.")
+    print("Manual overrides: /conversation <text>  /think <text>  /task <text>  /raw <text>")
+    print("Inspect: /history  /state  /relationship  /self  /threads  /memory  /narrative  /affect")
+    print("Voice: /voice  /voice <name>\n")
+
+    try:
+        while True:
+            # input() on a thread so the event loop stays free to run the
+            # previous turn's off-path evaluator during the user's think-time
+            instruction = await asyncio.to_thread(input, "\nInstruction (or 'quit'): ")
+            if instruction.lower() == "quit":
+                break
+            if not instruction.strip():
+                continue
+
+            cmd = instruction.strip().lower()
+            if cmd == "/voice" or cmd.startswith("/voice "):
+                import eliana_voice
+                print(await eliana_voice.handle_voice_command(instruction))
+                continue
+            if cmd in ("/history", "/state", "/relationship", "/self", "/threads",
+                       "/memory", "/user", "/narrative", "/affect"):
+                _print_inspection(cmd, state)
+                continue
+
+            print("Working...\n")
+
+            # Consume the streaming turn, printing tokens as they arrive.
+            spoke = False
+            async for delta in process_user_turn(instruction, session, state):
+                if not delta:
+                    continue
+                if not spoke:
+                    print("Eliana: ", end="", flush=True)
+                    spoke = True
+                print(delta, end="", flush=True)
+            if spoke:
+                print()
+    finally:
+        await session.close()
+
+
+async def main_voice():
+    """Voice entrypoint: python executor.py --voice. Typed input keeps
+    working normally (python executor.py) — voice mode is opt-in, never
+    mandatory, and never starts a microphone/Hume connection on its own."""
+    import eliana_voice
+    session = Session()
+    state = ElianaState()
+    try:
+        await eliana_voice.run_voice_mode(session, state)
+    finally:
+        await session.close()
+
+
+async def main_ui():
+    """Web entrypoint: python executor.py --ui. Starts the Eliana V-Model
+    interface (eliana_ui.py) — a read-only view layer over THIS same
+    Session + ElianaState. Text and browser-voice turns both reach
+    process_user_turn(); the CLI / Hume paths are untouched and this never
+    starts a microphone or a Hume connection."""
+    import eliana_ui
+    session = Session()
+    state = ElianaState()
+    try:
+        await eliana_ui.run_ui_mode(session, state)
+    finally:
+        await session.close()
+
+
+async def main_clm_server():
+    """Bootstrap entrypoint: python executor.py --clm-server. Brings up
+    ONLY the local CLM HTTP endpoint (the same one --voice uses) with no
+    Hume connection and no HUME_CONFIG_ID requirement, so a tunnel has
+    something live to point at while you create your first Hume EVI
+    config in the dashboard. See CLAUDE.md's one-time Hume setup."""
+    import eliana_voice
+    session = Session()
+    state = ElianaState()
+    try:
+        await eliana_voice.run_clm_server_only(session, state)
+    finally:
+        await session.close()
+
+
+def _parse_model_arg(argv) -> Optional[str]:
+    """--model <alias> or --model=<alias>. Selects the CONVERSATIONAL preset
+    only (Thinking / Task / evaluator / embeddings unaffected)."""
+    for i, a in enumerate(argv):
+        if a == "--model" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--model="):
+            return a.split("=", 1)[1]
+    return None
+
+
+if __name__ == "__main__":
+    _alias = _parse_model_arg(sys.argv)
+    try:
+        _alias, _preset = eliana_conversational.set_conversational_model(_alias)
+    except KeyError as e:
+        _avail = ", ".join(eliana_conversational.CONVERSATIONAL_MODELS)
+        print(f"Unknown conversational model preset {e.args[0]!r}.\nAvailable: {_avail}")
+        sys.exit(2)
+    print(f"[MODEL] Conversational: {_alias} -> {_preset['provider']} / {_preset['model']}")
+    print("[MODEL] (Thinking, Task/Claude-Agent, evaluator, embeddings, deterministic actions unaffected)")
+
+    if "--voice" in sys.argv:
+        asyncio.run(main_voice())
+    elif "--clm-server" in sys.argv:
+        asyncio.run(main_clm_server())
+    elif "--ui" in sys.argv:
+        asyncio.run(main_ui())
+    else:
+        asyncio.run(main())

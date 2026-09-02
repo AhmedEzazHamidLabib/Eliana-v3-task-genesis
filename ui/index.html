@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ELIANA · V-Model</title>
+<link rel="stylesheet" href="/ui/styles.css" />
+<script>
+  // avatar asset manifest — see ui/avatar/manifest.json (placeholder asset;
+  // required real-asset layers documented there and in the final report).
+  window.ElianaAvatarManifestURL = "/ui/avatar/manifest.json";
+</script>
+</head>
+<body>
+<div id="app" data-phase="idle">
+
+  <!-- ═══════════════  LEFT · V-MODEL STAGE  ═══════════════ -->
+  <aside class="col col-left">
+    <div class="avatar-stage" id="avatar-stage">
+      <!-- the asset renderer mounts its SVG/canvas here -->
+      <div class="stage-vignette"></div>
+
+      <header class="brand">
+        <div class="brand-line">
+          <span class="wordmark">ELIANA</span>
+          <span class="brand-glyph">✦</span>
+        </div>
+        <div class="brand-sub">V&#8209;MODEL COMPANION</div>
+      </header>
+
+      <nav class="side-nav" id="side-nav">
+        <button class="sn-btn active" data-nav="live"><span class="sn-ico">❝</span>Conversation</button>
+        <button class="sn-btn" data-nav="STATE"><span class="sn-ico">◷</span>State</button>
+        <button class="sn-btn" data-nav="CONTEXT"><span class="sn-ico">❖</span>Memory</button>
+        <button class="sn-btn" data-nav="EVALUATOR"><span class="sn-ico">⚖</span>Evaluator</button>
+        <button class="sn-btn" data-nav="PROMPT"><span class="sn-ico">✎</span>Prompt</button>
+        <button class="sn-btn" data-nav="RUNTIME"><span class="sn-ico">⧗</span>Runtime</button>
+      </nav>
+
+      <div class="avatar-status">
+        <span id="phase-dot" class="phase-dot"></span>
+        <span id="phase-label">idle</span>
+        <span class="asset-tag" id="asset-tag" title="Real Eliana base artwork — a flat portrait; independent facial rigging is a later stage (see ui/avatar/manifest.json)">base portrait</span>
+      </div>
+      <div class="avatar-badge">
+        <span class="badge-orb"></span>
+        <span class="badge-text">
+          <b id="badge-name">terra</b>
+          <i>ONLINE</i>
+        </span>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ═══════════════  CENTER · CONVERSATION  ═══════════════ -->
+  <main class="col col-center">
+    <header class="top-bar">
+      <div class="tb-group">
+        <span class="tb-label">Mode</span>
+        <span class="tb-value" id="tb-mode">Conversation</span>
+      </div>
+      <div class="tb-group">
+        <span class="tb-label">Status</span>
+        <span class="tb-value" id="tb-status">Ready</span>
+      </div>
+      <canvas class="tb-wave" id="tb-wave" width="220" height="30"></canvas>
+      <div class="tb-right">
+        <span class="model-pill" id="model-pill">
+          <span class="mp-dot"></span><span id="model-pill-text">…</span>
+        </span>
+        <span class="voice-pill" id="voice-pill" title="Active voice engine">
+          <span id="voice-pill-text">browser</span>
+        </span>
+        <button class="tb-icon" id="tts-toggle" title="Spoken replies (TTS)">
+          <svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M3 9v6h4l5 5V4L7 9H3Zm13.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4Z"/></svg>
+        </button>
+        <button class="tb-icon" id="mic-toggle" title="Microphone">
+          <svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12Z"/></svg>
+        </button>
+        <button class="tb-icon" id="settings-toggle" title="Reduced motion &amp; renderer">
+          <svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 .1-1 7.6 7.6 0 0 0-.1-1l2-1.6-2-3.4-2.4 1a7.3 7.3 0 0 0-1.7-1L14.8 3H9.2l-.4 2.6a7.3 7.3 0 0 0-1.7 1l-2.4-1-2 3.4L4.7 11a7.6 7.6 0 0 0 0 2L2.7 14.6l2 3.4 2.4-1a7.3 7.3 0 0 0 1.7 1l.4 2.6h5.6l.4-2.6a7.3 7.3 0 0 0 1.7-1l2.4 1 2-3.4Zm-7.4 3a4 4 0 1 1 0-8 4 4 0 0 1 0 8Z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="settings-pop" id="settings-pop" hidden>
+      <label><input type="checkbox" id="reduced-motion-toggle" /> Reduce avatar motion</label>
+      <div class="settings-note">Renderer: <b id="settings-renderer">…</b></div>
+    </div>
+
+    <div class="chat-card">
+      <div id="transcript" class="transcript" aria-live="polite">
+        <div class="day-divider"><span>Today</span></div>
+      </div>
+
+      <div class="composer">
+        <div id="partial-transcript" class="partial-transcript" hidden></div>
+        <div class="input-wrap">
+          <textarea id="input" rows="1" placeholder="Message Eliana…"></textarea>
+          <button id="send-btn" class="send-btn" title="Send">
+            <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M3 20.5 21 12 3 3.5 3 10l12 2-12 2 0 6.5Z"/></svg>
+          </button>
+          <button id="mic-btn" class="mic-btn" title="Hold or tap to talk">
+            <svg viewBox="0 0 24 24" width="17" height="17"><path fill="currentColor" d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V22h2v-3.08A7 7 0 0 0 19 12Z"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="bottom-strip">
+      <span class="bs-item"><span class="bs-k">Voice</span><b id="bs-voice" class="bs-off">Off</b></span>
+      <span class="bs-item"><span class="bs-k">Spoken replies</span><b id="bs-tts" class="bs-on">On</b></span>
+      <span class="bs-item"><span class="bs-k">Memory</span><b class="bs-on">Active</b></span>
+      <span class="bs-item"><span class="bs-k">TTS voice</span><b id="bs-tts-voice" class="bs-on">Browser</b></span>
+      <span class="bs-item bs-hint" id="voice-note"></span>
+    </div>
+  </main>
+
+  <!-- ═══════════════  RIGHT · LIVE STATE  /  TURN INSPECTOR  ═══════════════ -->
+  <aside class="col col-right">
+
+    <!-- ── LIVE PANELS ── -->
+    <div id="right-live">
+      <section class="panel panel-emo">
+        <h3>Eliana&#8217;s State <span class="panel-tag live">Live</span></h3>
+        <div class="emo-split">
+          <div class="emo-block" id="el-emotions"></div>
+          <svg class="radar" id="el-radar" viewBox="0 0 172 150" aria-hidden="true"></svg>
+        </div>
+      </section>
+
+      <section class="panel panel-emo">
+        <h3>User Detection <span class="panel-tag estimate">Eliana&#8217;s estimate</span></h3>
+        <div class="emo-split">
+          <div class="emo-block" id="us-emotions"></div>
+          <svg class="radar" id="us-radar" viewBox="0 0 172 150" aria-hidden="true"></svg>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h3>Cognitive Sensitivities</h3>
+        <div class="sens-grid" id="sens-grid"></div>
+      </section>
+
+      <div class="panel-row">
+        <section class="panel">
+          <h3>Relationship</h3>
+          <div class="mini-bars" id="rel-bars"></div>
+        </section>
+        <section class="panel" id="panel-voice" hidden>
+          <h3>Voice Evidence</h3>
+          <canvas id="voice-wave" height="26"></canvas>
+          <div class="voice-scores" id="voice-scores"></div>
+          <div class="voice-caption">tone only — not ground truth</div>
+        </section>
+      </div>
+
+      <section class="panel" id="panel-rel-entries" hidden>
+        <h3>Relationship Notes</h3>
+        <div class="rel-entries" id="rel-entries"></div>
+      </section>
+
+      <section class="panel">
+        <h3>Evaluator <span class="panel-tag" id="eval-tag">Idle</span></h3>
+        <div class="eval-line"><span id="eval-dot" class="eval-dot"></span><span id="eval-turn">—</span></div>
+        <div class="eval-feedback" id="eval-feedback"></div>
+      </section>
+    </div>
+
+    <!-- ── TURN INSPECTOR (same column) ── -->
+    <div id="right-inspector" hidden>
+      <div class="insp-head">
+        <div>
+          <div class="insp-title">Turn Inspector</div>
+          <div class="insp-sub" id="insp-sub">—</div>
+        </div>
+        <button id="return-live" class="return-live">&#8592; Live</button>
+      </div>
+      <nav class="insp-tabs">
+        <button class="insp-tab active" data-tab="STATE">State</button>
+        <button class="insp-tab" data-tab="CONTEXT">Context</button>
+        <button class="insp-tab" data-tab="PROMPT">Prompt</button>
+        <button class="insp-tab" data-tab="EVALUATOR">Evaluator</button>
+        <button class="insp-tab" data-tab="RUNTIME">Runtime</button>
+      </nav>
+      <div class="insp-body" id="insp-body"></div>
+    </div>
+
+  </aside>
+</div>
+
+<script src="/ui/avatar.js"></script>
+<script src="/ui/hume-voice.js"></script>
+<script src="/ui/app.js"></script>
+</body>
+</html>

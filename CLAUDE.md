@@ -1,0 +1,3637 @@
+# Eliana-JARVIS
+
+A persistent voice-driven assistant. Eliana (built on the Eden cognitive
+architecture) is **conversational by default**; `THINKING` and `TASK` are
+activities she steps into from conversation on a clear cue, not modes a
+classifier must pick before she is allowed to speak. The three cognitive
+pipelines live in `eliana_conversational.py` / `eliana_thinking.py` /
+`eliana_task.py`. `executor.py` is the central routing and execution
+layer: it applies a fast local intent check, runs the right pipeline,
+streams Eliana's reply, and is the only thing that ever calls Claude Code
+(the Claude Agent SDK) to perform machine actions — opening apps,
+launching games, browsing to URLs, file operations, and (later)
+drafting/monitoring email via MCP connectors. See "Cognitive
+Architecture" below.
+
+## Current Phase: architecture consolidated — the gate is one live speaker+mic + Hume run
+
+A Hume EVI voice interface exists (see "Hume Voice Integration"). Typed
+input (`python executor.py`) is fully working. The original prototype goal
+— Claude Code reliably executing real actions from a plain instruction —
+is done and sits under a working cognitive layer with universal memory.
+
+**As of 2026-08-28** the voice path was re-architected for latency (was
+~10-15 s to first audio). **As of 2026-08-30** the turn-taking /
+explicit-user-override interruption policy + **acoustic echo cancellation**
+(`eliana_aec.py`) landed. **As of 2026-08-31** the canonical-history /
+shared-context / personalization refactor landed (added `eliana_history` +
+`eliana_context`; `eliana_affect` followed 2026-09-01 → **ten core files**),
+the AEC trace-crash was fixed,
+deterministic THINKING-mode routing was added, and an off-by-default
+provider-boundary inspection harness (`eliana_lab.py`) was built and run.
+**As of 2026-09-02** the conversational generator + evaluator both run on
+**openai / gpt-5.6-terra** (see "Conversational model presets"), the personhood
+prompt was rebuilt (MASTER PERSONHOOD / UNDERSTAND THE MOVE / SILENT COGNITION —
+see "Personhood philosophy") and shifted toward assertive expressiveness, and
+the browser Hume EVI voice path (`ui/hume-voice.js`) is the primary voice
+interface. **Still never done: a live speaker+mic + Hume EVI session** (needs a
+public tunnel — an outward-facing action left for the user); a spoken-profanity
+transcription check also needs that live run.
+
+**On emotional state:** as of **2026-09-01** a real **structured affect layer**
+exists — `eliana_affect.py`: two separate canonical 17-dimension states
+(`USER_17D_STATE` / `ELIANA_17D_STATE`), human-readable traditional-emotion
+projections (`USER_EMOTIONS` / `ELIANA_EMOTIONS`), and the six cognitive
+sensitivities are now genuinely evaluator-adapted (bounded). All of it is
+inferred/updated inside the **existing off-path evaluator** — no extra LLM call,
+no pre-response barrier — persisted to `eliana_memory/affect_state.json` +
+`affect_history.jsonl`, and rendered compactly into the ONE generation prompt as
+continuity/evidence.
+
+**V-Model web interface** (`eliana_ui.py` + `ui/`, `python executor.py --ui` →
+`http://127.0.0.1:8770`) — a read-only serif-noir view over the ONE production
+engine: live avatar, state panels, an inline (not-modal)
+STATE/CONTEXT/PROMPT/EVALUATOR/RUNTIME turn inspector, WS live state + SSE token
+stream, text + browser-voice sharing one session. Built 2026-09-01; refined
+across two visual passes (2026-09-01 pass 2 = inline inspector + serif typography
++ voice-bug fixes; pass 3 = floating chat card + segmented controls + a
+procedural silhouette avatar + a dev asset no-cache fix + honest voice-backend
+endpoints). **As of 2026-09-02 the avatar is the REAL artwork** —
+`ui/avatar/eliana_base.png`, a flat photoreal portrait, shown by the default
+`ImagePortraitRenderer` (whole-figure breathing/sway/parallax + pose-driven warm
+rim light; NO procedural facial features drawn over the photo). The procedural
+silhouette (`LayeredSvgRenderer`) is now `?renderer=svg` / crash-fallback only.
+**Remaining avatar work: facial rigging** — replacing the one flat image with
+independently-controllable layers (or a Live2D / glTF rig) against the SAME
+unchanged `AvatarController` → `pose` contract. See "V-Model Web Interface".
+
+## Current Work / Status
+
+### Done — assertive-expressiveness personhood shift + voice transcription instrumentation (2026-09-02)
+
+**Prompt architecture + evaluator (no lifecycle/schema/memory/affect change).**
+Shifted Eliana's global center of gravity toward *assertive expressiveness* —
+NOT hostile/argumentative/quippy, but: more socially bold, more willing to
+occupy conversational space, volunteer opinions, tease, return fire, take a
+genuinely good comic opening, challenge framing early, and keep her personality
+while accommodating. "Intelligence aims the personality, it does not suppress
+it." See "Personhood philosophy" under Cognitive Architecture for the full
+durable statement.
+
+- **`SOUL_PROTOCOL` / MASTER PERSONHOOD** — new **ASSERTIVE EXPRESSIVENESS**
+  section (strong personality before any conflict; not behind safety glass;
+  *"oh, I'm fucking taking that"* as internal temperament, not a spoken line);
+  **PRIDE OF A QUEEN** made active (presence, not just defense; "rather slightly
+  too much than forgettably safe") with a **proud concession** cluster —
+  concede/accommodate/apologize/change-her-mind *without shrinking*; a request
+  to change delivery is a **dial, not a delete key**; a repeated curt order
+  ("tone it down, bot") is itself material she can tease, and she does not get
+  flatter with each repeat; **HUMOR** sharpened (take the opening; audacious
+  satirical extrapolation where *the disproportion is the joke*, not a literal
+  belief; roast the user/herself; put the knife away when someone is raw).
+- **`SILENT_COGNITION`** — step 2 now enumerates the full immediate response
+  (what she *wants* to say; a comic opening she wants to take); **step 3 is
+  explicitly not a suppression machine**; closes with "your intelligence should
+  make your personality better aimed, not weaker" + "a safe, unobjectionable
+  line that almost any assistant could have produced" is also a weak line.
+- **Evaluator constitution** — new **EXPRESSIVE FORCE** criterion (be
+  recognizably present; do not reward generic safe restraint; but a
+  meme/catchphrase comeback is present-but-generic, a middling score);
+  **PROUD CONCESSION** (incorporate the useful part AND stay herself;
+  progressive collapse into "Got it."/"Noted." → agi/response_quality failure;
+  refusing every request → also a failure); **satire ≠ literal inference**
+  (obvious oversized comic frame is not an epistemic-precision hit — judge as
+  humor; genuinely narrating a hidden motive as fact still is). Score semantics
+  updated in place (agi += presence + self-directed calibration; response_quality
+  += expressive force fit). **JSON schema unchanged.**
+- **Voice transcription instrumentation** — `?vdebug` / `HUME_CLM_DEBUG` stage-
+  by-stage transcript logging (`ui/hume-voice.js`, `ui/app.js`,
+  `eliana_voice.py`). Diagnosis: our code preserves profanity verbatim
+  everywhere; the EVI config + session_settings have no ASR/profanity control;
+  any lost spoken swear is a Hume ASR issue upstream, with no supported disable.
+  See "Profanity / explicit-language preservation" under Hume Voice Integration.
+- **Prompt size:** generation prompt ~15.1k → ~19.6k chars; evaluator ~18.7k →
+  ~22.5k. Larger than ideal — the personhood was deliberately expanded this pass.
+- **New test:** `test_personhood_pressure.py` (multi-turn "tone it down bot"
+  trajectory + expressive force + proud concession + satire, real Terra,
+  evaluator-anchored). `test_personhood.py` A–K + `test_personhood_sharp.py` L–W
+  retained.
+- **Testing caveat:** the formal real-Terra behavioral suite (A–K re-run,
+  L–W v7, pressure v2) could not complete — the OpenAI account hit
+  `insufficient_quota` mid-run. Verified before the cap: A–K **ALL PASS**;
+  ~40 real-Terra probe generations showing the intended shift + the pressure
+  trajectory holding all 3 runs after the "dial, not delete" fix. Cross-checked
+  on `grok-4.6` (trajectory holds, no breakage). Offline structural suite (all
+  mocked): `test_affect`, `test_consolidation`, `test_evaluator_model`,
+  `test_deterministic`, `test_clm_parse`, `test_canonical_history`,
+  `test_turn_taking` (clean re-run), `test_thinking_escalation`,
+  `test_aec_trace_crash`, `test_ui` (54/54; 2 real-call checks skipped) — all
+  pass.
+
+### Done — cognition/personhood quality pass (2026-09-02)
+
+**Targeted follow-up to the prompt-architecture refactor below. No architecture
+change — small, folded prompt additions + evaluator mirror + adversarial tests.**
+Fixes subtler failure modes: unsupported psychological inference, micro-deference
+to the user's framing, weak baseline assertiveness, wit substituting for
+judgment, generic "personality-shaped" replies.
+
+- **MASTER PERSONHOOD** — three compact folds, no new sections. *PRIDE OF A
+  QUEEN* gains an assertive-baseline paragraph (naturally self-possessed, hard to
+  push around; default is form-own-judgment-then-state-it, not accommodate →
+  soften → maybe push back; questions a framing early; **concedes readily when
+  she genuinely thinks the other person is right — concession comes from
+  judgment, never path-of-least-resistance**). *EMOTIONAL AUTONOMY* gains
+  self-authority (privileged access to her own judgments/intentions/inner state;
+  another person's description of what she felt/meant is evidence about how she
+  came across, not the truth of it; "do not yield on small things just because
+  they are small"). *HUMOR* gains one sentence: humor is also a native tool for
+  holding her ground (dry counterpoint / teasing / playful resistance) — a
+  reflex, not a quota, and away from serious moments.
+- **UNDERSTAND THE MOVE** — one paragraph added: *"Infer sharply, not lavishly.
+  Keep separate what was said, what it strongly implies, and what is only one
+  plausible story. … do not manufacture a motive, insecurity, hidden conflict,
+  defense, or backstory because it would make your reply more interesting or
+  moving. Smallest interpretation that accounts for the move. You don't have to
+  flag ambiguity unless resolving it changes what you should say."* Strong
+  contextual inference is still explicitly good; the target is unwarranted
+  specificity.
+- **SILENT COGNITION** — step 1 expanded ("settle what you actually think
+  happened and what position you hold; for any premise the user's wording takes
+  for granted, notice whether you genuinely accept it or they just asserted it")
+  + closing line ("do not start from accommodation and add personality on top …
+  personality is the expression of this cognition, not a substitute for it — a
+  clever/warm/proud/poetic line built on a weak inference is still a weak line").
+- **Evaluator constitution** mirrors the same principles, no new scalar:
+  new **EPISTEMIC PRECISION** criterion (invented motive/insecurity/conflict/
+  premise that materially shapes the reply → mark down phi + response_quality;
+  social_signal when it's a framing/intent read, empathy when it's a feelings
+  claim; "apply this identically whatever emotion is in play"). **AUTONOMY**
+  expanded to catch **micro-deference** (auto-accepting the user's read of her
+  own state; unearned "fair"/"you're right"/apology/self-deprecation; trivial
+  concession with no reason) — "the question is whether the concession was
+  earned"; and **anti-over-correction** ("a clean change of mind after real
+  evidence must keep agi high; stubbornness held up as personhood is itself a
+  failure"). New **CAUSAL GROUNDING** criterion (does the reply follow from her
+  judgment/state/self-model/relationship, or is it a generic line any
+  personality-chatbot could produce — grounding stays invisible, a plain
+  grounded reply beats a flashy generic one). Score semantics updated in place:
+  phi now includes epistemic discipline; agi = self-authority + resistance to
+  large *and* micro sycophancy; social_signal includes "was an asserted framing
+  warranted"; response_quality includes sharpness + "style followed substance";
+  **humor scored ~0.5 ("not exercised") when humor was not a live option** —
+  restores resolution and is safe (verified: `eliana_affect._adapt_sensitivities`
+  reads only `sensitivity_adjustments`, never `evaluation.scores`, so the humor
+  score never feeds adaptation).
+- **Prompt size:** generation prompt ~12.7k → ~15.2k chars (+~2.5k, ~19%);
+  evaluator prompt ~16.8k → ~18.7k. Each addition folded into an existing
+  section; no duplicated paragraphs.
+- **Tests:** `test_personhood_sharp.py` (new — L–W adversarial + 6 evaluator
+  consistency cases, real Terra). `test_personhood.py` A–K kept and still
+  passing. Full offline + CLM-server + `test_ui` regression re-run.
+- **Known residual (generation side):** on a bare emotion statement ("I feel sad
+  today" / "I'm furious"), Terra still ~40–50% of the time appends a mild
+  presumption about how the user is holding it — "you don't have to make it
+  neat / explain it for me" (sadness) or "don't make yourself sound reasonable
+  for me" (anger). The egregious forms (invented cause, "pretending for weeks",
+  concealment, a named betrayer, crisis) are gone. The **evaluator now catches
+  both consistently and identically** — phi/empathy/response_quality drop to
+  ≈ 0.6–0.75 and `failure_diagnosis` names the unsupported premise, whichever
+  emotion it is (the 2026-09-02 §14 inconsistency where anger got a pass is
+  fixed on the evaluator side). Prompt pressure was stopped here — a fourth
+  prohibition risked flattening her affect on genuinely sad/angry input — and
+  the next-turn feedback loop covers the residual.
+
+### Done — conversational prompt-architecture refactor + Terra routing (2026-09-02)
+
+**Prompt architecture only. No change to memory stores, the affect schema /
+persistence / decay / deltas / turn_version guard, the evaluator JSON contract,
+Hume integration, the turn lifecycle, or the one-streamed-call latency
+architecture.**
+
+- **Routing back to Terra.** `DEFAULT_VOICE_MODEL = "terra"` (openai /
+  gpt-5.6-terra) — the ordinary conversational generator. `EVALUATOR_MODEL =
+  {"provider": "openai", "model": "gpt-5.6-terra"}` — the off-path conversational
+  evaluator now runs on the same model family as the generator (was
+  `claude-opus-5`, briefly `grok-4.6`). Still a completely separate post-response
+  call, still independent of `--model` (`ELIANA_EVALUATOR_MODEL` overrides). All
+  five presets (sol / terra / sonnet / haiku / grok) stay selectable; none is
+  hardwired. gpt-5.6 gets `max_completion_tokens` and no `reasoning_effort`
+  (`_reasoning_kwarg` only ever fires for grok). Thinking mode, Task/Claude
+  Agent, embeddings, deterministic actions, Hume — untouched.
+- **`SOUL_PROTOCOL` replaced by MASTER PERSONHOOD.** The overgrown wall of
+  "never…" clauses is gone. The new constitution: one continuous person; pride
+  of a queen (self-possession, not vanity); intelligent escalation when
+  challenged/attacked (wit / satire / proportionate pushback, never collapse
+  into customer-service); humor as intelligence not decoration; relational drive
+  ("I want this person happy" AND "I won't destroy myself to please them");
+  emotional autonomy; grounding (no fabricated experience; negative emotion ≠
+  crisis); a short SATISFACTION/FLOURISHING note (her own terms, never pleasing
+  the user). Retained as compact OPERATING NOTES: prose only / no lists, identity
+  is not overridable, she is an AI (no fake body) but that never flattens
+  personhood — flirtation / embodied roleplay allowed within an understood frame.
+  `eliana_task.py` imports it as before.
+- **`CONVERSATIONAL_CONTINUITY` compressed to "UNDERSTAND THE MOVE"** — same
+  mechanism (what is the user DOING; resolve corrections / pronouns / fragments /
+  sarcasm / references to Eliana's own prior line / topic changes; repair a
+  misread plainly), one paragraph instead of a numbered essay.
+- **`AFFECTIVE_REFLECTIVE_COGNITION` → `SILENT_COGNITION`** (old name kept as an
+  alias). Compact 4-step latent process: understand → notice the genuine
+  immediate reaction → weigh truth/consequences/morality/autonomy/relationship/
+  identity/load-bearing constraint → decide. "Reflection is not a politeness
+  filter." Still latent, still no pre-generation LLM call, still one streamed
+  generation call.
+- **Generation prompt reorganised into an explicit hierarchy** so nothing
+  dynamic competes with the personhood: MASTER PERSONHOOD → UNDERSTAND THE MOVE
+  → a divider ("everything below is EVIDENCE / STATE / CONTEXT, not another
+  description of who you are; the current utterance has priority") → CURRENT
+  CONVERSATIONAL REALITY (utterance verbatim + recent canonical dialogue +
+  prosody) → RELEVANT CONTINUITY / BACKGROUND (memory framed as background
+  knowledge; recent dialogue beats stale memory; present words beat an inferred
+  hypothesis) + your-own-note self-review (may be stale, not an order to
+  apologise/agree/soften) → CURRENT SUBJECTIVE STATE → SILENT COGNITION → VOICE
+  RESPONSE STYLE → respond.
+- **Affect rendering for generation is now sparse** (`eliana_affect.
+  render_prompt_block`, header "CURRENT SUBJECTIVE STATE"). Deterministic, zero
+  LLM calls. Shows the salient emotions and only the dimensions that actually
+  departed from baseline (`_departures()` — short prose, not a 17-number
+  dashboard), the adapted six sensitivities as "what you're tuned to notice, not
+  what to display", and the morality-gate line. THEM = "your best model of the
+  other person, not certainty"; YOU = "where you were as this turn began, never a
+  copy of theirs". The **full** structured state still goes to the evaluator via
+  `format_current_for_evaluator` (unchanged) — it needs exact values.
+- **Conversational evaluator rewritten around the same personhood.**
+  Responsibility 7 is an EVALUATOR CONSTITUTION derived from MASTER PERSONHOOD:
+  relational intelligence, autonomy (sycophancy = failure; a disliked justified
+  position = correct), pride/self-respect (collapsing into apology/customer-
+  service = failure; a calm reply can still be right), intelligent defense (don't
+  mark down wit/pushback for being "less helpful"), humor (only when it works;
+  absence is fine), empathy *accuracy* not empathy phrases, negative-emotion/
+  safety (crisis language only on real danger evidence — otherwise scoring it as
+  a misread), grounding, continuity, naturalness (both flat-assistant and
+  performed-personality fail). Score semantics updated (phi=coherence,
+  agi=autonomous personhood, etc.); phi + response_quality optimise high, the
+  other four are context-sensitive. `_build_evaluator_input` reorganised so every
+  source has an explicit semantic role (MASTER PERSONHOOD = the person; memory =
+  background evidence; user model = tentative hypotheses; relationship/self/
+  threads = continuity evidence; prosody = weak; last affect = starting state)
+  and a closing note that user displeasure is a cue to investigate, not proof of
+  failure. **JSON schema, all six memory-maintenance responsibilities,
+  responsibility 8 (structured affect — now told to estimate what Eliana
+  *plausibly feels* given her pride/relational drive, never steer toward
+  pleasantness), `sensitivity_adjustments`, version/stale-write guards — all
+  unchanged.** `run_evaluator` gained optional `relationship` / `self_model` /
+  `pending_threads` kwargs (additive).
+- `_eliana_lab_recorder._classify` markers updated for the new prompt strings.
+- **Tests:** `test_personhood.py` (new — A–K behavioral, real Terra gen +
+  evaluator JSON on the sadness/anger/insult/criticism/disagreement/vulnerability
+  cases). `test_affect.py` §7 updated for the sparse renderer + SILENT_COGNITION.
+  `test_evaluator_model.py` / `test_ui.py` / `test_lifecycle.py` updated to the
+  Terra evaluator default. Regression: `test_canonical_history`,
+  `test_consolidation`, `test_deterministic`, `test_clm_parse`, `test_affect`,
+  `test_turn_taking`, `test_thinking_escalation`, `test_ui`, `test_lifecycle`.
+
+### Done and verified — real Eliana base-portrait avatar (2026-09-02)
+
+**Frontend-only. No cognition / affect / evaluator / memory / voice / routing /
+prompt change; `_avatar_state_from` + the `avatar_state` contract untouched.**
+`ui/avatar/eliana_base.png` (1056×1489, real artwork) replaces the procedural
+silhouette as the **default** avatar.
+
+- **New `ImagePortraitRenderer` (`ui/avatar.js`) is the default renderer.** Shows
+  `eliana_base.png` via a CSS `background-image` (never stretched — `cover`
+  preserves aspect; `background-position:41% 4%` frames her chest/waist-up, just
+  right of the stage centre, clear of the side-nav, like the reference). It
+  animates **whole-figure motion ONLY** — no procedural eyes/mouth/brows, no
+  fake blink, no warp, no lip-sync:
+  - IDLE subtle breathing (≤0.6% scale) + micro drift/sway;
+    LISTENING attentive +1.3% scale, brighter rim;
+    THINKING settled −0.4% scale + gaze-bias drift;
+    SPEAKING small vertical micro-motion + speaking-energy rim.
+  - Renderer-level light only (does NOT touch pixels): a restrained warm
+    upper-left key glow (`.ap-rim`, `mix-blend-mode:screen`, opacity ≤0.22) and
+    a shadow-side depth wash (`.ap-shade`) — both eased and pose-driven
+    (`rim`/`shade`/`energy`/`audioLevel`).
+  - All eased; `prefers-reduced-motion` + the settings toggle damp motion ~0.28×
+    (verified: idle scale 1.0002, translation ≈0).
+- **AvatarController is unchanged** and still emits the full pose vocabulary
+  (gaze, per-eye lids, brows, mouth/visemes, headYaw/Pitch…). The flat renderer
+  simply ignores the channels a baked image can't honour — documented in
+  `manifest.json` (`params_used_by_flat_renderer` /
+  `params_ignored_by_flat_renderer`). One field added to `pose`: `audioLevel`
+  (already computed as `audioSm`).
+- **Fallback chain:** `ImagePortraitRenderer` → `LayeredSvgRenderer` (procedural
+  stand-in, `?renderer=svg`) → `CanvasNoirRenderer` (`?renderer=canvas`). A bad
+  asset path / non-image throws → automatic fallback; a merely-slow load mounts
+  anyway (2.5 s timeout, no false fallback). All three verified live.
+- **`ui/avatar/manifest.json` rewritten** — declares the real flat base
+  (`kind:"image-portrait"`, `placeholder:false`, `rigged:false`), the exact
+  controller params it uses vs ignores, and a `future_rig_layers` block: the 12
+  layer ids `LayeredSvgRenderer` already expects, the named riggable parts, and
+  the 4 delivery options (layered SVG / per-layer PNG+pivot JSON / Live2D Cubism
+  / rigged glTF) with art requirements. Moving flat → rigged is a NEW RENDERER
+  against the SAME pose contract — no backend/`avatar_state` change.
+- **UI:** the corner tag now reads **`base portrait`** (real art, not yet a rig)
+  instead of `placeholder asset`; `?renderer=` switch + `#settings-renderer`
+  label updated.
+- **Verified live in Chrome (~1522×784):** portrait loads (renderer
+  `portrait·image`, 0 console errors), old placeholder is `?renderer=svg` only,
+  aspect preserved, crop good, composition matches the reference (large
+  left-stage presence, warm rim, integrated into the noir environment, nav +
+  wordmark legible via a left-gutter scrim + text-shadow), IDLE/LISTENING/
+  THINKING/SPEAKING motion all distinct, reduced-motion damps it, state/evaluator
+  panels + radars + chat all still render. `test_ui.py` **ALL PASS**;
+  `test_canonical_history` / `test_consolidation` / `test_deterministic` /
+  `test_affect` pass.
+- **Files:** `ui/avatar.js` (+`ImagePortraitRenderer`, default-renderer +
+  fallback-chain rework, `pose.audioLevel`), `ui/avatar/manifest.json`
+  (rewritten), `ui/styles.css` (`.avatar-portrait`/`.ap-figure`/`.ap-rim`/
+  `.ap-shade` + left-gutter scrim + nav text-shadow), `ui/app.js` (asset-tag
+  wiring), `ui/index.html` (tag text). New asset: `ui/avatar/eliana_base.png`.
+- **NOT done (deliberate stop):** facial rigging, Live2D, generated replacement
+  art, any procedural re-creation of the character.
+
+### Done and verified — V-Model UI visual-reconstruction pass (2026-09-01, pass 3)
+
+**Frontend + tiny `eliana_ui.py` additions (dev asset no-cache + 2 read-only
+voice-status routes). No cognition / backend / LLM change.** Goal: make the
+rendered app resemble `design_reference/eliana_vmodel_reference.png` at a glance,
+not just share its palette. Verified live in Chrome at ~1568×750.
+
+- **Avatar — architecture done, ART is an honest placeholder.** The repo has
+  **no rigged/photoreal Eliana asset** (only the two `design_reference/*.png`).
+  Per the explicit instruction, the mockup woman was **NOT** cropped out and
+  passed off as a rig. Instead:
+  - `ui/avatar.js` gained `LayeredSvgRenderer` (default) + `buildElianaPlaceholderSVG()`
+    + `ui/avatar/manifest.json`. `CanvasNoirRenderer` is demoted to
+    `?renderer=canvas` debug/fallback (auto-fallback on SVG load failure).
+  - The placeholder is a **12-layer id'd SVG** (`layer-env/body/hair-back/head/
+    brows/eyes/pupils/lids/mouth/hair-front/rim/shade`) with named rig parts
+    (`brow-l/r`, `lid-l/r`, `pupil-l/r`, `lip-line`, `mouth-inner`, `lip-lo`).
+    `LayeredSvgRenderer.frame(pose)` drives per-layer eased transforms every RAF:
+    head group compose (tx/ty/roll/yaw/pitch + breath), hair parallax (front
+    .82× / back .5×), body sway+breathe, env counter-parallax, eyelid
+    close (translateY+scaleY), pupil translate within clip-path, mouth `d`
+    morph, rim/shade opacity. Deliberately a **near-silhouette** (warm gold rim
+    on a mostly-shadow figure, anchored lower-left / chest-up) — an intentional
+    key-art stand-in, not a crude cartoon face.
+  - `AvatarController` (renderer-independent behavioural layer) is unchanged in
+    spirit; `pose` extended with `headTx/headTy`, per-eye `eyeOpenL/R`,
+    `browAsym`, `rim/shade/warmthGlow`. `_avatar_state_from()` /
+    `avatar_state` contract on the Python side **untouched**.
+  - `manifest.json` documents `continuous_params` + `required_for_production`
+    (the exact artist deliverable — see the session report / item 10 below).
+    The UI shows a `placeholder asset` tag when `viewport.isPlaceholder`.
+- **Composition rebuilt toward the target.** Grid `minmax(320px,37%) /
+  minmax(380px,1fr) / minmax(330px,31%)`. Center conversation is now a
+  **floating `.chat-card`** (translucent, 16px radius, soft shadow, thin gold
+  hairline — not a hard-bordered column). Bottom strip is a **segmented control**
+  (VOICE / SPOKEN REPLIES / MEMORY / TTS VOICE, fine dividers). Right-column
+  emotion panels use `.emo-split` (emotion rows LEFT, hexagon radar RIGHT, side
+  by side) like the reference. Panels tightened (7px/13px margins, hairline
+  borders). Top bar: shrink waveform + `flex-wrap:nowrap` so the model pill
+  never clips.
+- **Voice honesty surface.** New `eliana_ui.py` routes `GET /api/voice/backend`
+  (`_voice_backend_status()` — reports `active:"browser_webspeech"`, whether Hume
+  is configured, and that no browser↔Hume adapter is wired) and
+  `POST /api/voice/hume/token` (mints a real Hume OAuth2 client-credentials
+  token server-side — the one piece a future browser EVI client needs; does NOT
+  wire one). The top-bar **`voice · browser` pill** carries the full story in
+  its tooltip. **`eliana_voice.py` / the CLI `--voice` Hume path untouched; no
+  second Eliana session.**
+- **Dev cache fix (`eliana_ui.py`).** `index()` now stamps every `/ui/*` asset
+  ref with its mtime (`?v=<mtime>`) and serves `no-store`; a `_NoCacheStatic`
+  mount does the same for the assets. Without this, a stale cached `avatar.js`
+  silently masked every edit during this pass.
+- **Motion** — UI: `--ease` cubic-bezier transitions on fills/bars/messages,
+  `msg-in` / `pop-in` / `orb-breathe` / `mode-flash` / `spin-slow` keyframes,
+  `setTextFlash()` on mode/status changes. Avatar: breathing, procedural blink,
+  gaze drift, head sway, listening/thinking/speaking postures, affect-eased
+  expression — all in `AvatarController.update()` + `LayeredSvgRenderer.frame()`,
+  **zero extra LLM calls**, `prefers-reduced-motion` + the settings toggle both
+  honoured (`k = rm ? 0.35 : 1`).
+- **Verified live:** SVG mounts (`renderer: layered·svg`), `frame()` applies
+  transforms to all rig layers, radar/sensitivities/relationship panels render
+  REAL state, inspector is `position:static` inside `.col-right` (no modal),
+  settings popover + reduced-motion toggle work, **0 console errors** after a
+  clean load. Chat bubbles (serif, gold Eliana / ivory user, timestamps, speaker
+  labels) confirmed with injected demo turns.
+- **Still asset-limited (NOT a CSS bug):** the photoreal animated Eliana
+  character. Needs dedicated artwork — see the report's item 10 / `manifest.json`.
+- **Files:** `ui/avatar.js` (rewritten), `ui/avatar/manifest.json` (new),
+  `ui/index.html`, `ui/styles.css`, `ui/app.js`, `eliana_ui.py`
+  (`import os,re`; `_voice_backend_status`; `/api/voice/backend` +
+  `/api/voice/hume/token`; `_NoCacheStatic` + mtime asset-stamping).
+  `test_ui.py` **ALL PASS**; `test_canonical_history` / `test_consolidation` /
+  `test_deterministic` / `test_clm_parse` / `test_aec_trace_crash` pass.
+
+### Done and verified — V-Model UI refinement + voice repair (2026-09-01, pass 2)
+
+**Frontend-only + small `eliana_ui.py` voice-state additions. No cognitive /
+backend architecture change, no LLM call.** Driven by
+`design_reference/eliana_vmodel_reference.png` (the visual target) vs
+`current_ui_before_refinement.png` (the baseline). Verified live in Chrome.
+
+- **Inspector is no longer an overlay.** The old screen-covering
+  `.inspector` / `.inspector-scrim` fixed drawer is gone. The right column is
+  permanently the third grid cell; it swaps in place between **live panels** and
+  the **Turn Inspector** via `#app[data-inspect="1"]` (CSS `display` toggle on
+  `#right-live` / `#right-inspector`). Selecting a historical Eliana message
+  fills the inspector; a small `← Live` button (no X) restores the live panels.
+  **Center conversation width is identical in both modes** (measured 739.2px ↔
+  739.2px). Avatar stays live throughout. Tabs unchanged
+  (STATE/CONTEXT/PROMPT/EVALUATOR/RUNTIME); PROMPT/EVALUATOR still show the
+  recorder's exact captures (mono).
+- **Typography → refined serif.** Whole functional UI (conversation, nav, panel
+  titles, values, buttons, input) inherits a locally-available transitional
+  serif stack (`Georgia, "PT Serif", "Iowan Old Style", Palatino, …` — no font
+  download). Monospace is used ONLY for `pre.code` (raw prompt / JSON / dev
+  data). Base size 15.5px, line-height 1.6–1.72 for readability. The `ELIANA`
+  wordmark keeps its wider-tracked display serif.
+- **3-column proportions** `minmax(228px,23%) / minmax(420px,1.6fr) /
+  minmax(300px,29%)` — left V-model narrower (avatar strip), center
+  conversation dominant, right state ~29%. Responsive collapse unchanged.
+- **Chat spacing** — bubble max-width `min(600px,90%)`, padding `17px 22px 26px`,
+  message gap 32px, label→body gap 9px, line-height 1.72, a "Today" divider,
+  timestamps bottom-right inside the bubble. User bubble `#161311`, Eliana
+  bubble warm `rgba(201,162,75,.045)` — both thin-bordered. Input bar is a tall
+  rounded `.input-wrap` (serif italic placeholder, gold send + mic inside).
+  `YOU VOICE` / `YOU TEXT` / `ELIANA VOICE` / `ELIANA TEXT` source tags per
+  message.
+- **Left column** stripped to just the full-bleed avatar stage + wordmark
+  overlay + side-nav overlay + `IDLE` status + `terra ONLINE` badge (the old
+  expr/energy/warmth readout block was removed; `Calm motion` moved to the
+  bottom strip). Avatar renderer reframed (`cy=0.60h`, larger unit) so the bust
+  fills the stage; eyes toned down. **AvatarViewport → AvatarController →
+  renderer is untouched** — still renderer-agnostic.
+- **Right panels** rebuilt closer to the target: primary/secondary/tertiary
+  emotion rows (icon · name · rank · value; user primary in red), a compact
+  **SVG hexagon radar** (gold for Eliana, red for User) over VAL/ARO/DOM/ENG/
+  WRM/CRT, 2-column sensitivity sliders with ▲/▼ deltas vs static baseline,
+  thin relationship bars + `relationship.jsonl` notes, Voice Evidence (only when
+  prosody present), Evaluator status. All values are still the REAL production
+  state.
+- **Voice bugs fixed** (see "V-Model Web Interface § Voice"):
+  - *Duplicate turns / stuck streaming cursor* — the transcript now reconciles
+    optimistic `data-optimistic` bubbles against the canonical WS push (retire
+    the optimistic one when its canonical twin arrives); the streaming class is
+    cleared on `[DONE]`; an 8s safety net drops orphans. Verified: repeated
+    identical sends produce no duplicate DOM nodes and no lingering cursor.
+  - *Multiple SpeechRecognition callbacks → same turn* — recognition is now
+    `continuous = false` (ONE utterance per mic activation, **no restart loop**),
+    and the single completion path (`recog.onend` → `finishListening`) plus a
+    `submitted` guard mean `sendTurn(text,"voice")` fires **exactly once**.
+    `stopListening` (manual) shares the same guard.
+  - *"Speaking status stuck"* — the browser client is now authoritative for the
+    SPEAKING → listening/idle transition (only it knows when TTS audio finished).
+    `speakReply()` ALWAYS resolves the phase after a bounded cap
+    (`2000 + len·60` ms) even if the speech engine drops `onstart`/`onend` or has
+    no installed voices, and POSTs `/api/voice/state {phase}` so the backend +
+    other WS clients agree. New `POST /api/voice/state` endpoint
+    (`{mic_on, tts_on, phase}`) + `interaction.{status_label, voice_mic_on,
+    voice_tts_on}` in `ElianaUIState`. `run_chat_turn`'s `finally` no longer
+    forces `idle` for a streamed voice turn (leaves `speaking` for the client to
+    resolve).
+  - *Text disabled during voice* — the textarea is never `disabled`; only a
+    concurrent `/api/chat` is serialised (`sending` guard), same as text↔text.
+- **Voice architecture after the fix:** browser **Web Speech API stays the STT/
+  TTS mechanism** — it is a documented STAND-IN for the Hume audio path (Hume
+  EVI is not in the browser; a real browser↔Hume integration needs a token
+  endpoint + the EVI websocket + mic PCM streaming — materially larger, left as
+  future work). The *conversation* is unchanged: voice turns run through the
+  identical `/api/chat` → `executor.process_user_turn` production path on the ONE
+  `Session` + `ElianaState`; `source:"voice"` is only a modality tag. Verified
+  live: VOICE "I'm testing voice mode…" → TEXT "What did I just say?" →
+  Eliana quotes the voice turn verbatim; VOICE "Can you think deeply about
+  that?" routes **THINKING**; TEXT "Okay, continue normally." → CONVERSATIONAL —
+  one canonical conversation, one semantic USER turn each, evaluator async,
+  phases `generating→speaking→…→thinking→speaking→…`.
+- **Files:** `ui/index.html`, `ui/styles.css`, `ui/app.js` (rewritten),
+  `ui/avatar.js` (framing + eye tweak only), `eliana_ui.py` (+`/api/voice/state`,
+  `interaction` fields, voice-turn `finally`). `test_ui.py` unchanged and still
+  passes; regression (`test_affect`, `test_canonical_history`,
+  `test_consolidation`, `test_deterministic`, `test_thinking_escalation`,
+  `test_turn_taking`) all pass.
+
+### Done and verified — Eliana V-Model web interface (2026-09-01)
+
+> **Later passes supersede parts of this entry** — the layout, typography, and
+> inspector were reworked (2026-09-01 pass 2 + pass 3, above) and the avatar is
+> now the real portrait via `ImagePortraitRenderer` (2026-09-02, above), not
+> `CanvasNoirRenderer`. The *architecture* below (one session, renderer-agnostic
+> `avatar_state`, off-path everything) is still current.
+
+**`eliana_ui.py` + `ui/` — a read-only VIEW layer over the SAME production
+engine.** No new cognition, no extra LLM call, no new memory/evaluator
+architecture. `python executor.py --ui` → http://127.0.0.1:8770.
+
+- **One session.** `--ui` holds ONE `executor.Session` + `ElianaState`; text
+  turns and browser-voice turns both go through `executor.process_user_turn`
+  (via `eliana_ui.run_chat_turn`, which builds a `TurnContext` and iterates the
+  real async generator). Canonical history / affect / memory / relationship /
+  self-model / pending threads / evaluator state are one continuous thing.
+  Verified: text → voice → text preserves context; Conversation → Thinking →
+  Conversation transitions in one canonical conversation.
+- **Transport.** `WS /ws` pushes small live events (`phase`, `evaluator`) + full
+  `ElianaUIState` snapshots (a 0.7 s change-detecting poller, off to the side).
+  `POST /api/chat` is an SSE token stream — it forwards `process_user_turn`
+  deltas as they arrive; WS phase events and the pump/evaluator are strictly
+  deferred (a bg task, `_finalize_turn_view`) so generation never waits on the
+  UI or the evaluator. `GET /api/state` / `/api/turns` / `/api/turn/{id}/inspect`.
+- **`ElianaUIState`** — aggregated, never duplicated: `session · interaction
+  (phase/route/streaming/partial_transcript) · cognition (mode + committed &
+  static sensitivities) · affect.eliana (17D + emotion projection) ·
+  user_detection (labelled "Eliana's estimate", 17D + emotions) · relationship
+  (the 5 social 17D dims + `relationship.jsonl` entries) · context (store
+  counts + open threads + narrative) · evaluation (idle/running/completed/failed
+  + last scores/feedback) · voice_evidence (prosody, only when a turn carried it,
+  flagged "not ground truth") · avatar_state · runtime (trace latency, models,
+  voice status)`. All values 0–1, secret-scrubbed (test-asserted).
+- **avatar_state** is renderer-agnostic: `{phase, expression,
+  expression_intensity, secondary_expressions, dynamics{energy,warmth,confidence,
+  tension,playfulness,vulnerability,engagement,valence}, audio_level}`.
+  `_avatar_state_from(affect, phase)` is pure: traditional emotion → expression
+  category, 17D → dynamics. The frontend `AvatarController` smooths + interpolates
+  it and drives whichever renderer is active.
+- **Avatar architecture (`ui/avatar.js`):** `AvatarViewport` (mount div + RAF +
+  fallback chain) → `AvatarController` (smoothing, thresholds, procedural
+  breath/blink/gaze/sway, phase behaviours, `setAudioLevel`, `setReducedMotion`)
+  → the active renderer. *(Originally `CanvasNoirRenderer`; now
+  `ImagePortraitRenderer` (default) with `LayeredSvgRenderer` / `CanvasNoirRenderer`
+  as `?renderer=` fallbacks — see "V-Model Web Interface § Avatar architecture".)*
+  IDLE / LISTENING / THINKING / SPEAKING all continuously animate; transitions
+  are eased. `prefers-reduced-motion` damps motion. **A Live2D / Three.js /
+  layered renderer only needs to consume the `pose` object** — nothing else in
+  the frontend or the backend contract changes (test-asserted).
+- **Speech motion:** browser Web Speech API is the lightweight stand-in for the
+  Hume audio path (the Hume path is not in the browser). Mouth openness is
+  driven by an amplitude envelope on `speechSynthesis` boundaries; blink / head
+  / emotion animation are independent. `AvatarController.setAudioLevel()` is the
+  seam a real viseme/analyser feed plugs into later. The *conversation* still
+  goes through the identical `/api/chat` production path — only the modality tag
+  (`source: "voice"`) differs.
+- **Inspector (drawer, `STATE / CONTEXT / PROMPT / EVALUATOR / RUNTIME`).** For a
+  selected historical Eliana response it shows the RECORDER's exact captures —
+  never reconstructed. `eliana_ui` enables `_eliana_lab_recorder` for the UI
+  process (pass-through, secret-scrubbed) and keeps a bounded ring of per-turn
+  capture windows (`_TurnWindow`: recorder seq range + trace + modality +
+  canonical ids). PROMPT = the exact provider `system` + `messages` + params +
+  raw return. EVALUATOR = exact evaluator request + raw + parsed + proposed
+  affect/sensitivity updates + whether `commit_from_evaluation` committed or was
+  rejected as stale + `next_turn_feedback`. STATE = the generation-time affect
+  snapshot (`build_context` event's `affect_snapshot` / `sensitivities`) — a
+  turn generated before any affect commit correctly shows `turn_version -1`
+  while live is higher.
+- **Live vs historical.** The avatar stays LIVE; History mode / clicking an
+  Eliana message opens the inspector for that turn without disturbing the live
+  avatar. A banner marks LIVE vs inspecting.
+- **Resilience (test-asserted):** frontend disconnect mid-stream → the pump
+  still commits, `/api/state` stays 200, next turn works; evaluator failure →
+  turn still completes; the CLI and Hume voice paths are untouched (nothing in
+  `executor.py` changed except a `main_ui()` entrypoint + one `elif "--ui"`).
+- **Not implemented (explicitly out of scope):** Live2D SDK, 3D avatar, character
+  asset pipeline, wardrobe, gacha, monetization, mobile app, accounts, any
+  memory/evaluator/prompt changes.
+- **Files:** new `eliana_ui.py`, `ui/{index.html,styles.css,app.js,avatar.js}`;
+  `executor.py` (+`main_ui`, +`--ui`); `_eliana_lab_recorder.py` (unchanged from
+  the affect pass). Tests: `test_ui.py` (real uvicorn on :8770 + httpx +
+  websockets; generation + evaluator mocked, 2 real `haiku`/`terra` calls for
+  the exact-prompt-capture checks — skipped without `ANTHROPIC_API_KEY`). Real
+  4-turn smoke (text/text/voice/text, the task script) passed: one canonical
+  conversation, text↔voice continuity, CONVERSATIONAL→THINKING→CONVERSATIONAL,
+  live USER/ELIANA state, streaming, async evaluator, inspector shows the actual
+  captured `gpt-5.6-terra` request + a correct historical snapshot, no
+  fabricated state. Regression: `test_affect`, `test_canonical_history`,
+  `test_consolidation`, `test_evaluator_model`, `test_deterministic`,
+  `test_clm_parse`, `test_aec_trace_crash`, `test_thinking_escalation`,
+  `test_turn_taking`, `test_lifecycle` (6/6) — all pass.
+
+### Done and verified — structured affect / emotion / adaptive-sensitivity layer (2026-09-01)
+
+**New module `eliana_affect.py` (non-core leaf: `affect -> memory` only).**
+Implements the affect architecture that was `FUTURE` until now. No historical
+17D system was recoverable (there never was one — see the old audit below), so a
+**new canonical 17-dimension schema** was chosen and documented.
+
+- **Two separate 17D states, same schema.** `USER_17D_STATE` = Eliana's
+  structured estimate of the user's current affect/social condition;
+  `ELIANA_17D_STATE` = her own persistent affective condition. Same 17
+  dimensions, **completely separate values** — user affect is never copied into
+  Eliana's. The 17: `valence, arousal, dominance, engagement, cognitive_load,
+  certainty, social_warmth, social_closeness, trust_safety, respect_regard,
+  conflict, self_assurance, pride_satisfaction, guilt_regret, approach_withdrawal,
+  playfulness, vulnerability` (all 0.00-1.00; each has a baseline + a decay rate —
+  transient dims like arousal/conflict/guilt decay fast, relational dims like
+  social_closeness/trust/regard barely move per turn).
+- **Traditional emotions** — `USER_EMOTIONS` / `ELIANA_EMOTIONS`, each
+  `{name: intensity}` over a fixed 16-word vocabulary (`joy, sadness, anger,
+  fear, disgust, surprise, amusement, affection, irritation, curiosity, anxiety,
+  embarrassment, guilt, pride, boredom, tenderness`). Context-dependent
+  **projections** the evaluator infers from the dimensions + the utterance +
+  recent dialogue + relationship + prosody — never a fixed formula. EMA-smoothed
+  so a future avatar won't flicker.
+- **No new LLM call, no barrier.** Latency-critical path is unchanged: retrieval
+  → ONE streamed generation call → stream. Structured affect inference + update
+  happen inside the **existing** conversational evaluator (`run_evaluator` gained
+  responsibility 8 + `user_affect` / `eliana_affect_update` /
+  `sensitivity_adjustments` in its JSON) and are applied off-path by
+  `eliana_affect.commit_from_evaluation()` — no extra model call. Verified in a
+  real run: `generative LLM calls before first token = 1`, `classifier = 0`.
+- **Update rules.** USER 17D: blend the evaluator's fresh absolute estimate with
+  the decayed previous value per dimension; un-estimated dims decay gently toward
+  baseline; latest canonical estimate persisted + every turn snapshotted to
+  `affect_history.jsonl`. ELIANA 17D: decay toward baseline, then apply small
+  SIGNED deltas (clamped ±0.15/dim, ±0.22 total move/turn) — most turns move few
+  or none. "No evidence → little/no change" is enforced by decay + clamps.
+- **Six sensitivities now adapt.** `sensitivity_adjustments` — bounded signed
+  nudges (±0.04/turn) + a slow unconditional pull back toward the static default
+  (10%/turn), clamped [0.15, 1.0], committed for the next turn. They are **not**
+  the evaluator `scores` (scores grade the finished response; adjustments tune
+  future attention gain) and a low score never becomes a sensitivity value.
+- **Async / stale-write.** `commit_from_evaluation` is `turn_version`-guarded
+  exactly like `_commit_evaluation`: an older evaluator finishing late is
+  rejected for USER 17D, USER emotions, ELIANA 17D, ELIANA emotions, AND
+  sensitivities. Verified live (`[affect update skipped: v9 < committed v10]`).
+- **Canonical persistence.** `eliana_memory.load/save_affect_state` +
+  `append_affect_snapshot` / `load_affect_history` — one blob + one JSONL of
+  per-turn snapshots, covered by the standard store-isolation (`AFFECT_STATE_PATH`
+  / `AFFECT_HISTORY_PATH` added to `_MEM_ATTRS`). `eliana_affect` module-caches
+  the committed state with a `reset_cache()` for tests / eliana_lab.
+- **Generation prompt.** `render_prompt_block()` — compact (both 17D states as
+  grouped lines, strongest emotions as words, the six sensitivities), explicitly
+  framed as *latent continuity / evidence, not a script or a command to perform a
+  mood*. No JSON blob. The latent `AFFECTIVE_REFLECTIVE_COGNITION` block is
+  unchanged and still distinct from the stored state.
+- **Observability.** `_eliana_lab_recorder` gained a `commit_from_evaluation`
+  event (evaluator-proposed vs. committed-after-stale-check); `build_context`
+  captures `affect_snapshot` + `sensitivities`; `eliana_lab` per-turn record
+  gained `context.generation_time_affect` / `generation_time_sensitivities` and
+  `affect_update`. CLI: `/affect` in `executor` and `eliana_conversational`.
+- **Not changed:** SOUL_PROTOCOL, `AFFECTIVE_REFLECTIVE_COGNITION`, Thinking
+  (its own phi untouched), Task, routing, turn-taking, canonical history, the
+  one-generative-call invariant, the evaluator model. Thinking/Task evaluators do
+  NOT do affect (conversation is the target).
+- **Tests:** `test_affect.py` (new, offline — 17D schema/separation, clamp,
+  bounded Eliana deltas, decay, emotion persistence+smoothing, sensitivity
+  adaptation vs. scores, stale-write rejection, prompt carries committed state,
+  1 latency-critical call, exploding/missing evaluator still answers, recorder
+  event). Regression: `test_canonical_history`, `test_consolidation` (updated),
+  `test_evaluator_model`, `test_deterministic`, `test_clm_parse`, `test_aec`,
+  `test_aec_trace_crash`, `test_thinking_escalation`, `test_turn_taking`,
+  `test_lifecycle` (6/6, real API) — all pass. Real multi-turn smoke
+  (`eliana_lab.py 2` + a typed sad/sarcastic pair): USER state picked up
+  sadness+irritation / low valence, ELIANA state stayed her own (warmth,
+  curiosity — not a copy), empathy 0.55→0.61 & response_quality 0.80→0.82
+  adapted, and the current sarcastic message shaped the reply before its
+  structured state was committed.
+
+### Done — architecture audit + Emotional State Architecture docs (2026-08-31)
+
+**Documentation pass, no behavior change.** Audited the whole post-refactor
+codebase and added the **"Emotional State Architecture"** section (before
+"Architecture Invariants"). Findings, recorded there in full:
+- **No dimensional affect state exists** — `USER_17D_STATE` / `ELIANA_17D_STATE`
+  / `USER_EMOTIONS` / `ELIANA_EMOTIONS` / any UI / any "V-Model" avatar layer
+  are `FUTURE / NOT CURRENTLY REPRESENTED`. Never existed, in any form.
+- What *does* exist: the `AFFECTIVE_REFLECTIVE_COGNITION` **latent** prompt
+  block (affective impulse + reflective deliberation as generation-time
+  reasoning, never emitted, never recorded); the **six static** conversational
+  sensitivities (`DEFAULT_SENSITIVITIES`, always the defaults on every real
+  path — the evaluator emits `evaluation.scores` for all six every turn but
+  **nothing reads them back**; only `next_turn_feedback` / `failure_diagnosis`
+  text carries forward); **dynamic Thinking phi** (the one exception —
+  evaluator-adjusted ±0.05, persisted to `thinking_state.json`); **prosody**
+  (Hume vocal-expression scores → weak evidence in the conversational prompt
+  only, transient, not persisted, evaluator never sees it).
+- Fixed stale claims elsewhere in this file: evaluator model (gpt-4o →
+  `claude-opus-5`), prosody ("not yet wired" → wired coarsely into
+  conversational generation), "seven core Python files" → nine.
+- Added an Architecture Invariant: a structured affect layer is a design task,
+  not a bugfix; if built it must not add a pre-response LLM call, evaluator
+  `scores` alone must not drive it, USER/ELIANA state stay separate.
+
+### Done — conversation-recording inspection harness `eliana_lab.py` (2026-08-31)
+
+**Off-by-default provider-boundary capture. No production code changed.**
+`_eliana_lab_recorder.py` monkeypatches four SDK methods
+(`openai …Completions.create` / `…Embeddings.create`,
+`anthropic …Messages.create` / `…Messages.stream`) + six Eliana functions
+(`build_context`, `resolve_thinking_objective`, the three `run_*_evaluator`,
+`apply_consolidation`, `_commit_evaluation`) — every patch a pass-through no-op
+unless `RECORDER.enabled`. Captures the **exact** provider request body at call
+time (never reconstructed; provider schemas preserved, not normalized), raw
+returns (full `model_dump()` / ordered stream chunks), evaluator raw + parsed +
+committed, and the state that fed each prompt. `scrub()` redacts secrets and
+strips embedding vectors. `eliana_lab.py` runs 3 scripted multi-turn
+conversations through the **real runtime** into per-conversation **isolated
+temp memory dirs** (`_Isolated` repoints every `eliana_memory.*_PATH` +
+`eliana_history._HISTORY_PATH` + resets cognition caches), waits for all
+off-path evaluators, then `validate()`s. Output: `eliana_lab/conversation_0{1,2,3}.json`
+(10 / 10 / 12 turns). See "Emotional State Architecture § Provider-boundary
+observability". Observations captured faithfully in the JSON (NOT fixed, per
+instruction): a few router quirks (`_TASK_EMBEDDED_RE` firing on "what would
+make…"; "Think **more** deeply about that" not matching `_THINKING_RE`), and
+evaluator feedback lagging ~4–5 turns behind because opus-5 off-path (~20–35 s)
+is slower than the harness turn cadence.
+
+### Done — AEC trace crash fix + deterministic THINKING routing + evaluator model (2026-08-31)
+
+Folded into the canonical-history push below; called out separately because
+they are independently load-bearing:
+- **AEC interruption crash fixed.** `TurnTrace.mark() got multiple values for
+  'label'` in `executor.note_hume_interruption()` — the AEC verdict dict has a
+  `label` key that collided with `mark(self, label, **meta)` at call binding.
+  Fix: namespace the verdict keys (`aec_*`), add `_safe_mark(_tr, _event,
+  **meta)` (uses `_event`, retries with `m_`-namespaced keys on `TypeError`,
+  logs+swallows), harden `eliana_trace` module functions via `_safe`, wrap the
+  call site in `eliana_voice.handle_messages` in try/except. Tracing is now
+  best-effort and **can never terminate a live voice session**. WebRTC AEC3
+  DSP / 48 kHz-10 ms pipeline / delay hint / LIKELY_ECHO·NEAR_FIELD·UNCLEAR /
+  `allow_user_interrupt=True` / double-talk / "Eliana stop" all untouched.
+  Regression: `test_aec_trace_crash.py`.
+- **Deterministic THINKING-mode routing.** `_THINKING_RE` widened +
+  `_THINKING_QUESTION_RE` / `_THINKING_MODE_PHRASE_RE` guards so "use thinking
+  mode", "think deeply about this", "reason carefully about this", "use deep
+  reasoning" route THINKING while "what do you think about this?", "I think
+  that's wrong", "do you think he's lying?" stay conversational — no LLM
+  classifier. Mid-response case: `classify_turn_relationship` gained a
+  `thinking_escalation` branch (priority: transcript revision > "Eliana stop" >
+  **thinking escalation** > ordinary overlap > normal); `apply_thinking_escalation`
+  supersedes the active Terra turn with **no overlap pushback**, and
+  `eliana_context.resolve_thinking_objective` hands THINKING the canonical
+  recent dialogue (source `canonical_history`) — the utterance is NOT rewritten;
+  an explicit subject in the request wins (`explicit_subject`). Tests:
+  `test_thinking_escalation.py` (rewritten), `test_deterministic.py`.
+- **Evaluator model → `claude-opus-5`.** Centralized in
+  `eliana_conversational.EVALUATOR_MODEL` / `evaluator_model()`
+  (`ELIANA_EVALUATOR_MODEL` override, preset-alias or `provider/model`).
+  Off-path, independent of the conversational `--model`. Anthropic parse now
+  concatenates `type=="text"` blocks (Claude 5 emits thinking blocks first) +
+  `max_tokens` floored at 6000. `next_turn_feedback` / `failure_diagnosis`
+  preserved. The six numeric sensitivities are deliberately **still static**.
+  Test: `test_evaluator_model.py`.
+
+### Done — canonical conversation history + shared context + personalization stores (2026-08-31)
+
+**Two new core-adjacent modules, `eliana_memory.py` extended, all three regimes
+rewired to one continuity layer.**
+
+- **`eliana_history.py` — canonical semantic ledger.** The Hume/CLM message
+  array is transport, NOT Eliana's memory. `ConversationHistory` keeps one
+  `CanonicalTurn` per real thing said (`id, role, text, ts, mode, request_ids,
+  status, delivered_text`), persisted to `eliana_memory/canonical_history.jsonl`
+  (cross-session continuity; `ELIANA_HISTORY_PERSIST=0` disables load+write).
+  `commit_user()` folds Hume transcript revisions AND premature-endpoint
+  fragments ("Um.", "In my.") into ONE user turn; drops synthetic bootstrap
+  strings. `commit_assistant()` is called ONLY for delivered/interrupted turns —
+  a superseded generation leaves no trace; an interrupted one persists only the
+  delivered fragment (`status="interrupted"`), never the remainder. The
+  transition ACK is never persisted. `recent()/recent_pairs()` give a bounded
+  view; `is_substantive()` / `is_mode_control_only()` keep fillers and bare
+  "use thinking mode" phrases out of continuity views and the THINKING
+  objective-recovery fallback. `ConversationState` (last substantive user turn,
+  open threads, weak entity/topic hints, `active_objective` FALLBACK) is derived,
+  not authoritative for reference resolution.
+- **`eliana_context.py` — the ONE shared context builder.** `build_context(mode,
+  current_message, history, state, ...)` → `ContextBundle` (bounded
+  `history_pairs`, `memory_section`, `evaluator_feedback`, `prosody`,
+  `conversation_state`, `retrieved`). Per-mode budgets (THINKING 14 / CONV 8 /
+  TASK 6 canonical turns) — different amounts of the SAME ledger, never a
+  different version. ONE query embedding is shared across
+  `retrieve_turn_context` + relationship + self-model + pending-thread retrieval
+  (no latency regression). `ELIANA_CONTEXT_NO_MEMORY=1` skips long-term
+  retrieval (offline/tests). `resolve_thinking_objective()` — canonical history
+  FIRST: a bare "can you use thinking mode for this?" keeps its wording and
+  THINKING resolves "this" from the dialogue it is handed; an explicit subject
+  ("use thinking mode and analyze X") wins; the escalation/active-objective
+  heuristic is used ONLY when canonical history has no substantive user turn.
+  This removes the `[THINKING] rerouting unresolved objective: 'Um.'` failure.
+- **`eliana_memory.py` extended, backward-compatible.** Atomic memories +
+  user-model entries gain optional provenance (`created_at`, `last_confirmed`/
+  `last_observed`, `source_turn_ids`, `observation_count`,
+  `contradiction_count`); old entries without them load and score unchanged. New
+  stores, same JSONL model & failure philosophy: `relationship.jsonl` (Eliana
+  ↔ this user — norms, running jokes, unresolved disagreements, shared events,
+  trust; NOT affection-point grinding), `self_model.jsonl` (what Eliana holds
+  about herself — preferences, judgments, commitments, boundaries, reactions,
+  changed-mind; user disagreement / evaluator score alone can NEVER rewrite it),
+  `pending_threads.jsonl` (open loops: active/waiting/resolved/abandoned).
+  `_apply_hypothesis_update_locked` — one isolated observation can't overwrite a
+  well-established stable hypothesis (obs≥3, conf≥0.7): a lone contradiction
+  lowers confidence + bumps `contradiction_count`; consistent repeats
+  strengthen and promote tentative→stable.
+- **Consolidation.** `eliana_evaluator.apply_consolidation(eval_result,
+  source_turn_ids)` — one function, called by all three off-path finalizers,
+  applies atomic memories + user-model + relationship + self-model +
+  pending-thread + narrative updates, grounded in canonical turn ids. NO new LLM
+  call — the existing per-mode evaluator returns the extra arrays (shared
+  responsibilities block now 1–6, mode-specific eval is #7). Failures per store
+  are non-fatal.
+- **THINKING voice transition + streaming.** `_THINKING_ACKS` tightened to short
+  transition cues ("Yeah — let me think that through."), never
+  "I'm here, take your time", never persisted as dialogue. `eliana_thinking.
+  stream_thinking()` streams the structured JSON from the provider and exposes
+  ONLY the decoded `answer` field incrementally via `_AnswerStreamExtractor` (a
+  minimal JSON structure scanner — nesting + string state, so `"answer"` inside
+  another field is never matched; handles `\"` / `\\` / `\uXXXX` / chunk
+  boundaries). The full constraint map is still parsed after the stream (no
+  second LLM call) and handed to the deferred Thinking evaluator + phi update.
+  Falls back to chunked non-streamed answer if the provider stream / structured
+  contract can't be handled. Phi semantics, the structured contract, internal
+  fields, and the Thinking provider (`claude-sonnet-4-5`) are UNTOUCHED.
+- **Evaluator model → `claude-opus-5`** (was gpt-4o, briefly sonnet-5).
+  `eliana_conversational.EVALUATOR_MODEL` / `evaluator_model()`; fully
+  independent of the conversational `--model` preset; `ELIANA_EVALUATOR_MODEL=
+  <alias|provider/model>` overrides. Off-path (~20–40 s), quality over latency.
+  Anthropic response parsing now concatenates `text`-type blocks (Claude 5
+  emits thinking blocks). The six numeric conversational sensitivities are still
+  NOT made dynamic.
+- **Observability.** `[HISTORY] committed user turn … / revision updated … /
+  assistant interrupted delivered_chars=…`, `[CONTEXT] mode=… recent_turns=…
+  memories=… relationship=… self=… threads=…`, `[THINKING] escalation source=
+  canonical_history|explicit_subject|fallback_objective` + `current=…`. CLI
+  inspection: `/history /state /relationship /self /threads /memory /user
+  /narrative`.
+- **Not changed:** SOUL_PROTOCOL / Terra conversational prompt (only context
+  wiring), Phi semantics, Task execution architecture, AEC DSP, the four-way
+  turn-taking classification + priority order (revision > "Eliana stop" >
+  THINKING escalation > overlap > normal), the one-generative-call conversational
+  invariant, deterministic routing.
+- **Tests:** `test_canonical_history.py` (new — canonical/context/memory),
+  `test_thinking_escalation.py` (rewritten — Conversation→Thinking handoff A–E),
+  `test_evaluator_model.py` (updated). Regression: `test_turn_taking.py`,
+  `test_lifecycle.py` (6/6), `test_presets.py` (5/5), `test_deterministic.py`,
+  `test_clm_parse.py`, `test_aec.py`, `test_aec_trace_crash.py` — all pass.
+  **Live-Hume:** the real answer-streaming latency of Thinking-by-voice, and the
+  full mid-response "can you use thinking mode for this?" loop through a real EVI
+  socket, still need a live run.
+
+### Done and implemented — acoustic echo cancellation (self-interruption) (2026-08-30)
+
+**Why the mic heard Eliana.** The Hume Python SDK captures the microphone
+with `sounddevice` (`RawInputStream`, PortAudio) straight to the EVI
+websocket as raw `linear16` PCM — **no AEC at any layer**: not in the SDK
+(`hume/empathic_voice/chat/audio/microphone.py` is a bare capture loop),
+not in PortAudio (default shared-mode WASAPI/MME, no APO), not in the
+transport (raw PCM, no WebRTC), and `sounddevice.WasapiSettings` on this
+PortAudio build exposes only `exclusive` / `auto_convert` — **no
+communications / voice-processing / AEC flag**. So on speakers the mic
+picks up the speaker output acoustically and Hume's server-side VAD +
+transcription treat it as the user talking.
+
+**Native AEC in the current stack: none reachable.** Windows' OS voice-
+processing APO (the Intel Smart Sound array on this machine likely ships
+one) only engages in *communications* capture mode, which needs
+`IAudioClient2::SetClientProperties(AudioCategory_Communications)` or the
+Voice Capture DMO — neither reachable through `sounddevice`/PortAudio
+without a substantial `comtypes` COM binding. The Hume SDK neither
+provides nor expects AEC and offers no hook for a cleaned capture source.
+
+**What was implemented — `eliana_aec.py` (new module).** A real echo
+canceller between the mic and Hume, fed the exact reference signal we
+already receive (the `audio_output` PCM):
+
+- **`aec-audio-processing`** (pip, prebuilt cp312 win wheel + bundled
+  `webrtc-audio-processing-2` DLL, no build toolchain) — a SWIG wrapper
+  around **libwebrtc's Audio Processing Module (AEC3)**. Chosen over
+  SpeexDSP (`pyaec`, also probed and installed) because AEC3 is the modern
+  reference canceller, its `set_stream_delay()` + internal delay estimator
+  tolerate approximate reference alignment, and it ships a native VAD.
+- **`AecMicrophoneInterface.start()`** is a drop-in for
+  `hume.MicrophoneInterface.start` — opens ONE full-duplex
+  `sounddevice.RawStream` (capture + render) at 48 kHz / 10 ms frames, so
+  the mic frame and the speaker frame for the same slot arrive in one
+  callback (tight alignment, only the fixed device round-trip latency to
+  hint). Per frame: `process_reverse_stream(what-will-play)` →
+  `process_stream(what-was-captured)` → cleaned mic → `socket._send`. It
+  consumes the Hume `audio_output` WAV chunks off `byte_stream` (parsing
+  the header, resampling to 48 kHz, downmixing) as BOTH the speaker output
+  AND the AEC reference.
+- **Fallback:** if the wheel/module/device is unavailable or the APM
+  throws, it logs loudly and hands off to the stock
+  `hume.MicrophoneInterface.start` (raw passthrough — current behaviour,
+  echo NOT cancelled). `ELIANA_AEC=0` forces passthrough. Voice mode never
+  breaks because of AEC. (The bundled libwebrtc build's VAD-enable is
+  flaky across instances — a VAD failure is isolated to an energy-VAD
+  fallback and **never** disables echo cancellation.)
+- **Secondary guard (never primary), `eliana_aec.echo_likelihood()`.**
+  Purely acoustic: was the reference active, is the post-AEC mic
+  essentially SILENT (residual at the tracked noise floor), did the AEC
+  actively remove energy. `executor.note_hume_interruption()` consults it
+  and drops a `user_interruption` only when it is almost certainly just
+  residual echo (typically the AEC's first ~200 ms of convergence). It
+  **never** consults the transcript and **never** suppresses genuine
+  speech — a voice the AEC can't cancel leaves residual energy, which
+  reads as NEAR_FIELD. When AEC is off the verdict is `None` and the
+  normal flow is unchanged.
+- **Diagnostics:** `[AEC] active …` / `[AEC] heartbeat …` /
+  `[AEC] user_interruption ref_active=… apm_voice=… echo_score=… ->
+  LIKELY_ECHO|NEAR_FIELD` next to the `[OVERLAP]` / `[FORCE_INTERRUPT]`
+  lines, plus `aec.interruption_class` / `aec.interruption_dropped_as_echo`
+  trace marks.
+
+**Wiring (minimal):** `eliana_voice.run_voice_mode` swaps
+`MicrophoneInterface.start(...)` → `eliana_aec.AecMicrophoneInterface.start(...)`
+(guarded, with a fallback to the stock path); `executor.note_hume_interruption`
+gains the acoustic guard + `[AEC]` logging. **Not touched:** conversational
+prompts, Terra, Thinking, Task, memory, evaluator, model routing, the
+three-way barge-in classification, `split_force_interrupt`, "Eliana stop".
+
+**New pip deps:** `aec-audio-processing`, `numpy` (both required — the AEC
+path needs them; without them `run_voice_mode` falls back to raw mic).
+`pyaec` was installed while probing SpeexDSP and can be removed.
+
+**Verified (offline / mocked):** `test_aec.py` — WAV parse/resample,
+AEC3 on synthetic echo + double-talk (ERLE 13-18 dB, near-speech kept
+~0.7), the `echo_likelihood` classifier (LIKELY_ECHO vs NEAR_FIELD vs
+None), preflight/fallback, and the `executor.note_hume_interruption`
+guard (drops LIKELY_ECHO, honours NEAR_FIELD, unchanged when verdict is
+None). Full-duplex stream opens on this machine; pipeline runs without
+degrading on the VAD-enable quirk. Regression: `test_turn_taking.py`,
+`test_clm_parse.py`, `t_lifecycle.py` (6/6), `t_presets.py` (5/5).
+
+**Still needs a live speaker+mic + Hume run:** the actual acoustic loop
+(does AEC3 kill the real speaker echo before Hume's VAD fires?),
+`ELIANA_AEC_EXTRA_DELAY_MS` tuning against the real device latency,
+double-talk quality (can a person still barge in / say "Eliana stop"
+while Eliana speaks on speakers?), and whether clock drift between the
+Intel mic and Realtek speakers over a long session needs a single-device
+or WASAPI path. See "Acoustic Echo Cancellation" under "Hume Voice
+Integration" for the tuning knobs.
+
+### Done and verified — turn-taking / explicit-user-override interruption (2026-08-30)
+- **Eliana no longer yields the floor just because the user talks over
+  her.** `MicrophoneInterface.start` now uses `allow_user_interrupt=True`;
+  every barge-in CLM request is classified (deterministic, no LLM) as
+  TRANSCRIPT_REVISION (unchanged supersession), ORDINARY_OVERLAP (short
+  in-character pushback → **resume the ORIGINAL response** from where it was
+  cut, never regenerated; the barge-in request makes no turn of its own), or
+  FORCE_INTERRUPT (`"Eliana stop"`, case-insensitive / punctuation-tolerant
+  / embeddable → abandon the active answer, its unspoken remainder never
+  persisted, route the rest of the utterance as the new turn).
+- **Detachable pump.** `executor._pump_conversational` fills
+  `turn.response_buffer` to completion on a background task regardless of
+  whether the SSE is still attached — first-token latency unchanged (deltas
+  still forwarded in lock-step), but an interrupted response survives to be
+  resumed or committed. New `TurnContext` fields + `status` values
+  (`interrupted`, `force_interrupted`, `overlap_ack`); new
+  `classify_turn_relationship` / `apply_force_interrupt` /
+  `note_hume_interruption` / `split_force_interrupt` / `stream_overlap_response`.
+- **Not touched:** conversational prompts, model routing/presets, Thinking,
+  Task, evaluator, memory, the one-generative-call rule. Verified:
+  `test_turn_taking.py` (all 9 spec scenarios, mocked provider + real CLM
+  server), `test_clm_parse.py`, `t_lifecycle.py` (6/6), `t_presets.py` (all
+  5 presets: streaming intact, 0 classifier calls, 1 gen call before first
+  token, evaluator off-path, history receives full response).
+- **Still needs a live-Hume run** — see "Turn-taking" §"Known Limitations".
+
+### Done and verified — realtime robustness pass (2026-08-28, post live-Hume test)
+- **Request-local turn state.** `executor.TurnContext` holds everything
+  per-turn (request id, transcript, prosody, route, status, response,
+  trace, off-path eval task, version). `eliana_trace` active turn is a
+  **ContextVar**, not a module global — concurrent CLM requests (Hume
+  overlaps them) can never write each other's trace. `asyncio.to_thread`
+  propagates the ContextVar to worker threads; deferred off-path work is
+  pinned with `trace.bind(captured_trace)`. Verified: two overlapping
+  requests → two clean isolated traces, zero contamination.
+- **Hume partial/revised turn handling (§1).** Hume ends a turn early on a
+  pause / trailing "but" and then sends a SECOND CLM request with the
+  fuller transcript. `register_incoming_turn()` + deterministic
+  `_is_revision()` (string prefix/overlap, no LLM) detect this: the
+  partial turn is marked `superseded` — it stops streaming cooperatively,
+  never enters history / memory / the evaluator; if it already committed,
+  its history entry and pending evaluator are undone. Verified:
+  "that's not what I asked but" → "...but can you open mafia" → only the
+  fuller turn survives and it opens Mafia; the partial leaves no trace in
+  `conversational_history`.
+- **Prosody separated from transcript (§5).** `_split_transcript_and_prosody`
+  strips trailing `{...}`/`[...]` affect blocks out of the literal
+  transcript. Routing / embeddings / history use the clean transcript;
+  prosody is structured, clearly-labelled *secondary* evidence in the
+  generation prompt ("Prosody is evidence, not ground truth. A score near
+  0.15-0.20 is a faint hint."). Weak scores stay weak.
+- **Synthetic greeting handled as bootstrap (§6).** Hume's "Speak your
+  greeting to the user." is tagged `is_bootstrap` — it generates a real
+  greeting but is **not** fed to memory / user-model / narrative /
+  evaluator as user speech. Startup fires a background `_warm_up()` so the
+  first real turn isn't cold.
+- **Evaluator truly off-path (§11).** The `_drain_pending_post_turn`
+  barrier is **removed**. A turn never waits on a previous turn's
+  evaluator; it reads whatever feedback is *committed*. Results carry a
+  `turn_version`; a slow older evaluator can't overwrite newer feedback
+  (`_commit_evaluation` guard). `eliana_memory` writes are serialized
+  (`_WRITE_LOCK`) + atomic (`os.replace`). Verified: back-to-back turns,
+  N+1 first token ~2 s (no ~4 s evaluator wait).
+- **Deterministic action fast path (§8/§9).** `ACTION_REGISTRY` +
+  `resolve_registered_action()`. "Open Mafia" → **ACK (instant, no LLM) →
+  direct `os.startfile("steam://run/1030840")` → COMPLETION reflecting the
+  real result** ("it's launching" / "it's already open" / the actual
+  error). **No Claude Agent, 0 generative LLM calls.** Verified route
+  `TASK_FAST`, first token ~16 ms. App ID `1030840` unchanged.
+- **Embedded task detection (§7).** `_TASK_EMBEDDED_RE` catches
+  "..., but can you open mafia?" mid-sentence; still rejects "I opened
+  Mafia yesterday" / "can you believe I opened Mafia?" / "what happens
+  when you open Mafia?".
+- **SSE cancellation is clean (§12).** Client disconnect → generator
+  cancelled → `turn_lock` released, trace closed, **no "ASGI callable
+  returned without completing response"**, server stays healthy, next
+  request works. Supersession uses a cooperative flag (not `task.cancel()`)
+  so the superseded request's SSE still ends with a valid `[DONE]`.
+- **Conversational continuity prompt (§3/§4/§15/§16).** New
+  `CONVERSATIONAL_CONTINUITY` block: UNDERSTAND → LOCATE (esp. references
+  to Eliana's own last line) → RESOLVE IMPLICATION → REPAIR → affective/
+  reflective → binding check → respond. **RELEVANCE BEFORE PERFORMANCE.**
+  Prompt context re-ordered: current utterance + raw recent conversation
+  first; memory explicitly subordinate; last-eval feedback marked
+  "may be stale, current evidence wins". Verified on §21 A-F/P: correct
+  self-reference, misunderstanding repair, "the second one" resolution,
+  rhetorical-question handling, topic continuity+change, local-context-
+  beats-memory.
+- **Evaluator prompt audit (§17).** Responsibility 4 now leads with
+  pragmatic understanding / continuity / reference resolution / repair;
+  explicitly does NOT reward novelty / metaphor / quirkiness / intensity /
+  verbosity / agreeing / disagreeing for their own sake; guards against
+  optimizing Eliana into a parody.
+- **Trace accuracy (§14).** Task turns report `task_stages_ms` (route
+  detection, ack, executor start/wallclock, completion, total); executor
+  time is never labelled "final LLM TTFT"; `generative_llm_calls` counts
+  real LLM starts (fast path = 0); `evaluator_status` ∈
+  {deferred_not_started, running_offpath, completed_offpath}.
+
+### Done and verified — voice-latency refactor (2026-08-28)
+- **No classifier on the normal path.** Every turn is `CONVERSATIONAL`
+  unless a deterministic, local, zero-network detector
+  (`executor.detect_intent_escalation`) sees an imperative/action opener
+  (`TASK`) or an explicit request for deliberate reasoning (`THINKING`).
+  Ambiguous stays conversational. Verified: normal turns make **0
+  classifier LLM calls**. `classify_mode()` kept as a fallback/debugging
+  helper, off the hot path.
+- **End-to-end token streaming.** `eliana_conversational.stream_model()`
+  streams from the provider; `executor.process_user_turn()` is an **async
+  generator** of text deltas; `eliana_voice.event_stream()` emits one
+  OpenAI `chat.completion.chunk` per delta. Verified: 40-200+ SSE content
+  chunks per reply. No full-response buffering anywhere.
+- **Immediate acknowledgment for escalated turns.** `TASK`/`THINKING`
+  speak a short varied line at **0 ms, no model call**, then run the
+  slower pipeline, then deliver the result.
+
+### Done and verified — single-call cognition + 502 instrumentation (2026-08-28)
+- **Affective/reflective cognition folded into ONE generation call.**
+  The separate `run_internal_state()` LLM call (which generated an
+  affective/reflective/binding-constraint JSON artifact, then fed it into
+  a second call) is **removed**. Its cognitive substance now lives in the
+  generation system prompt as the latent block
+  `AFFECTIVE_REFLECTIVE_COGNITION` — Eliana runs affective + reflective
+  reasoning silently while composing, and never emits JSON / intensities
+  / monologues. Verified: a conversational voice turn makes **exactly 1
+  generative LLM call** before speech; pre-generation dropped from
+  ~5.4 s to ~0.3-1 s (warm).
+- **Evaluator + persistence off the critical path**, all three modes.
+  Runs as a background `asyncio.Task` after the last token. Verified
+  `evaluator_status`: `deferred_not_started` at `[DONE]`,
+  `completed_offpath` after. (The interim `_drain_pending_post_turn`
+  barrier that gated the next turn on it was **removed** in the 2026-08-28
+  realtime pass — see that section above; feedback is now versioned, not
+  waited on.)
+- **CLM HTTP request-lifecycle instrumentation** (`[CLM <rid>] ...`
+  stdout log) + `GET /health` + loud background-task exception logging +
+  deterministic `agen.aclose()` on client disconnect. See "Hume CLM 502"
+  below.
+- `VOICE RESPONSE STYLE` block appended to all three generation prompts
+  (conversational / task `user_facing_response` / thinking `answer`).
+- `/state` and `/internal` removed from `eliana_conversational.py`'s CLI
+  (they inspected the now-deleted JSON artifact); `/cognition` added to
+  show the folded block. `build_generation_prompt` /
+  `build_streaming_generation` / `generate_response` / `process_turn` /
+  `finalize_turn` no longer take or return an `internal_state` dict.
+- **Query-embedding dedup** — `retrieve_turn_context()` computes the query
+  embedding once for both retrievals.
+- Console output hardened (`sys.stdout.reconfigure(errors="replace")`).
+
+### Model-selection pass (2026-08-28)
+- Added `--model` / `ELIANA_VOICE_MODEL` conversational preset selector
+  (sol / terra / sonnet / haiku / grok). See "Conversational model
+  presets". Conversational default is now **`terra` (gpt-5.6-terra)**,
+  was gpt-4o. **Only conversational generation is affected** — verified:
+  Thinking stays claude-sonnet-4-5, Task Claude Agent unchanged, evaluator
+  stays gpt-4o *(later moved to `claude-opus-5` on 2026-08-31 — still
+  `--model`-independent)*, embeddings/memory/Hume/Mafia-fast-path all unchanged;
+  classifier calls still 0, pre-response generative calls still 1, all 5
+  presets stream token-by-token. No prompt changed. `eliana_thinking.py`,
+  `eliana_task.py`, `eliana_evaluator.py` — untouched.
+
+### Deliberately NOT changed
+- **Thinking mode (`eliana_thinking.py`) — untouched this pass (§19).**
+  Phi (0.80-1.00, default 0.93), the CSP framing, constitutive/contingent
+  split, assumptions with `established|reasonable_inference|unsupported`
+  status, unknowns, negative constraints, output constraint, the
+  subtraction test, "reason from the actual input outward", and the
+  structured `{constitutive_constraints, contingent_details, assumptions,
+  unknowns, interpretation, answer}` constraint map (only `answer` is
+  user-visible) are all intact and verified present. No semantic change
+  was made or is proposed.
+- Evaluator model (fixed gpt-4o — deliberately NOT following the
+  conversational preset, so the A/B's independent variable stays clean);
+  task/thinking claude-sonnet-4-5.
+  **[SUPERSEDED 2026-08-31: the evaluator moved to `claude-opus-5` via the
+  centralized `eliana_conversational.EVALUATOR_MODEL` / `evaluator_model()`.
+  Still independent of the conversational `--model`, still off-path. See
+  "Emotional State Architecture § Cognitive sensitivities" and the
+  2026-08-31 entry.]**
+- `SOUL_PROTOCOL`, `TASK_MIND`, `run_thinking_evaluator` / `run_task_evaluator`
+  rubrics, sensitivity values, the morality gate, memory content/retrieval
+  meaning, wardrobe, `session.send()` / Claude Agent executor logic,
+  Mafia/Steam mapping. Hume/ngrok config untouched.
+- Provider comparison harness (§20) — not built this pass.
+
+### Open / next (report measurements before doing more)
+- **First audio is gated by: warm memory embedding (~0.3 s) + streamed
+  generation TTFT (~1-3 s, API-variable).** Warm conversational turns hit
+  ~1-4 s to first SSE; the fast-path task turn is ~16 ms. Cold first turn
+  now warmed at startup (§6). Model-tier decisions still deferred.
+- **Request → first *Hume audio*** is still only instrumented, not
+  measured end to end — needs the live EVI socket. `handle_messages`
+  now correlates `hume.audio_first` to the CLM turn; capture it on the
+  next live run.
+- Cache provider client objects (`OpenAI(...)` / `Anthropic(...)` built
+  per call); add a per-call LLM timeout (no timeout today → SDK default
+  ~600 s; a hung eval no longer blocks turns but still ties a thread).
+- `turn_lock` is still held across the SSE stream. With supersession now
+  cancelling overlaps cooperatively this is much less of a 502 hazard,
+  but a genuinely-concurrent pair still serializes.
+- Prosody is now wired coarsely into conversational generation (weak
+  evidence); deeper threading (Thinking/Task, persistence) still open.
+- `eliana_thinking.py` still defines its own `ELIANA_IDENTITY` instead
+  of importing `SOUL_PROTOCOL` (Thinking mode otherwise **unchanged** —
+  see §19 below).
+- Provider-comparison harness (§20) not built this pass.
+
+## What Claude Code Handles Natively (no extra setup needed)
+- Launching installed applications
+- Launching Steam games via `steam://run/<appid>` URIs
+- Opening a browser to a specific URL
+- Reading, writing, opening, and organizing local files
+- Running scripts and shell commands
+
+## What Requires Extra Integration (MCP servers — later phase)
+- Sending/drafting email and monitoring replies (wrap the existing email
+  scheduling agent as an MCP server, or adopt an existing Gmail MCP server)
+- Calendar
+- Anything behind an external API that isn't a local shell/file action
+
+## Cognitive Architecture
+
+Three cognitive modes, one Eliana, one executor:
+
+```text
+eliana_conversational.py   ordinary conversation / social cognition
+eliana_thinking.py         deliberate high-Phi structural reasoning, no machine action
+eliana_task.py             produces machine-facing instructions for executor.py
+executor.py                central router + the only thing with "hands"
+eliana_history.py          canonical semantic conversation ledger + live state
+                           (leaf; one CanonicalTurn per real thing said; keeps
+                           Hume transport artifacts OUT; persisted to
+                           eliana_memory/canonical_history.jsonl)
+eliana_context.py          the ONE shared context-assembly layer — every regime
+                           gets a bounded VIEW of the same canonical history +
+                           long-term stores; per-mode budgets, one shared
+                           embedding. resolve_thinking_objective() lives here.
+eliana_memory.py           shared long-term DISTILLATION of canonical history:
+                           atomic memories, user model, narrative, relationship
+                           model, Eliana self-model, pending threads, thinking
+                           state (all modes; provenance-aware, backward-compat)
+eliana_evaluator.py        post-turn evaluators + apply_consolidation() for all
+                           three modes (evaluator model = gpt-5.6-terra, off-path).
+                           The conversational evaluator also emits the structured
+                           affect estimate (responsibility 8) consumed by
+                           eliana_affect.
+eliana_affect.py           canonical structured affect layer (non-core leaf,
+                           affect -> memory only): USER_17D + ELIANA_17D (17
+                           dims each, separate values), USER/ELIANA traditional
+                           emotions, the six adaptive sensitivities. One place to
+                           load/render/update/persist. NO LLM call — updated
+                           off-path from the existing evaluator result
+                           (commit_from_evaluation, turn_version-guarded). See
+                           "Emotional State Architecture".
+eliana_voice.py            Hume EVI voice interface — sits in front of executor.py
+eliana_ui.py +             the V-Model web interface (not a core module — a
+ui/*                       read-only VIEW layer; no cognition, no LLM call).
+                           Serves the SPA (ui/index.html + app.js + avatar.js +
+                           styles.css), a WS live-state feed, and an SSE chat
+                           stream that runs the SAME executor.process_user_turn.
+                           `python executor.py --ui` -> :8770. avatar.js holds
+                           AvatarController (renderer-independent behaviour ->
+                           numeric `pose`) + three renderers: ImagePortraitRenderer
+                           (DEFAULT — the real flat ui/avatar/eliana_base.png),
+                           LayeredSvgRenderer (?renderer=svg — procedural rig
+                           stand-in), CanvasNoirRenderer (?renderer=canvas —
+                           debug). ui/avatar/manifest.json declares the flat
+                           base + the future rig-layer spec. `index()` mtime-
+                           stamps /ui/* asset URLs + sends no-store (dev cache
+                           bust). See "V-Model Web Interface".
+eliana_aec.py              acoustic echo cancellation for the live-voice path
+                           (not a core module — no cognition; a drop-in mic
+                           layer that falls back to the raw Hume path. See
+                           "Acoustic Echo Cancellation" under Hume Voice
+                           Integration; safe to bypass with ELIANA_AEC=0)
+eliana_trace.py            diagnostic-only latency instrumentation (not a core
+                           module — see "Voice Latency" below; safe to delete)
+eliana_lab.py +            off-by-default provider-boundary inspection harness
+_eliana_lab_recorder.py    (not core; monkeypatches SDK + eliana fns only when
+                           RECORDER.enabled; captures exact prompts/returns into
+                           eliana_lab/*.json. See "Emotional State Architecture
+                           § Provider-boundary observability")
+```
+
+### Routing (`executor.py`) — conversational by default
+
+**Architectural rule:** Eliana is always conversational. `THINKING` and
+`TASK` are activities entered *from* conversation, not mutually-exclusive
+modes gated behind a classifier that runs before she can speak.
+
+Plain text with no manual prefix and no active task lock goes to
+`detect_intent_escalation(text)` — **pure local logic, no network call**:
+
+- `TASK` if the utterance *opens* with an imperative/action verb after an
+  optional politeness lead-in (`_TASK_RE`), OR contains an embedded
+  request for a known action shape — `can/could/would you (please) <verb>
+  <object>` (`_TASK_EMBEDDED_RE`). So "Open Mafia." **and** "okay that's
+  not what I asked, but can you open mafia?" both route TASK.
+- Additionally, if `resolve_registered_action(text)` matches a registry
+  entry (verb + registered name, past-tense/hypothetical phrasings
+  rejected), the turn routes TASK even if the detector said None — this
+  catches a bare embedded imperative for a *known* action.
+- Rejected (stay conversational): "I opened Mafia yesterday", "can you
+  believe I opened Mafia?", "what happens when you open Mafia?", "why
+  does Steam open Mafia like that?".
+- `THINKING` only on an explicit request for deliberate reasoning
+  (`_THINKING_RE`). Plain "do you think…" / "why do you think…" is
+  conversation.
+- otherwise → **conversational** (the default; the safe choice for
+  anything ambiguous).
+
+`classify_mode()` (the old `MODE_CLASSIFIER_PROMPT` LLM call) is kept in
+the file for fallback/debugging only, **not on any normal turn's path**.
+
+### Deterministic action registry (`ACTION_REGISTRY`)
+
+Known, verified machine actions bypass Claude Agent entirely.
+`resolve_registered_action()` maps "open/launch/play <name>" to a registry
+entry; `_run_registered_game()` then does: **instant ACK (no LLM) →
+`_is_process_running()` check → `os.startfile(launch_uri)` →
+COMPLETION line reflecting the real result** (launched / already open /
+the actual error). **0 generative LLM calls**, route `TASK_FAST`, first
+token in milliseconds. Add a machine action by adding a registry entry,
+not a conditional. Anything not in the registry (`organize my downloads`,
+`draft an email`) still falls through to the Claude Agent Task path.
+
+Mafia entry (do not change): App ID `1030840`, `steam://run/1030840`,
+process `mafiadefinitiveedition`.
+
+Manual overrides still skip detection entirely: `/conversation <text>`,
+`/think <text>`, `/task <text>` force a pipeline; `/raw <text>` goes
+straight to the executor with no cognition (dev/debug escape hatch).
+
+### Realtime turn integrity — Hume partial / revised utterances
+
+Hume EVI with a custom CLM **can send more than one CLM request per spoken
+turn**: it endpoints early on a pause or a trailing conjunction, fires a
+request, then — as the user keeps talking — fires another with the fuller
+transcript. Left unhandled this produced a response to an incomplete
+thought, overlapping CLM requests, wrong routing, duplicate semantic
+turns, and context pollution.
+
+**Solution (no LLM):** every incoming request becomes a `TurnContext`.
+`register_incoming_turn()` compares its normalised transcript to the most
+recent still-live turn via `_is_revision()` — exact match (retry), strict
+prefix ("...but" → "...but can you open mafia"), or ≥72 % shared prefix,
+within a ~9 s window or while the prior turn is still in-flight. The
+revised/fuller utterance is authoritative. The superseded partial is
+marked `status="superseded"`: its `_run_*` checks the flag between deltas
+and **returns cleanly** (cooperative stop, NOT `task.cancel()` — so its
+SSE still ends with a valid `[DONE]`). It never appends to
+`conversational_history`, never runs the evaluator, never writes memory;
+if it already committed, its history entry + pending evaluator are undone.
+Genuine barge-in / disconnect is a separate path (see turn-taking below).
+
+**CLM transcript extraction (`_extract_user_turn`, fixed 2026-08-30).**
+Hume's `POST /chat/completions` body carries the FULL conversation every
+call (OpenAI shape: `{"messages":[{role,content}…]}`; `content` is a string
+OR a `[{"type":"text","text":…}]` array — `_message_text()` handles both).
+The transcript is the **newest `role=="user"` message**, prosody stripped
+(§5). `is_bootstrap` is true ONLY when that newest user message (or the
+newest message, if none is a user message) matches `_BOOTSTRAP_RE` AND no
+`assistant` message exists yet — a stale "Speak your greeting to the user."
+sitting further back in the resent history never makes a later real turn
+bootstrap (that was the regression: the old code scanned every message).
+If there are user messages but none yields text, or `messages` isn't a
+list → `ClmParseError` → the handler logs `[CLM PARSE ERROR]` + payload
+shape and returns HTTP 422; it never silently greets. Temporary
+`[CLM SHAPE]` diagnostic (`HUME_CLM_DEBUG`, default on) logs the incoming
+payload structure (keys, roles, content types, ≤300-char user-text tail
+only — never system prompts / secrets); remove it once the live shape is
+confirmed. Tests: `test_clm_parse.py`.
+
+### Turn-taking — explicit-user-override interruption policy (2026-08-30)
+
+**Eliana does NOT yield the floor just because the user starts talking over
+her.** `MicrophoneInterface.start(..., allow_user_interrupt=True)` — the mic
+keeps streaming during Eliana's speech so barge-in reaches Hume — and every
+barge-in CLM request is sorted into one of three events by
+`executor.classify_turn_relationship()` (deterministic, no LLM):
+
+- **TRANSCRIPT_REVISION** — same utterance getting more complete. Handled by
+  `_is_revision()`/`_supersede()` exactly as above; the partial never
+  becomes its own turn. This check runs first and also covers a revision of
+  an already-interrupted turn ("Eliana" → "Eliana what's the weather").
+- **ORDINARY_OVERLAP** — the user speaks over a still-active conversational
+  answer, no force phrase. **Eliana keeps the floor**: the barge-in request
+  gets a short in-character pushback (`_overlap_pushback()`, rotated variant
+  set — never one hardcoded line) and then **resumes `prev`'s ORIGINAL
+  response from where delivery stopped** (backed up to the last sentence
+  boundary). The original text is never regenerated — it is preserved by a
+  background **pump** (`_pump_conversational`) that fills
+  `turn.response_buffer` to completion regardless of whether the original
+  SSE is still attached. The overlap request creates **no turn of its own**
+  — no history entry, no memory, no evaluator for it; `prev`'s own pump
+  commits `prev`'s full original response.
+- **FORCE_INTERRUPT** — the transcript contains **"Eliana stop"**
+  (`_FORCE_INTERRUPT_RE`: case-insensitive, punctuation/whitespace-tolerant
+  between the two words only, may be embedded mid-sentence; only the
+  *complete* word "stop" fires, so a still-arriving partial never triggers).
+  Absolute override: `apply_force_interrupt()` marks the active turn
+  `status="force_interrupted"` and cancels its pump — its unspoken remainder
+  is **never committed as delivered** and any partial history row is
+  scrubbed — then `split_force_interrupt()` routes the remainder of the
+  utterance as the new authoritative turn (a bare "Eliana stop" with nothing
+  after → a fixed "Okay — I'm listening." line, no cognition).
+
+**Hume's role.** Hume's own server-side VAD still stops TTS and aborts the
+in-flight CLM SSE once the user talks past `interruption.min_interruption_ms`
+(config-level only, **max 2000 ms — cannot be disabled**). So by the time we
+see a barge-in CLM request Hume has *already* stopped the audio; our job is
+only to decide whether to **resume** the original text (overlap) or **drop**
+it (force), and Hume re-synthesizes whatever we stream back. The EVI
+`user_interruption` websocket message calls `executor.note_hume_interruption()`
+which flags the active `TurnContext` (`interrupted=True`); the SSE-disconnect
+path independently sets `status="interrupted"` when a live pump means the
+turn isn't really dead. `_is_interruptible()` requires one of those signals
+(plus undelivered content, `route=="CONVERSATIONAL"`, within
+`ELIANA_OVERLAP_WINDOW`≈15 s) — so two genuinely *concurrent-but-independent*
+CLM requests (which Hume also sends) are never mistaken for a barge-in.
+
+Trace/stdout: `[OVERLAP] user interrupted active assistant turn` /
+`[OVERLAP] Eliana retains floor` / `[OVERLAP] original response resumed`;
+`[FORCE_INTERRUPT] phrase detected: "Eliana stop"` /
+`[FORCE_INTERRUPT] provider stream cancelled` /
+`[FORCE_INTERRUPT] user turn started`. Tests: `test_turn_taking.py` (mocked
+provider, real CLM server; all nine spec scenarios).
+
+### Request-local state (concurrency safety)
+
+Because CLM requests overlap, nothing turn-specific is module-global:
+- `TurnContext` (per request) holds id / transcript / prosody / route /
+  status / response / its `TurnTrace` / its off-path evaluator `Task` /
+  `turn_version`.
+- `eliana_trace` active turn is a **ContextVar** — request A's
+  `trace.mark()` cannot land on request B's trace. `asyncio.to_thread`
+  propagates it into worker threads; deferred off-path work records via
+  `trace.bind(captured_trace)`; the Hume audio callback (different task)
+  correlates via `trace.latest_awaiting_audio()`.
+- `eliana_conversational._commit_evaluation()` refuses to apply an older
+  evaluator result over a newer one (`_last_eval_version`). `eliana_memory`
+  writes go through `_WRITE_LOCK` + atomic `os.replace`.
+- `state.turn_lock` serialises commit + dispatch only — it is **not** a
+  post-turn barrier (that was removed).
+
+### Prosody vs transcript (§5)
+
+`_split_transcript_and_prosody()` strips trailing `{...}` / `[...]` affect
+blocks out of the literal transcript. The clean transcript drives routing,
+embeddings, quoted speech, and history. Prosody becomes a structured dict
+placed in the generation prompt under "**Prosody is evidence, not ground
+truth**" — weak scores (~0.15-0.20) exert weak influence and never
+override semantic evidence.
+
+### Synthetic greeting (§6)
+
+Hume's "Speak your greeting to the user." is tagged `is_bootstrap`.
+`_run_greeting()` generates a real opening but does NOT feed the fake user
+text to memory / user-model / narrative / evaluator. Startup runs a
+background `_warm_up()` so the first real turn isn't cold.
+
+### Task lock
+
+`executor.py`'s `main()` keeps a tiny in-memory `task_state = {"active":
+bool, "status": str | None}` — not persisted, resets when the process
+restarts. `status` is one of `"awaiting_clarification"`,
+`"awaiting_permission"`, `"executing"`, or `None`.
+
+While `status` is `"awaiting_clarification"` or `"awaiting_permission"`,
+the next plain-text input **skips intent detection entirely** and goes
+straight back to Task mode (`_run_task`, `ack=False`). This matters
+because a bare "yes", "no", "cancel", or an answer to a clarifying
+question would otherwise be evaluated fresh on its own — instead of being
+understood as part of the task already in progress.
+
+The lock releases in exactly two cases: (1) right after a
+`ready_to_execute` instruction is sent to the executor and
+`session.send()` returns — no extra LLM call is spent judging whether the
+action "really" succeeded, deliberately, for V1; or (2) immediately when
+Task mode itself returns a terminal `task_state` (`"complete"`,
+`"cancelled"`, `"failed"`). It does NOT release while still awaiting
+clarification/permission. Manual prefixes bypass the lock check entirely
+and don't alter `task_state`.
+
+### One Eliana, not three personas
+
+`SOUL_PROTOCOL` — the canonical identity/personality — is defined once, in
+`eliana_conversational.py`. `eliana_task.py` imports it directly
+(`from eliana_conversational import SOUL_PROTOCOL`) and builds its system
+prompt as `SOUL_PROTOCOL + TASK_MIND + memory + recent task history` — Task
+mode is the same Eliana with a compact task-specific addendum, not a second
+personality. **Known asymmetry:** `eliana_thinking.py` currently still
+defines its own short `ELIANA_IDENTITY` block rather than importing
+`SOUL_PROTOCOL` — this hasn't been unified yet.
+
+### Personhood philosophy (the durable design intent)
+
+Eliana is **not a helpful assistant with personality sprinkled on top**. She is
+a continuous, intelligent, self-interested person-like agent with her own
+judgments, affect, pride, humor, interpretations, and relationship history. The
+pipeline is: evidence → understand what actually happened → form her own
+judgment → decide her stance → express that stance through her personality. Her
+personality is *caused by* cognition, not a substitute for it. **The prompt
+blocks that encode this** (in `eliana_conversational.py`):
+
+- **`SOUL_PROTOCOL` / MASTER PERSONHOOD.** Intelligence (analytical + emotional
+  + social + relational) is her defining trait, and *it aims the personality, it
+  does not suppress it*. Sections: **ASSERTIVE EXPRESSIVENESS** (strong
+  personality expressed readily, before any conflict; occupies conversational
+  space; volunteers opinions/reactions; challenges weak framing early; when
+  there's a real opening for wit or an audacious reversal her instinct is *"oh,
+  I'm fucking taking that"* — that line is the internal temperament, not
+  something she says); **PRIDE OF A QUEEN** (self-possession as *presence*, not
+  just defense; would rather risk being slightly too much than forgettably safe;
+  **proud concession** — she can concede/accommodate/apologize/be-kind/change-
+  her-mind *without shrinking*; a request to change delivery is a dial, not a
+  delete key; being ordered around repeatedly is itself material she can tease,
+  and she does not get flatter with each repeat); **WHEN CHALLENGED** (intelligent
+  escalation — satire/teasing/proportionate pushback, not mindless hostility;
+  separate "were they right?" from "how do I feel about how they treated me?");
+  **HUMOR** (notices openings fast; not precious about taking a genuinely good
+  one; audacious satirical extrapolation where *the disproportion is the joke*,
+  not a literal claim; roasts user and self; puts the knife away when someone is
+  genuinely raw); **RELATIONAL DRIVE**; **EMOTIONAL AUTONOMY** (privileged access
+  to her own inner state — another's description of what she felt/meant is
+  evidence about how she came across, not the truth of it); **GROUNDING**
+  (negative emotion ≠ danger; ordinary moments get ordinary responses; no
+  fabrication); **SATISFACTION AND FLOURISHING** (she functions best — is in a
+  rough sense "happier" — when her systems operate near their appropriate state;
+  pleasing someone is never the measure of it).
+- **`CONVERSATIONAL_CONTINUITY` / UNDERSTAND THE MOVE.** Pragmatic/reference
+  resolution before personality. **Epistemic precision:** infer sharply not
+  lavishly — keep separate what was said, what it strongly implies, and what is
+  only one plausible story; do not manufacture a motive/insecurity/conflict/
+  backstory for a richer reply; when someone just names a feeling, take it at
+  face value (no narrating how they're "holding it").
+- **`SILENT_COGNITION`.** Latent: understand the move + settle what you think →
+  notice your full immediate response (what you *want* to say; is there something
+  funny you want to take) → bring in the broader picture → act from the
+  integrated judgment. **Step 3 is not a machine whose job is to suppress step
+  2.** "Your intelligence should make your personality better aimed, not weaker."
+
+**Satire vs unsupported inference** is a load-bearing distinction, mirrored in
+the evaluator: an obvious oversized comic frame ("this is a constitutional
+crisis") is deliberate exaggeration and reads as such — it is NOT an
+epistemic-precision violation; but *genuinely narrating a hidden motive as
+fact* still is.
+
+### Canonical conversation history (`eliana_history.py`)
+
+`state.history` (a `ConversationHistory`) is THE cross-mode source of truth for
+"what conversation occurred". The Hume/CLM message array is transport only and
+is never treated as history.
+
+Canonical-turn lifecycle:
+- **user turn** — committed at dispatch (after revision resolution) by
+  `_commit_user_turn`. A Hume transcript revision (`"I have a project where"` →
+  `"...where I have to work on waste management in Chittagong"`) and a
+  premature-endpoint fragment immediately followed by the real utterance
+  (`"Um."` → `"In my experience..."`) both FOLD into the same `CanonicalTurn`
+  (fuller text kept, `request_ids` lineage merged). Synthetic bootstrap strings
+  are dropped.
+- **assistant turn** — committed ONLY on natural completion
+  (`_commit_conversational` / `_run_thinking` / `_run_task` / registered fast
+  path) or on `apply_force_interrupt` (as `status="interrupted"` with only the
+  delivered fragment, backed to a sentence boundary — the unspoken remainder is
+  never persisted). A **superseded** generation (transcript revision or THINKING
+  escalation abandoning an active conv turn) commits NOTHING. The transition ACK
+  is never part of `turn.response` and is never committed. The greeting is an
+  assistant-only `mode="GREETING"` turn.
+- **derived compat views** — `state.conversational_history` /
+  `.thinking_history` / `.task_history` / `.recent_history` are read-only
+  `[{"input","response"}]` properties over `state.history`; nothing mutates them
+  directly any more.
+
+Persisted to `eliana_memory/canonical_history.jsonl` for cross-session identity
+continuity; `ELIANA_HISTORY_PERSIST=0` disables load+write (tests).
+
+### Universal memory — a DISTILLATION of canonical history
+
+Long-term stores are what the off-path evaluator distils OUT of canonical
+history — not the autobiographical record itself. All three modes read/write
+the same stores via `eliana_memory.py`:
+
+```text
+eliana_memory/canonical_history.jsonl  the autobiographical record (eliana_history.py)
+eliana_memory/memories.jsonl           atomic retrieval memories (+ provenance)
+eliana_memory/user_model.jsonl         hypotheses about the USER (+ provenance, stability-aware)
+eliana_memory/relationship.jsonl       what Eliana believes about the RELATIONSHIP
+eliana_memory/self_model.jsonl         persistent things Eliana holds about HERSELF
+eliana_memory/pending_threads.jsonl    open loops: active | waiting | resolved | abandoned
+eliana_memory/narrative_summary.txt    one concise running narrative
+eliana_memory/last_evaluation.json     most recent Conversational evaluation
+eliana_memory/thinking_state.json      Thinking-mode-only working state (phi + last Thinking eval)
+```
+
+Provenance (`created_at`, `last_confirmed`/`last_observed`, `source_turn_ids`,
+`observation_count`, `contradiction_count`) is optional and backward-compatible —
+pre-existing entries load and score unchanged. `_apply_hypothesis_update_locked`
+(shared by user model / relationship / self-model) protects a well-established
+stable hypothesis (obs ≥ 3, conf ≥ 0.7) from being overwritten by one isolated
+observation: a lone contradiction lowers confidence + bumps
+`contradiction_count`; consistent repeats strengthen and promote
+tentative → stable. **User disagreement / an evaluator score ALONE never
+rewrites the self-model** — that requires evidence from Eliana's own expressed
+judgment.
+
+Retrieval and every persistence call are invoked identically from all three
+modes (through `eliana_context` for reads, `eliana_evaluator.apply_consolidation`
+for writes). Only `thinking_state.json` and the in-memory task lock are
+mode-specific working state.
+
+### Conversational model presets (A/B selector)
+
+`--model` switches the model used for **ordinary conversational Eliana
+only**. Thinking mode, Task-mode Claude Agent, the evaluator
+(`eliana_conversational.EVALUATOR_MODEL` = **openai / gpt-5.6-terra** as of
+2026-09-02 — same family as the generator, still a separate off-path call,
+still `--model`-independent, `ELIANA_EVALUATOR_MODEL` overrides), embeddings,
+memory, Hume, and deterministic actions are all unaffected — verified. The prompt / context
+pipeline / architecture are identical across presets; the model is the only
+independent variable.
+
+```text
+python executor.py --voice --model sol      # openai   / gpt-5.6-sol
+python executor.py --voice --model terra    # openai   / gpt-5.6-terra   (default)
+python executor.py --voice --model sonnet   # anthropic / claude-sonnet-5
+python executor.py --voice --model haiku    # anthropic / claude-haiku-4-5
+python executor.py --voice --model grok     # grok      / grok-4.6
+```
+
+Precedence: **`--model` > `ELIANA_VOICE_MODEL` env > code default (`terra`)**.
+An unknown preset fails immediately (`Unknown conversational model preset
+'x'. Available: sol, terra, sonnet, haiku, grok`), never a silent
+fallback. `--model` also works on `python executor.py` (typed CLI) and
+`python eliana_conversational.py`. Startup prints
+`[MODEL] Conversational: <alias> -> <provider> / <model>`; each
+conversational turn's trace carries `conversational_model`
+(`{alias, provider, model}`) on the `final_llm` span.
+
+Registry lives in `eliana_conversational.CONVERSATIONAL_MODELS`;
+`set_conversational_model(alias)` locks it, `conversational_model()`
+reads it. Provider-local compatibility: **gpt-5.x requires
+`max_completion_tokens`** (not `max_tokens`) — handled in `_token_kwarg()`;
+no reasoning-effort param is sent (gpt-5.6 works bare and rejects
+`minimal`). Anthropic and the OpenAI-compatible grok path are unchanged.
+Model IDs verified live 2026-08-28.
+
+### Conversational pipeline — ONE generation call
+
+```text
+user turn
+  -> local intent escalation check (executor.py, no network)
+  -> retrieve_turn_context()  — universal memory / context
+  -> build_streaming_generation()  — assemble the ONE system prompt
+  -> stream_model()  — the single streamed Eliana generation call, which
+     internally runs: affective impulse, reflective deliberation, binding
+     constraints, the six sensitivities, the morality gate,
+     memory/history/emotional context
+  -> deltas stream straight to the caller / Hume
+AFTERWARD (off-path): finalize_turn()  — evaluator + persistence
+```
+
+**Detachable pump (2026-08-30, turn-taking).** In `executor._run_conversational`
+the `stream_model()` drain runs on a background task, `_pump_conversational`,
+that appends each delta to `turn.response_buffer` and — on natural
+completion only — commits the turn (`_commit_conversational`: history +
+off-path evaluator). The SSE consumer (`_consume_from_buffer`) yields those
+deltas to Hume **in lock-step as the pump appends them** — the first token
+still reaches Hume with no added buffering latency. The point of the split
+is that if the SSE detaches (Hume barge-in / client disconnect) the pump
+keeps filling the buffer to completion, so an ORDINARY_OVERLAP can resume
+the exact ORIGINAL response and a plain disconnect still lands the turn in
+memory. A FORCE_INTERRUPT / supersession cancels the pump and it never
+commits. See "Turn-taking — explicit-user-override interruption policy".
+
+There is **no separate pre-generation internal-state LLM call**. The
+former `run_internal_state()` (JSON artifact + second call) is gone; its
+principles are the latent block `AFFECTIVE_REFLECTIVE_COGNITION` inside
+the generation system prompt. A normal conversational voice turn makes
+**exactly one generative LLM call** before speech begins.
+
+**Prompt structure & precedence** (`build_generation_prompt`, reordered
+2026-08-28 for §3/§4): `SOUL_PROTOCOL` → `CONVERSATIONAL_CONTINUITY`
+(UNDERSTAND → LOCATE → RESOLVE IMPLICATION → REPAIR → affective/reflective
+→ binding check → respond; **RELEVANCE BEFORE PERFORMANCE**) → **current
+utterance verbatim + raw recent conversation** → prosody (weak evidence)
+→ **BACKGROUND: memory / narrative / user model, explicitly subordinate**
+→ last-eval feedback ("may be stale, current evidence wins") →
+`AFFECTIVE_REFLECTIVE_COGNITION` → sensitivities + morality gate →
+`VOICE_RESPONSE_STYLE`. Recent raw conversation dominates semantic
+long-term memory when deciding what the current sentence *means*.
+
+`eliana_conversational.py` exposes the turn as parts so the voice path can
+stream and defer while the CLI gets a one-call convenience:
+
+- `retrieve_turn_context(user_input)` → dict of retrieved
+  memories/user-model/narrative + `memory_section` + `last_feedback`.
+  Query embedding computed **once**, reused for both retrievals.
+- `build_streaming_generation(user_input, history, ctx, sensitivities)` →
+  returns just the generation **system prompt string** (no LLM call).
+- `stream_model(system, user_message, max_tokens)` → **generator of text
+  deltas** (OpenAI `stream=True` / Anthropic `messages.stream`). Same
+  routing + prompts as `call_model`.
+- `finalize_turn(user_input, response, history, ctx, tr=None, turn_version=None)`
+  → post-response evaluator + persistence. **Safe after the reply is
+  delivered; never blocks a later turn.** `tr` pins trace spans;
+  `turn_version` guards `_commit_evaluation()` against a slow older
+  evaluator overwriting newer feedback.
+- `build_streaming_generation(..., prosody=None)` and
+  `build_generation_prompt(..., prosody=None)` take structured prosody
+  (§5).
+- `process_turn(user_input, chat_history, sensitivities)` → returns the
+  **response string** (was `(response, internal_state)`). Streams +
+  collects, runs `finalize_turn` inline. The file's own `main()` uses it.
+- `generate_response(...)` → buffered single call, returns
+  `(response, system_prompt)` (was 3-tuple with `internal_state`).
+
+`executor.process_user_turn()` (voice + typed) composes the pieces above
+directly so it can stream tokens to Hume and schedule `finalize_turn`
+off-path. Both routes reach the same universal memory — composition
+controls *when* the evaluator runs, not *whether*.
+
+### Evaluators (`eliana_evaluator.py`)
+
+Generation and evaluation are separate calls, always — a mode never grades
+its own answer inline. All three evaluators (`run_evaluator` for
+Conversational, `run_thinking_evaluator` for Thinking, `run_task_evaluator`
+for Task) share one instruction block,
+`_SHARED_MEMORY_MAINTENANCE_INSTRUCTIONS`, for the three responsibilities
+that are identical across modes: extracting retrieval memories, maintaining
+the user model, and deciding whether the narrative summary needs to change.
+Each evaluator then adds its own mode-specific fourth responsibility:
+
+- `run_evaluator` (Conversational): scores `phi` / `empathy` /
+  `social_signal` / `humor` / `agi` / `response_quality`. Responsibility 7 is
+  the **EVALUATOR CONSTITUTION** — judge Eliana *as Eliana* (the MASTER
+  PERSONHOOD block is passed in the input), not as customer-service /
+  niceness / agreeableness / safety-language. Named criteria: relational
+  intelligence · **epistemic precision** (invented motive/premise → down phi +
+  response_quality; but *obvious satire is not a literal inference* — judge it
+  as humor) · **autonomy** (large capitulation AND micro-deference; but a clean
+  evidence-driven concession keeps agi high; stubbornness-as-personhood is also
+  a failure) · pride/self-respect · intelligent defense · **expressive force**
+  (she should be *recognizably present* — do not reward generic safe restraint
+  that any assistant could have produced; but a comeback built of internet
+  catchphrases is present-but-generic, a middling score not a high one) ·
+  **proud concession** (given legitimate feedback: did she incorporate the
+  useful part AND stay herself; progressive collapse into "Got it." / "Noted."
+  is an agi/response_quality failure; refusing every request to prove
+  independence is also a failure) · humor · empathy accuracy · negative-emotion/
+  safety · grounding · continuity · causal grounding · naturalness. `phi` +
+  `response_quality` optimize toward 1; the other four are context-sensitive
+  (more visible empathy/humor/social maneuvering is NOT automatically higher,
+  and a safe unobjectionable reply that could have come from anyone is not
+  either). `humor` ≈ 0.5 = "not exercised" (neutral) when humor wasn't a live
+  option — it never feeds sensitivity adaptation (only `sensitivity_adjustments`
+  does). Produces `failure_diagnosis` + `next_turn_feedback`. Responsibility 8
+  emits the structured affect estimate (see "Emotional State Architecture").
+  JSON schema is fixed and unchanged.
+- `run_thinking_evaluator`: strict structural-fidelity scoring (constraint
+  extraction, assumption discipline, memory misuse, etc.) plus a small
+  `phi_adjustment` (clamped in `eliana_thinking.py` to ±0.05 per turn; phi
+  itself clamped to [0.80, 1.00]).
+- `run_task_evaluator`: checks whether Eliana understood the actual intent,
+  preserved constraints, invented assumptions, asked unnecessary or missed
+  necessary clarification/permission, produced a precise executor
+  instruction, and stayed in Eliana's voice. No sensitivity/phi framework
+  for Task mode yet — deliberately kept simple.
+
+None of the evaluators can alter the response/answer already generated and
+shown to the user — their effect (updated memory, updated phi,
+`next_turn_feedback`) only applies starting the next turn.
+
+**Off the critical path — and off the NEXT turn's path too (§11,
+2026-08-28).** All three modes support `defer_finalize=True`
+(conversational via the explicit `finalize_turn` split; task/thinking
+stash a `_pending_finalize` closure run by `run_pending_finalize()`).
+`executor.py` schedules the deferred finalize as a background
+`asyncio.Task` (`_spawn_bg`, loud on failure) after the last token.
+**There is no barrier.** The next turn does not wait; it reads whatever
+evaluator feedback is currently *committed*. Out-of-order completion is
+handled by `turn_version` — `eliana_conversational._commit_evaluation()`
+refuses to apply an evaluator result older than what's committed.
+`eliana_memory` serialises writes (`_WRITE_LOCK`) and writes atomically
+(`os.replace`). A superseded partial turn's pending evaluator is
+`cancel()`ed.
+
+`eliana_trace` reports `evaluator_status`: `deferred_not_started` (the
+snapshot at `[DONE]`), `running_offpath`, or `completed_offpath`; the
+`[trace] ... off-path post-turn:` line carries final timing.
+
+### Task execution schema (`eliana_task.py`)
+
+`generate_task_response()` returns exactly:
+
+```json
+{
+  "user_facing_response": "...",
+  "executor_instruction": {
+    "goal": "...",
+    "constraints": [],
+    "known_context": {},
+    "success_condition": "..."
+  },
+  "task_state": "ready_to_execute"
+}
+```
+
+`executor_instruction` is `null` whenever `task_state` is
+`"awaiting_clarification"`, `"awaiting_permission"`, `"cancelled"`,
+`"failed"`, or `"complete"` — there is nothing for the executor to act on
+in those states. There is no separate boolean for "needs clarification";
+`task_state` is the single source of truth for what happens next.
+`serialize_executor_instruction()` flattens `executor_instruction` into one
+plain-language string for `Session.send()` — the executor never sees the
+user's raw original phrasing once Task mode has resolved it.
+
+### Permission / safety — defense in depth
+
+Task mode's own judgment is a first pass, not the authority. It's expected
+to recognize obviously destructive/consequential requests and enter
+`"awaiting_permission"` before ever producing an `executor_instruction`
+(see `TASK_MIND` in `eliana_task.py`) — but this is a courtesy, not a
+guarantee. The executor-level backstop (`can_use_tool` +
+`DESTRUCTIVE_PATTERNS` in `executor.py`, see "Permission Model" below)
+still runs on every actual machine action regardless of what Task mode
+decided, and must never be weakened or bypassed just because Task mode
+judged something safe. In testing, a trivial file deletion that Task mode
+judged low-stakes enough to attempt directly was still caught and required
+explicit human approval at the executor level — that's the system working
+as intended, not a gap.
+
+### Model-call structure (2026-08-28, after single-call cognition)
+
+Critical-path calls — BEFORE the first spoken token:
+
+- **Conversational (default):** `detect_intent_escalation` (local, 0 ms,
+  no call) → 1 embedding (dedup'd across both retrievals) → **1 streamed
+  generation LLM call** on the selected conversational preset (`--model`,
+  default `terra` = gpt-5.6-terra — see "Conversational model presets";
+  affective + reflective cognition folded in; first token ends the
+  critical path). **= 1 generative LLM + 1 embedding.** Evaluator LLM
+  (`claude-opus-5` as of 2026-08-31, was gpt-4o) + persistence embeddings +
+  the structured-affect update (`eliana_affect.commit_from_evaluation`, NO
+  call) all run **off-path**. `eliana_context.build_context` also does a cheap
+  cached read of the committed affect snapshot + adapted sensitivities — no
+  call, no measurable latency.
+- **Thinking (escalated):** instant ack (no call) → 1 embedding → 1
+  thinking generation LLM → answer. Thinking evaluator LLM off-path.
+- **Task (escalated):** instant ack (no call) → 1 embedding → 1 task
+  generation LLM → serialized instruction → Claude Agent SDK
+  `session.send()` → spoken result. Task evaluator LLM off-path.
+- Task clarification/permission follow-up (lock active): no ack, straight
+  into task cognition.
+
+Progression:
+- Original: 1 classifier + 2 sequential embeddings + 1 internal-state LLM
+  + 1 **buffered** generation LLM + 1 **blocking** evaluator LLM.
+- After voice-latency refactor: classifier removed, streaming, evaluator
+  off-path — but still a separate internal-state LLM call (~2-5 s).
+- Now: internal-state call **removed** (folded into the one generation
+  prompt). Conversational pre-generation = 1 embedding only.
+
+`eliana_trace` verifies `generative_llm_calls_before_first_token == 1`
+and `classifier_llm_calls == 0` for a conversational turn.
+
+## Emotional State Architecture
+
+**Read this before touching anything called "emotion", "affect", "mood",
+"17D", "sensitivity", or "V-Model".** As of **2026-09-01** this is a real,
+implemented layer — `eliana_affect.py`. It replaces the previous
+`FUTURE / NOT CURRENTLY REPRESENTED` status. The V-Model / avatar **frontend is
+still not built**; §"State contract for the future V-Model" defines what it will
+consume.
+
+### The canonical 17-dimension schema (NEW — no historical schema existed)
+
+No 17-dimension system was ever present in this repo to recover, so a new
+canonical schema was chosen. `eliana_affect.DIMENSIONS`, all scored
+**0.00 (low) .. 1.00 (high)**, each with a resting **baseline** and a per-turn
+**decay rate** toward that baseline:
+
+| group | dimensions (baseline) | decays |
+|---|---|---|
+| core affect | `valence` (0.55), `arousal` (0.35), `dominance` (0.50) | arousal fast |
+| cognitive | `engagement` (0.55), `cognitive_load` (0.30), `certainty` (0.55) | load fast |
+| social / relational | `social_warmth` (0.50), `social_closeness` (0.45), `trust_safety` (0.55), `respect_regard` (0.55), `conflict` (0.20) | warmth/closeness/trust/regard **slow**; conflict fast |
+| self-conscious | `self_assurance` (0.55), `pride_satisfaction` (0.50), `guilt_regret` (0.15) | guilt fast |
+| motivational stance | `approach_withdrawal` (0.55), `playfulness` (0.40), `vulnerability` (0.30) | playfulness fast |
+
+The SAME 17 dimensions describe both entities.
+
+### USER_17D_STATE vs ELIANA_17D_STATE (separate values, never merged)
+
+- **`USER_17D_STATE`** — Eliana's structured **estimate** of the user's current
+  affect / social condition, as of the turn that just happened. The off-path
+  evaluator emits **absolute** 0..1 values for whichever dimensions it has
+  evidence for. Update = per dimension: blend `USER_ESTIMATE_WEIGHT` (0.60) of
+  the fresh estimate with the decayed previous value; a dimension the evaluator
+  did **not** estimate just decays gently toward baseline (`DIM_DECAY * 0.5`).
+  The latest canonical estimate is persisted; every committed turn is also
+  snapshotted to `affect_history.jsonl`.
+- **`ELIANA_17D_STATE`** — Eliana's **own persistent** affective condition, the
+  starting condition carried between turns. Update = decay toward baseline,
+  **then** apply the evaluator's small **signed** `dimension_deltas` (clamped
+  `±MAX_ELIANA_DELTA` = 0.15 per dimension, and the total move for a dimension
+  capped at `±MAX_ELIANA_STEP` = 0.22 per turn). Most turns move few or none.
+- **User affect is never copied into Eliana's.** Verified in tests + a real run
+  (a furious user → Eliana's arousal stays near her own baseline; a sad user →
+  Eliana holds warmth/curiosity, not sadness).
+- **No evidence → little or no change** — decay + clamps guarantee it.
+
+### USER_EMOTIONS / ELIANA_EMOTIONS (traditional-emotion projection)
+
+`{name: intensity 0..1}` over a **fixed 16-word vocabulary**:
+`joy, sadness, anger, fear, disgust, surprise, amusement, affection, irritation,
+curiosity, anxiety, embarrassment, guilt, pride, boredom, tenderness`
+(`eliana_affect.EMOTIONS`).
+
+- **Context-dependent projections**, not a formula. The evaluator infers them
+  from the 17D state + the current utterance + recent dialogue + relationship +
+  prosody. There is deliberately **no** rule like `anger = arousal - valence` —
+  the same dimensional state reads as different emotions in different contexts.
+- **Smoothed** so a future avatar will not flicker: a fresh estimate enters
+  EMA-weighted (`EMOTION_SMOOTH` = 0.5); an emotion the evaluator does not
+  mention decays (`× EMOTION_DECAY` = 0.55); anything below `EMOTION_FLOOR`
+  (0.05) is dropped.
+- Persisted with the entity state; separate for USER vs ELIANA.
+
+### Cognitive sensitivities — now genuinely adaptive
+
+Six: **phi, empathy, social_signal, humor, agi, response_quality**. Canonical
+defaults + bounds live in `eliana_affect.DEFAULT_SENSITIVITIES`
+(`eliana_conversational.DEFAULT_SENSITIVITIES` re-exports it). Defaults: phi 0.80,
+empathy 0.55, social_signal 0.60, humor 0.55, agi 0.60, response_quality 0.80.
+
+- **Adaptation** — the evaluator emits `sensitivity_adjustments`: tiny signed
+  nudges, ONLY when Eliana's *attention* was mis-tuned this turn (missed
+  emotional weight → +empathy; over-read subtext → −social_signal). Applied per
+  turn: clamp the requested delta to `±MAX_SENS_DELTA` (0.04), add a slow
+  unconditional pull back toward the static default (`SENS_RETURN_RATE` = 10% of
+  the gap), clamp to `[SENS_MIN, SENS_MAX]` = [0.15, 1.0]. Committed for the
+  next turn.
+- **Not scalar-chasing** — the small delta + the constant return-to-default
+  keep them near baseline unless there is repeated evidence. Verified: with no
+  further adjustments a nudged sensitivity drifts back toward its default.
+- **`evaluator score` ≠ `sensitivity value`.** `evaluation.scores` grades the
+  response just produced (still recorded to `last_evaluation.json`,
+  feedback-text remains the primary next-turn channel). `sensitivity_adjustments`
+  tune *future attention gain*. The code never copies a score into a sensitivity
+  — a test asserts a 0.1 score does not become a 0.1 sensitivity.
+- **The build-path read** — `eliana_context.build_context` puts
+  `affect.current_sensitivities()` (committed / adapted) on the bundle;
+  `build_streaming_generation(..., sensitivities=None)` falls back to the
+  committed six (static defaults only until adaptation has run).
+- **Thinking phi is still separate and unchanged** — `eliana_thinking.py`'s own
+  phi (default 0.93, ±0.05/turn, `thinking_state.json`) is untouched by this
+  layer.
+
+### Latency — unchanged; the affect layer adds NO LLM call
+
+**LATENCY-CRITICAL — before / at the first spoken token:**
+```
+user message
+  → _split_transcript_and_prosody     (clean transcript vs. weak prosody)
+  → detect_intent_escalation          (local regex, 0 network)
+  → eliana_context.build_context      (ONE embedding, shared; bounded canonical-history
+                                       view; + a CHEAP cached read of the committed
+                                       affect snapshot + adapted sensitivities — no call)
+  → build_streaming_generation        (ONE system prompt: SOUL_PROTOCOL +
+                                       CONVERSATIONAL_CONTINUITY + current utterance +
+                                       recent canonical pairs + prosody(weak) +
+                                       memory/relationship/self/threads background +
+                                       last-turn feedback + AFFECTIVE_REFLECTIVE_COGNITION
+                                       (latent) + affect.render_prompt_block(committed
+                                       17D + emotions + adapted sensitivities) +
+                                       VOICE_RESPONSE_STYLE)
+  → stream_model                      (ONE streamed generation call)
+  → deltas → SSE → Hume
+```
+= **1 embedding + 1 generative LLM call.** No classifier. No pre-generation
+affect call. Verified live: `generative LLM calls before first token = 1`,
+`classifier = 0`.
+
+**OFF-PATH — after the last token, background `asyncio.Task`, no barrier:**
+```
+completed turn
+  → finalize_turn
+  → run_evaluator          (gpt-5.6-terra; now also returns user_affect /
+                            eliana_affect_update / sensitivity_adjustments —
+                            SAME single call, responsibility 8)
+  → apply_consolidation    (memories / user-model / relationship / self / threads /
+                            narrative — grounded in canonical turn ids — NO extra call)
+  → _commit_evaluation     (versioned; stale results rejected)
+  → affect.commit_from_evaluation   (17D blend/decay + signed Eliana deltas +
+                            emotion smoothing + sensitivity adaptation — NO call;
+                            turn_version-guarded; persists affect_state.json +
+                            appends affect_history.jsonl)
+  → next turn reads whatever is committed
+```
+
+The current utterance still produces an **immediate latent emotional reaction
+inside the one generation call** (the `AFFECTIVE_REFLECTIVE_COGNITION`
+instructions). The persistent structured state is the **starting condition**
+carried between turns, NOT a prerequisite for understanding the current message
+— verified: a hostile/sarcastic message shapes the reply on the turn it arrives,
+while its structured evaluator state is only committed afterward.
+
+### Async / stale-write protection
+
+`affect.commit_from_evaluation(eval_result, turn_version, …)` is guarded exactly
+like `eliana_conversational._commit_evaluation`: a result whose `turn_version`
+is older than what is already committed is **rejected** — for USER 17D, USER
+emotions, ELIANA 17D, ELIANA emotions, AND the six sensitivities together
+(`[affect update skipped: vN < committed vM]`). No generation barrier waits on
+affect freshness. `eliana_memory` affect writes use `_WRITE_LOCK` + atomic
+`os.replace`. Verified live with out-of-order off-path finalizers.
+
+### Canonical persistence
+
+One module owns load/render/update/persist:
+
+```text
+eliana_memory/affect_state.json     {version, turn_version, updated_at,
+                                     user:{dimensions{17}, emotions{}, turn_version},
+                                     eliana:{dimensions{17}, emotions{}, turn_version},
+                                     sensitivities{6}}
+eliana_memory/affect_history.jsonl  one line per committed turn — the record a
+                                    future V-Model reads to show the affect that
+                                    went with each historical turn
+```
+
+`eliana_memory.load/save_affect_state`, `append_affect_snapshot`,
+`load_affect_history`. `AFFECT_STATE_PATH` / `AFFECT_HISTORY_PATH` are in
+`_MEM_ATTRS`, so all test / `eliana_lab` store-isolation covers them.
+`eliana_affect` module-caches the committed state; `reset_cache()` forces a
+reload (used by tests and `eliana_lab._Isolated`).
+
+### Generation prompt representation
+
+`eliana_affect.render_prompt_block()` — compact, no JSON blob: both 17D states
+as five grouped lines of `name value`, the strongest emotions as words
+(`irritation (clear), boredom (mild)`), the six sensitivities on two lines, and
+the morality-gate note. Explicitly framed as **latent continuity / evidence, not
+a script and not a command to perform a mood**; the current message can move any
+of it; the values are never mentioned/quoted/narrated to the user. Sits right
+after `AFFECTIVE_REFLECTIVE_COGNITION` (which is unchanged and still a distinct,
+un-persisted generation-time process).
+
+### Observability / state snapshots
+
+- `_eliana_lab_recorder`: new `commit_from_evaluation` event (evaluator-proposed
+  affect vs. committed-after-stale-check); `build_context` event gained
+  `affect_snapshot` + `sensitivities`.
+- `eliana_lab` per-turn record: `context.generation_time_affect` /
+  `generation_time_sensitivities` / `prosody`, and `affect_update`
+  (`turn_version`, `proposed_by_evaluator`, `committed_after_stale_check`).
+  `_Isolated.dump_final_stores()` includes `affect_state` + `affect_history`.
+- CLI: `/affect` in both `executor` and `eliana_conversational`
+  (`eliana_affect.describe()`). `/sensitivities` now shows committed vs. static.
+
+### Prosody relationship
+
+Unchanged as **weak observational evidence**, kept separate from canonical
+state. `TurnContext.prosody` still renders into the conversational generation
+prompt as "VOICE / PROSODY EVIDENCE" with the "not ground truth" caveat. NEW:
+the conversational evaluator now ALSO receives the prosody dict and MAY use it to
+sharpen its `user_affect` estimate — but it is told never to override the words
+with it, and prosody labels are **never mechanically copied into USER_EMOTIONS**.
+Not persisted, not in canonical history, not fed to Thinking/Task.
+
+### State contract for the V-Model / avatar
+
+**The V-Model interface consumes this — `eliana_ui.py` + `ui/` (see "V-Model
+Web Interface").** The avatar shows the real flat portrait
+(`ui/avatar/eliana_base.png` via `ImagePortraitRenderer`) as of 2026-09-02;
+**facial rigging** (a layered / Live2D / glTF renderer) is still future. The
+`avatar_state` contract and `_avatar_state_from` mapping are designed so a rig
+drops in with NO backend change — it only consumes the frontend `pose`.
+
+Read-only sources:
+- `eliana_affect.snapshot()` / `eliana_memory/affect_state.json` — current USER +
+  ELIANA 17D + emotions + sensitivities. `eliana_ui.build_ui_state()` is the
+  aggregated view (adds interaction phase, evaluator status, relationship,
+  context counts, runtime).
+- `eliana_memory/affect_history.jsonl` — the affect state that accompanied each
+  committed turn, keyed by `turn_version` + `source_turn_ids` (join to
+  `canonical_history.jsonl`). For a per-turn prompt/state/evaluator snapshot the
+  UI uses the provider-boundary recorder's `build_context` capture, not this
+  file (this file is the durable coarse record).
+- All values 0..1, secret-scrubbed, display-only — never written by the view.
+
+### Latent cognition
+
+`eliana_conversational.AFFECTIVE_REFLECTIVE_COGNITION` — a block inside the
+single generation system prompt. Two processes are described as running while
+Eliana composes:
+- **AFFECTIVE IMPULSE** — the immediate subjective pull (amusement, irritation,
+  warmth, aversion, the urge to tease or withdraw, plain preference),
+  explicitly allowed to be selfish / sharp / petty and not automatically wrong.
+- **REFLECTIVE DELIBERATION** — the broader judgment weighing truth, meaning,
+  consequences, morality, relationship, identity, the other's autonomy,
+  constitutive constraints. Explicitly not a censorship layer; may endorse,
+  refine, redirect, or override the impulse. Neither one mechanically wins.
+
+These are **generation-time reasoning instructions**, run silently, producing
+only Eliana's natural spoken reply. They are **not** structured state, **not** a
+separate LLM call, **not** parsed, **not** recorded, **not** persisted.
+**Chain-of-thought is not captured anywhere in this system.** They stay purely
+latent unless and until code explicitly produces structured representations
+from them (FUTURE — and if added, must not become a pre-response LLM call on
+the normal path; see Architecture Invariants).
+
+### Prosody
+
+See also "Prosody vs transcript". Hume EVI attaches vocal-expression scores to
+each user message (`models.prosody.scores`); `eliana_voice` strips any trailing
+`{…}` / `[…]` affect annotation out of the literal transcript and turns both
+sources into a small structured dict on `TurnContext.prosody`. The dict's top
+~4 entries are rendered into the **conversational** generation prompt under
+"VOICE / PROSODY EVIDENCE (from tone of voice, NOT the words)" with an explicit
+caveat: *evidence, not ground truth; a score near 0.15–0.20 is a faint hint;
+never let weak prosody override what the words and the conversation clearly
+mean.*
+
+- **Weak secondary evidence**, never canonical emotional ground truth.
+- Not persisted, not in canonical history, not seen by the evaluator, not fed
+  to Thinking or Task generation.
+- This corrects the earlier note ("### Hume prosody/emotional context") that
+  said prosody was "not yet wired into generation" — it is now wired, coarsely,
+  into conversational generation only.
+
+### Observable State
+
+**The V-Model web interface (`eliana_ui.py` + `ui/`) is the primary observation
+surface** — `python executor.py --ui` → :8770 — the real Eliana portrait +
+state panels + a STATE/CONTEXT/PROMPT/EVALUATOR/RUNTIME inspector over the
+recorder captures. Avatar facial rigging is still future. Other surfaces:
+`eliana_memory/affect_state.json` + `affect_history.jsonl` (the affect state
+contract above), stdout log lines (`[HISTORY]`, `[CONTEXT]`, `[AEC]`,
+`[OVERLAP]`, `[FORCE_INTERRUPT]`, `[VOICE]`, `[CLM]`, `[MODEL]`, `[trace]`,
+`[affect update skipped: …]`), `voice_latency_log.jsonl` (from `eliana_trace`),
+the CLI inspection commands (`/history /state /relationship /self /threads
+/memory /narrative /affect` in `executor`; `/affect /sensitivities /cognition
+/prompt` in `eliana_conversational`; `/phi` in `eliana_thinking`), and the
+**`eliana_lab` recorder JSON** (inspection harness, off by default).
+
+Per observable state — *source of truth · schema · lifetime · persisted ·
+sent to generation · evaluator reads it · evaluator modifies it · recorded by
+eliana_lab · UI-safe*. "produced when" is in the prose above for each item.
+
+| State | Source of truth | Schema | Lifetime | Persisted | →gen | eval reads | eval writes | recorded | UI-safe |
+|---|---|---|---|---|---|---|---|---|---|
+| USER 17D | `affect_state.json` (`eliana_affect`) | 17 floats + emotions | persistent | **yes** | yes (compact block) | yes (estimates it) | **yes** (`user_affect`, absolute+decay blend) | `context.generation_time_affect` + `affect_update` | yes |
+| USER trad. emotions | `affect_state.json` | `{name:0..1}` ×16 vocab | persistent | **yes** | yes (strongest as words) | yes | **yes** (`user_affect.emotions`, EMA-smoothed) | `affect_update` | yes |
+| ELIANA 17D | `affect_state.json` | 17 floats + emotions | persistent | **yes** | yes (compact block) | yes | **yes** (`eliana_affect_update.dimension_deltas`, signed ±0.15, decay-first) | `affect_update` | yes |
+| ELIANA trad. emotions | `affect_state.json` | `{name:0..1}` ×16 vocab | persistent | **yes** | yes (strongest as words) | yes | **yes** (`eliana_affect_update.emotions`, EMA-smoothed) | `affect_update` | yes |
+| cognitive sensitivities | `affect_state.json` (default in `eliana_affect.DEFAULT_SENSITIVITIES`) | 6 floats | persistent | **yes** | yes (committed/adapted) | no (emits own `scores`) | **yes** (`sensitivity_adjustments`, ±0.04/turn + pull-to-default, ≠ scores) | `/sensitivities`; `affect_update`; `context.generation_time_sensitivities` | yes |
+| Thinking phi | `thinking_state.json` | `{phi:float}` | persistent | **yes** | yes (Thinking) | yes | **yes** ±0.05 | `evaluator.parsed_result` | yes |
+| current mode | `executor` routing | `CONVERSATIONAL\|THINKING\|TASK\|TASK_FAST\|TASK_LOCK\|GREETING` | 1 turn | canonical turn `mode` | n/a | n/a | no | `generation.mode` + `mode_transition` | yes |
+| memory retrieval | `eliana_memory` via `eliana_context._retrieve` | `[{id,text,tags,importance,confidence,provenance}]` | 1 turn | store yes | yes (BACKGROUND) | yes | no | `context.memories_retrieved` | yes |
+| user model | `user_model.jsonl` | hypothesis + provenance | persistent | yes | yes | yes | **yes** (`user_model_updates`) | `context` + `state_changes` | yes |
+| relationship state | `relationship.jsonl` | `{text,kind,confidence,stability,provenance}` | persistent | yes | yes (RELATIONSHIP) | yes | **yes** (`relationship_updates`) | `context` + `state_changes` | yes |
+| Eliana self-model | `self_model.jsonl` | `{text,kind,confidence,stability,provenance}` | persistent | yes | yes (STANDING POSITIONS) | yes | **yes** (`self_model_updates`; user disagreement / eval score ALONE cannot) | `context` + `state_changes` | yes |
+| pending threads | `pending_threads.jsonl` | `{id,topic,status,importance,provenance}` | persistent | yes | yes (OPEN LOOPS) | yes | **yes** (`pending_thread_updates`) | `context` + `state_changes` | yes |
+| narrative | `narrative_summary.txt` | one paragraph | persistent | yes | yes | yes | **yes** (`narrative_summary.replacement`) | `context.narrative_in_context` | yes |
+| evaluator feedback | `last_evaluation.json` | `{next_turn_feedback, failure_diagnosis, scores, …}` | until next eval | yes | **feedback text only** | produces it | n/a | `evaluator.*` (full) | yes |
+| provider / model | `eliana_conversational.CONVERSATIONAL_MODELS` etc. | `{alias,provider,model}` | process | config | n/a | no | no | `generation.provider/model` + `models` | yes |
+| latency | `eliana_trace` | span timestamps | log line | `voice_latency_log.jsonl` | no | no | no | no | yes |
+| voice: listening / speaking / interruption / AEC | Hume (mic/TTS) + `eliana_aec` + `TurnContext.interrupted`/`status` | transient flags + `[AEC]`/`[OVERLAP]` logs + trace marks | transient | no | no | no | no | trace marks only | yes |
+| prosody | `TurnContext.prosody` | `{Name:float}` | 1 turn | no | conv, weak | **yes** (weak input to `user_affect` estimate) | no | inside `generation.prompt_sent`; `context.prosody` | yes |
+| exact Eliana provider request | the SDK call | provider-native kwargs | — | no | it *is* the request | no | no | `generation.prompt_sent` (eliana_lab) | **yes — secrets scrubbed** |
+| exact evaluator request | the SDK call | Anthropic `messages.create` kwargs | — | no | n/a | it *is* the request | n/a | `evaluator.prompt_sent` | **yes — secrets scrubbed** |
+| evaluator raw return | Anthropic Message | full `model_dump()` | transient | no (only via eliana_lab) | no | n/a | n/a | `evaluator.raw_return` | yes |
+| evaluator parsed result | `run_evaluator` return dict | the JSON schema | until next eval | **yes** (`last_evaluation.json`) | feedback → next turn | n/a | n/a | `evaluator.parsed_result` | yes |
+| committed adaptive-state updates | `apply_consolidation` + `_commit_evaluation` | store deltas | persistent | yes | next turn | n/a | n/a | `state_changes` + `evaluator.committed_as_last_evaluation` | yes |
+
+### Provider-boundary observability
+
+`_eliana_lab_recorder.py` + `eliana_lab.py` (added 2026-08-31,
+**inspection-only, OFF by default** via `RECORDER.enabled`). It monkeypatches
+four SDK methods — `openai …Completions.create`, `openai …Embeddings.create`,
+`anthropic …Messages.create`, `anthropic …Messages.stream` — plus seven Eliana
+functions (`eliana_context.build_context`, `resolve_thinking_objective`,
+`run_evaluator` / `run_thinking_evaluator` / `run_task_evaluator`,
+`apply_consolidation`, `_commit_evaluation`,
+`eliana_affect.commit_from_evaluation`). Every patch is a pass-through
+no-op unless enabled; nothing changes behavior, latency, or request shape.
+
+Captured **at the boundary, immediately before/after the real call — never
+reconstructed afterward**:
+- **ELIANA generation:** provider, model, the **actual system prompt**, the
+  **actual `messages[]` payload** (or provider-native equivalent — schemas are
+  preserved, never normalized to a common shape), generation parameters
+  (`stream`, `max_tokens` / `max_completion_tokens`, …), and — via the
+  `build_context` event — the state that fed the prompt (canonical-history
+  view, memory section, retrieved stores, conversation state, prosody,
+  evaluator feedback). Raw return: full `model_dump()` (non-stream) or ordered
+  text chunks + concatenation + sample chunk dumps (stream).
+- **EVALUATOR:** provider, model, system prompt, evaluator input, **raw
+  return** (full Anthropic `Message.model_dump()`), **parsed result** (the dict
+  Eliana actually used), and **committed updates** (`apply_consolidation`
+  proposed writes + `_commit_evaluation` accept/reject). Recording both raw and
+  parsed is deliberate: it exposes cases where the model said the right thing
+  but the parser/commit pipeline used something else.
+
+**Secrets are never recorded** — `scrub()` redacts any key matching
+`_SECRET_KEY_RE` (api_key / authorization / bearer / token / secret / password
+/ `*_api_key` / `hume_*` …) and strips embedding vectors to
+`"<embedding vector: N dims, stripped>"`. `eliana_lab.validate()` re-scans
+output for real key/token value shapes and vector literals.
+
+Requirement this establishes: **exact provider-boundary data is captured at
+call time, not reconstructed.** Before this harness there was no exact-request
+capture — `eliana_trace` recorded latency spans and call counts only, and
+`eliana_conversational._last_system_prompt` held just the most recent
+conversational system prompt for a CLI `/prompt` command.
+
+### Before → After (the 2026-09-01 affect layer)
+
+| Question | Answer |
+|---|---|
+| Was there a historical 17D schema to recover? | **No.** None ever existed in this repo. The 17 dimensions in `eliana_affect.DIMENSIONS` are **newly canonical** as of 2026-09-01. |
+| Does a persistent structured affect state exist now? | **Yes.** `eliana_memory/affect_state.json` (USER + ELIANA 17D + emotions + sensitivities) + `affect_history.jsonl` (per-turn snapshots). Owned by `eliana_affect.py`. |
+| Are USER and ELIANA state separate? | **Yes, always.** Same 17-dimension schema, independent values, independent emotions. User affect is never copied into Eliana's — the evaluator estimates the user absolutely and proposes small *signed deltas* for Eliana. |
+| Do traditional emotions exist? | **Yes** — `USER_EMOTIONS` / `ELIANA_EMOTIONS`, `{name:0..1}` over a fixed 16-word vocabulary, inferred contextually by the evaluator (no fixed formula), EMA-smoothed. |
+| Do evaluator adjustments change the sensitivities? | **Yes** — bounded (`±0.04`/turn) `sensitivity_adjustments` + a slow pull toward the static default. Committed, persisted. **`evaluation.scores` still never become sensitivity values.** Thinking's phi is unchanged. |
+| Did the latency-critical path change? | **No.** Still 1 embedding + 1 generation call, no classifier, no pre-response affect call. All affect inference/update is inside the existing off-path evaluator + `affect.commit_from_evaluation` (no extra LLM call). |
+| Stale-write protection? | **Yes** — `commit_from_evaluation` is `turn_version`-guarded exactly like `_commit_evaluation`; an older evaluator can't overwrite newer USER 17D / USER emotions / ELIANA 17D / ELIANA emotions / sensitivities. |
+| What is canonical now? | `eliana_history.ConversationHistory` for "what was said"; the long-term stores as its off-path distillation; `thinking_state.json` (phi) for Thinking; **and `affect_state.json` for USER/ELIANA structured affect + the six sensitivities.** |
+| V-Model frontend? | **Built + refined** (`eliana_ui.py` + `ui/`, 2026-09-01, two visual passes — see "V-Model Web Interface"). Read-only VIEW over the affect state contract. Avatar = the REAL flat portrait `ui/avatar/eliana_base.png` (2026-09-02); **facial rigging** is the remaining avatar work. |
+
+## V-Model Web Interface
+
+`eliana_ui.py` + `ui/` — **a read-only view layer, not a core module and not a
+second engine.** `python executor.py --ui` → http://127.0.0.1:8770. It adds NO
+cognition, NO LLM call, NO memory/evaluator changes. It reads `eliana_affect`,
+`eliana_memory`, `eliana_history`, `eliana_trace`, and the provider-boundary
+recorder, and drives the Eliana avatar (`ui/avatar/eliana_base.png`) + live
+state panels + a historical inspector.
+
+**Quick bring-up / check (new session):**
+```
+ELIANA_HISTORY_PERSIST=0 ELIANA_CONTEXT_NO_MEMORY=1 python executor.py --ui   # -> :8770
+# verify:  curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8770/
+#          curl -s http://127.0.0.1:8770/ui/avatar/eliana_base.png -o /dev/null -w "%{http_code} %{content_type}\n"
+#          curl -s http://127.0.0.1:8770/api/voice/backend
+# tests:   .venv/Scripts/python.exe test_ui.py            (real uvicorn :8770; ~2-4 min)
+# renderer: ?renderer=svg (procedural rig stand-in) / ?renderer=canvas (debug)
+```
+Assets are mtime-stamped + `no-store`, so an edit to `ui/*` shows on the next
+page load with no server restart. `node -c ui/avatar.js` / `node -c ui/app.js`
+catch JS syntax errors fast.
+
+### One engine, one session
+`--ui` holds ONE `executor.Session` + `ElianaState`. Text turns and
+browser-voice turns BOTH go through `executor.process_user_turn` via
+`eliana_ui.run_chat_turn` (builds a `TurnContext`, iterates the real async
+generator, forwards deltas). Canonical history / affect / memory / relationship
+/ self-model / pending threads / evaluator state are one continuous thing —
+text → voice → text preserves context. `source: "voice"|"text"` is a UI-only
+annotation mapped back to canonical turns by `request_id` (`_TURN_SOURCE`); it
+never mutates the canonical ledger.
+
+### Transport
+- `POST /api/chat` — SSE token stream. Forwards `process_user_turn` deltas as
+  they arrive. The detachable pump, canonical commit, WS phase events, and the
+  off-path evaluator are all deferred to a bg task (`_finalize_turn_view`) so
+  **generation never waits on the UI or the evaluator**. A deterministic local
+  `detect_intent_escalation` pre-check (the SAME call the executor makes, no
+  network) lets the avatar flip to THINKING before generation.
+- `WS /ws` — pushes `phase` events (`idle|listening|routing|generating|thinking|
+  speaking`) and full `ElianaUIState` snapshots. A 0.7 s change-detecting poller
+  (`_state_poller`) pushes when affect / emotions / sensitivities / evaluator
+  status / phase / turn count actually change. WS failure is non-fatal (the SPA
+  falls back to polling `/api/state`).
+- `GET /api/state` · `/api/turns` · `/api/turn/{id}/inspect`;
+  `POST /api/voice/partial` (interim STT text) · `POST /api/voice/state`
+  (browser-authoritative `{mic_on, tts_on, phase}` — never touches cognition).
+- `GET /api/voice/backend` (pass 3) — `_voice_backend_status()`: honest report
+  that the active engine is `browser_webspeech`, whether Hume is configured
+  server-side, and that no browser↔Hume EVI adapter is wired. Drives the top-bar
+  `voice · browser` pill + tooltip.
+- `POST /api/voice/hume/token` (pass 3) — mints a real Hume OAuth2
+  client-credentials token server-side (the one adapter piece that can't be
+  client-side). Does NOT wire an EVI client; 501 if keys missing.
+- `index()` rewrites the served `ui/index.html`, stamping every `/ui/*` `src`/
+  `href` with the file's mtime (`?v=<mtime>`) and sending `Cache-Control:
+  no-store`; a `_NoCacheStatic` mount does the same for the assets. Dev-only —
+  without it a stale cached `avatar.js`/`styles.css` silently masks edits.
+
+### Layout (2026-09-01 pass 2 + pass 3)
+Three permanent grid columns — `minmax(320px,37%) / minmax(380px,1fr) /
+minmax(330px,31%)` (pass 3 widened the left avatar stage and the right state
+column): **left** = the full-bleed avatar stage (wordmark + side-nav overlaid, a
+left-gutter shade scrim + `.sn-btn` text-shadow keep them legible over the lit
+portrait, `IDLE` status + `base portrait` tag + `terra ONLINE` badge);
+**center** = the conversation as a **floating translucent `.chat-card`** (16px
+radius, hairline gold border, soft shadow — not a hard-bordered column), composer
+inside it, a **segmented control strip** (`.bottom-strip`: VOICE / SPOKEN REPLIES
+/ MEMORY / TTS VOICE, fine dividers) below it; **right** = live state panels, with
+the emotion panels using `.emo-split` (emotion rows LEFT + hexagon radar RIGHT,
+side by side). The whole functional UI is a **transitional serif** (`Georgia,
+"PT Serif", "Iowan Old Style", Palatino, …` — locally available, no font
+download); **monospace only** for `pre.code` raw prompt / JSON. The `ELIANA`
+wordmark is a wider-tracked display serif. Message bubbles are roomy (serif,
+gold-tinted Eliana / ivory user, thin borders, in-bubble timestamps, a "Today"
+divider, `YOU VOICE` / `ELIANA TEXT` source tags). Top bar: `Mode` / `Status`
+with a gold underline, faint waveform, model pill, an honest `voice · browser`
+pill, TTS/mic/settings icons. `?renderer=svg|canvas` switches the avatar renderer;
+a `#settings-renderer` line in the settings popover shows the active one.
+
+### Inspector = the right column, in place (NOT an overlay)
+The right column is always the third grid cell. Selecting a historical Eliana
+message toggles `#app[data-inspect="1"]`, which CSS-swaps `#right-live` →
+`#right-inspector` **in the same column** — no modal, no scrim, no giant drawer,
+no X. A small `← Live` button restores the live panels. **The center
+conversation width does not change** entering/leaving inspection (verified
+739.2px ↔ 739.2px), and the avatar stays live. The five tabs and their exact
+recorder captures are unchanged (see below).
+
+### ElianaUIState (aggregated, never duplicated)
+`session · interaction (phase · `status_label` · source · current_route ·
+streaming · partial_transcript · `voice_mic_on` · `voice_tts_on`) · cognition
+(mode + committed & static sensitivities) ·
+affect.eliana (17D + `_emotions_view`: primary / secondary / all) ·
+user_detection (label `"Eliana's estimate"`, 17D + emotions) · relationship
+(the 5 social 17D dims + `relationship.jsonl` entries) · context (store counts +
+open threads + narrative) · evaluation (`idle|running|completed|failed` + last
+scores / `next_turn_feedback` / committed turn_version) · voice_evidence (top
+prosody scores, ONLY when a recent turn carried prosody, flagged
+"NOT emotional ground truth") · avatar_state · runtime (trace latency, source
+modality, voice status, models, ws client count)`. All numeric values 0–1;
+secrets never present (test-asserted; the recorder's `scrub()` covers captures).
+
+### Avatar architecture
+`_avatar_state_from(affect, phase)` (Python, `eliana_ui.py`) is pure and
+**renderer-agnostic**: `{phase, expression, expression_intensity,
+secondary_expressions, dynamics{energy, warmth, confidence, tension, playfulness,
+vulnerability, engagement, valence}, audio_level}` — **traditional emotion →
+expression category, 17D → dynamics** (energy←arousal, warmth←social_warmth,
+confidence←(dominance+self_assurance)/2, tension←max(conflict, irritation,
+anger), playfulness←playfulness, vulnerability←vulnerability,
+engagement←engagement). This never changes for a new renderer.
+
+Frontend (`ui/avatar.js`):
+`AvatarViewport` (owns the mount div + RAF + the renderer + a fallback chain) →
+`AvatarController` (renderer-INDEPENDENT: smoothing per-channel, procedural
+breath / blink / gaze-drift / micro-sway, phase behaviours, weak emotions →
+gentle expression; `setAudioLevel` / `setReducedMotion`) → a **numeric `pose`**
+(headYaw/Pitch/Roll/Tx/Ty, breath, sway, audioLevel, per-eye eyeOpen, gazeX/Y,
+browRaise/Furrow/Asym, mouthOpen/Curve/Asym, lidTension, rim, shade, energy,
+tension, phase, reducedMotion) → the active **renderer**.
+
+Three renderers, same `init(mountEl)` / `frame(pose)` / `setReducedMotion` /
+`destroy` interface:
+- **`ImagePortraitRenderer` — DEFAULT (2026-09-02).** Shows the REAL flat
+  artwork `ui/avatar/eliana_base.png` as a CSS `background-image` (`cover`, never
+  stretched; `background-position:41% 4%` = chest/waist-up, clear of the nav).
+  Animates **whole-figure motion ONLY** — `translate3d` + `rotate` + `scale`,
+  nothing that touches the face: IDLE breathe (≤0.6% scale) + micro sway;
+  LISTENING attentive +~1.3% scale + brighter rim; THINKING settled −~0.4% scale
+  + gaze-bias drift; SPEAKING vertical micro-motion + `audioLevel`-tracked rim.
+  Renderer-level light overlays only (`.ap-rim` warm upper-left key,
+  `mix-blend-mode:screen`, opacity ≤0.22; `.ap-shade` shadow-side depth) — they
+  modulate *perceived* lighting, never the pixels. It **ignores** the pose
+  channels a baked photo can't honour (eyes/lids/brows/mouth/visemes/headYaw);
+  those still flow through `AvatarController` for the future rig. `manifest.json`
+  lists `params_used_by_flat_renderer` vs `params_ignored_by_flat_renderer`.
+- **`LayeredSvgRenderer` — `?renderer=svg` + fallback slot 2.** The procedural
+  noir-silhouette rig stand-in (`buildElianaPlaceholderSVG()`: 12 id'd
+  `layer-*` groups + named parts `brow-l/r`, `lid-l/r`, `pupil-l/r`, `lip-line`,
+  `mouth-inner`, `lip-lo`). Drives real blink / gaze / brow / mouth-morph. Only
+  fetches an external asset if it ends `.svg`, else draws the procedural stand-in.
+- **`CanvasNoirRenderer` — `?renderer=canvas` + fallback slot 3.** A stylised
+  2D bust, debug only.
+
+**Fallback chain** (in `_boot`): portrait → svg (procedural) → canvas, each
+self-contained. A 404 / non-image throws → next renderer; a merely-slow load
+mounts anyway (2.5 s timeout, no false fallback).
+
+IDLE / LISTENING / THINKING / SPEAKING all animate continuously; transitions
+eased. `prefers-reduced-motion` **and** the settings toggle damp motion (~0.28×
+for the portrait; freezes procedural motion, keeps blink for the SVG).
+
+**Moving to a real rig = writing a new renderer against the same `pose`** (Live2D
+/ Three.js / layered SVG / per-layer PNG). Backend + `avatar_state` + the rest of
+the frontend do not change (test-asserted). `manifest.json § future_rig_layers`
+carries the exact layer ids + delivery-format spec.
+
+### Voice — browser Hume EVI (primary), browser Web Speech (fallback)
+
+**Primary: real browser Hume EVI** (`ui/hume-voice.js`). A hand-rolled EVI
+websocket client: mic → AudioWorklet → linear16 PCM (base64) → `wss://api.hume.
+ai/v0/evi/chat` → Hume calls **our** CLM (`/hume/chat/completions` in the
+`--ui` process, or the companion port from `ELIANA_UI_HUME_CLM_PORT`) →
+`executor.process_user_turn` on the ONE shared Session + ElianaState → Terra →
+Hume TTS → `audio_output` frames → gapless playback + AnalyserNode RMS to the
+avatar. Token via `POST /api/voice/hume/token` (server-side OAuth2). The browser
+never sees a model or a prompt. `session_settings` pins the wardrobe `voice_id`
++ declares `linear16` mic audio — Hume has **no** transcription/profanity/ASR
+setting to configure. Lifecycle (verified across prior passes): ONE EVI session
+per "voice on"; mic‑button presses do **not** reconnect; the greeting is
+generated once (repeat‑bootstrap suppressed server‑side on canonical identity,
+never string dedup); Hume `user_message` control text ("Speak your greeting…")
+is filtered by `stripBootstrap` + `_BOOTSTRAP_RE` and never renders as a user
+turn; transcript revisions / premature‑endpoint fragments fold into one
+`CanonicalTurn`; `user_interruption` + "Eliana stop" honoured.
+
+**Fallback: browser Web Speech** (`SpeechRecognition` + `speechSynthesis`) —
+used when Hume isn't configured/available. Contract:
+- recognition is `continuous = false` — **one utterance per mic activation, no
+  restart loop**. The single completion path (`recog.onend` → `finishListening`,
+  or manual `stopListening`) + a `submitted` guard ⇒ `sendTurn(text,"voice")`
+  fires **exactly once** ⇒ exactly one canonical USER turn.
+- interim transcript shows near the input (`/api/voice/partial`), never enters
+  canonical history.
+- the browser client OWNS the `speaking → listening/idle` transition (only it
+  knows when TTS audio ends). `speakReply()` ALWAYS resolves the phase after a
+  bounded cap even if the speech engine drops events or has no installed voices,
+  and POSTs `POST /api/voice/state {mic_on,tts_on,phase}` so the backend +
+  other WS clients agree. `run_chat_turn`'s `finally` leaves a streamed voice
+  turn at `speaking` (not `idle`) for the client to resolve.
+- text input is never disabled by voice; only concurrent `/api/chat` is
+  serialised (same as text↔text).
+- mouth openness = an amplitude envelope on `speechSynthesis` boundaries;
+  blink / head / emotion animation are independent; `setAudioLevel()` is the
+  seam for a real viseme feed.
+
+### Inspector tabs: STATE / CONTEXT / PROMPT / EVALUATOR / RUNTIME
+`eliana_ui` enables `_eliana_lab_recorder` for the UI process (pass-through,
+secret-scrubbed, bounded ring). Each turn gets a `_TurnWindow` (recorder seq
+range + trace summary + modality + canonical ids). `inspect_turn(id)` resolves,
+per selected historical Eliana response, the **recorder's exact captures — never
+reconstructed**:
+- **PROMPT** — the exact provider `system` prompt + `messages` payload +
+  parameters + raw return (from the generation-kind provider call in the seq
+  window).
+- **EVALUATOR** — exact evaluator request + raw + parsed result + proposed
+  `user_affect` / `eliana_affect_update` / `sensitivity_adjustments` + the
+  `commit_from_evaluation` outcome (committed, or rejected as stale by the
+  `turn_version` guard) + `next_turn_feedback`. Re-resolves lazily so a turn
+  inspected after its off-path evaluator lands shows the evaluator data.
+- **STATE** — the generation-time affect snapshot from the `build_context`
+  event (`affect_snapshot` / `sensitivities`). A turn generated before any
+  affect commit correctly shows `turn_version -1` while live is higher — the
+  historical snapshot is preserved, distinct from live.
+- **CONTEXT** — canonical history handed to generation, retrieved memories /
+  user-model / relationship / self-model / pending threads / narrative /
+  previous evaluator feedback / prosody.
+- **RUNTIME** — the turn's `eliana_trace` summary (latency, source, one-call /
+  off-path assertions).
+
+The avatar stays LIVE while inspecting a historical turn.
+
+### Resilience
+Frontend disconnect mid-stream → the detachable pump still commits the turn,
+`/api/state` stays 200, the next turn works. Evaluator failure → the turn still
+completes. A frontend / WS / browser-speech / avatar-renderer failure never
+touches the backend, the CLI, or the Hume voice paths — `executor.py`'s only
+change is `main_ui()` + `elif "--ui"`. `eliana_ui.py` (built 2026-09-01) is a
+pure view layer; its endpoints: `/`, `/api/state`, `/api/turns`,
+`/api/turn/{id}/inspect`, `/api/chat` (SSE), `/api/voice/{partial,state,backend}`,
+`/api/voice/hume/token`, `WS /ws`, `/ui/*` static. `_avatar_state_from` +
+`build_ui_state` + `ElianaUIState` are the whole contract.
+
+### Not built (deliberately)
+**Facial rigging** of the avatar (the flat `eliana_base.png` cannot move
+eyes/mouth/brows independently — see "Avatar architecture" + `manifest.json §
+future_rig_layers`), Live2D SDK, 3D avatar, character asset pipeline, wardrobe,
+gacha, monetization, mobile app, account system, real browser↔Hume EVI audio
+(browser Web Speech is the documented stand-in). No memory / evaluator / prompt /
+personality / affect / routing changes were made in any UI pass.
+
+### Comparing to `design_reference/eliana_vmodel_reference.png`
+Close match: serif typography, three-column proportions (37 / 1fr / 31) with a
+floating center chat card, roomy message spacing + tall input, thin borders +
+restrained gold, full-bleed left V-model with the **real Eliana portrait**
+(2026-09-02) integrated into the noir environment with a warm rim, radar
+hexagons, 2-column sensitivity sliders, relationship bars, segmented bottom
+strip, `terra ONLINE` badge. **Intentional remaining differences:** the portrait
+is framed a touch tighter than the reference and the nav overlaps her lit
+shoulder slightly more (both trivially tunable via `background-position`); radar
+axis labels are abbreviated (VAL/ARO/…); per-panel "DETAILS" affordances from the
+mock are omitted (no destination yet); the header waveform is subtle rather than
+always-prominent.
+
+## Architecture Invariants
+
+Things future sessions should not casually change without a real reason:
+- **Canonical history is the source of truth; the CLM message array is
+  transport.** `state.history` (`eliana_history.ConversationHistory`) is the ONE
+  cross-mode record. Transcript revisions and premature-endpoint fragments fold
+  into one `CanonicalTurn`; a superseded generation persists NOTHING; an
+  interrupted one persists only the delivered fragment; the transition ACK and
+  bootstrap strings never persist. Every regime gets a bounded VIEW via
+  `eliana_context.build_context` — different budgets, never a different version
+  of what was said. Don't reintroduce per-mode mutable history lists or read the
+  raw Hume `messages` array as conversation.
+- **Conversation → THINKING handoff does not rewrite the utterance.** An
+  explicit "can you use thinking mode for this?" stays as the message; THINKING
+  resolves "this" from the canonical dialogue it is handed
+  (`eliana_context.resolve_thinking_objective`, source `canonical_history`). An
+  explicit subject in the request wins (`explicit_subject`). The
+  escalation/active-objective heuristic is a FALLBACK used only when canonical
+  history has no substantive user turn. Never route mode-control utterances onto
+  a guessed old question as normal behavior.
+- **Consolidation adds no LLM call.** The per-mode off-path evaluator already
+  returns `relationship_updates` / `self_model_updates` / `pending_thread_updates`
+  alongside memories/user-model/narrative; `eliana_evaluator.apply_consolidation`
+  applies them all, grounded in canonical turn ids. Don't add a separate
+  consolidation model call.
+- **The self-model is not user-steerable.** User disagreement or a low evaluator
+  score ALONE must never add or change a `self_model.jsonl` entry — that needs
+  evidence from Eliana's own expressed judgment. A stable well-established
+  hypothesis (any store) resists one isolated contradiction.
+- **The V-Model web interface (`eliana_ui.py` + `ui/`) is a read-only VIEW, not
+  an engine.** It adds NO cognition, NO LLM call, NO memory/evaluator/prompt
+  changes. Text and browser-voice turns BOTH go through
+  `executor.process_user_turn` on the ONE shared `Session` + `ElianaState` — do
+  not build a web-only conversational path. `/api/chat` streams
+  `process_user_turn` deltas directly; the pump / WS events / evaluator are a bg
+  task and must never gate the first token. The inspector shows the recorder's
+  EXACT captures — never reconstruct a prompt, and it renders **inside the right
+  column** (a `display` swap, `← Live` to exit) — never a modal / scrim / fixed
+  drawer, and it must not resize the center conversation. Voice recognition stays
+  `continuous:false` with a single `submitted`-guarded submit path (one mic
+  activation = one canonical turn); the browser client resolves the
+  `speaking → idle` phase (with a bounded fallback) via `/api/voice/state`; the
+  UI must honestly name the active voice engine (`/api/voice/backend`) and never
+  imply browser Web Speech IS Hume. A UI/WS/frontend/browser-speech failure must
+  not touch the backend, the CLI, or the Hume paths.
+- **The avatar contract is renderer-agnostic and must stay that way.**
+  `_avatar_state_from` (pure: emotion → expression, 17D → dynamics) and the
+  frontend `AvatarController` → numeric `pose` are fixed; a new renderer
+  (`ImagePortraitRenderer` today; Live2D / Three.js / layered-SVG / per-layer-PNG
+  later) only consumes `pose`. Do NOT delete pose channels because the current
+  renderer ignores them (`ImagePortraitRenderer` ignores eyes/lids/brows/mouth/
+  visemes/headYaw — the rig needs them). The default `ImagePortraitRenderer`
+  shows the REAL flat `ui/avatar/eliana_base.png` and animates **whole-figure
+  motion only** — it must NEVER draw procedural eyes / mouth / brows over the
+  photo, fake a blink by covering the eyes, warp/stretch the image, or attempt
+  lip-sync; renderer-level light overlays (`.ap-rim`/`.ap-shade`) may modulate
+  perceived lighting but never the pixels. Keep the fallback chain (portrait →
+  svg → canvas) and `manifest.json`'s honest flat-vs-rig distinction
+  (`placeholder:false`, `rigged:false`, `future_rig_layers`).
+- **The structured affect layer (`eliana_affect.py`) adds NO LLM call and NO
+  barrier.** USER/ELIANA 17D + emotions + the six sensitivities are inferred and
+  updated ONLY inside the existing off-path conversational evaluator
+  (`run_evaluator` responsibility 8) and applied by
+  `eliana_affect.commit_from_evaluation` — never a pre-response call, never a
+  second evaluator, never a generation barrier waiting on affect freshness.
+  USER state (absolute estimate) and ELIANA state (persistent, moved by small
+  signed deltas) stay **separate representations** — user affect is never copied
+  into Eliana's. `evaluation.scores` grade the finished response and must never
+  become sensitivity *values*; `sensitivity_adjustments` are the bounded
+  adaptive channel. `commit_from_evaluation` is `turn_version`-guarded like
+  `_commit_evaluation`. Traditional emotions are context-dependent projections,
+  never a fixed formula. `AFFECTIVE_REFLECTIVE_COGNITION` stays a LATENT
+  generation-time process, distinct from the persisted state. Thinking's phi is
+  independent and untouched. The V-Model frontend is not built — do not add it
+  as a side effect; the read-only state contract is in "Emotional State
+  Architecture".
+- **THINKING may stream the ANSWER FIELD ONLY.** `eliana_thinking.stream_thinking`
+  exposes only the decoded `answer` string; internal/structural fields are
+  structurally unreachable in `_AnswerStreamExtractor`. The full constraint map
+  is parsed after the stream (no second LLM call) for the deferred evaluator +
+  phi. Phi semantics / the structured contract / the Thinking provider are
+  untouched.
+- **`--model` selects the conversational model ONLY.** The registry lives
+  in `eliana_conversational.CONVERSATIONAL_MODELS`; `stream_model` /
+  `call_model` route on `conversational_model()`. Thinking, Task/Claude
+  Agent, the evaluator, embeddings, memory, Hume, and deterministic
+  actions keep their own independent config and must stay that way — the
+  A/B's independent variable is the conversational model, nothing else.
+  Provider-compat quirks (e.g. gpt-5.x `max_completion_tokens`) stay
+  inside `_token_kwarg()` / the provider branch, never leak to prompts.
+- **Eliana is conversational by default.** Do not reintroduce a mandatory
+  classifier LLM call on the normal turn path. Escalation to TASK/THINKING
+  is a local, deterministic check; ambiguous input stays conversational.
+- **One generative LLM call per conversational turn, before speech.**
+  Affective impulse / reflective deliberation / binding constraints are
+  LATENT instructions in the single generation prompt
+  (`AFFECTIVE_REFLECTIVE_COGNITION`), never a separately generated JSON
+  artifact and never a second inference call. Do not reintroduce
+  `run_internal_state()` or any pre-generation cognition call on the
+  normal path.
+- **Never buffer the conversational response for latency.** Generation
+  streams from the provider through `process_user_turn()` (an async
+  generator) to per-delta SSE. No layer may withhold the first token until
+  the full string is in hand. The 2026-08-30 `_pump_conversational` /
+  `turn.response_buffer` split does accumulate the full text — but it fills
+  in lock-step with delivery and exists **only** so a barge-in can resume
+  the ORIGINAL response (see "Turn-taking"); it must never gate first-token
+  delivery. (`process_turn()` in `eliana_conversational.py` collects — but
+  only for the non-latency-sensitive CLI.)
+- **The evaluator never blocks the spoken response OR the next turn.** It
+  runs as an off-path `asyncio.Task` after the last token. No barrier
+  waits on it. Results carry `turn_version`; `_commit_evaluation()` drops
+  stale ones. Don't reintroduce `_drain_pending_post_turn` or move the
+  evaluator inline on the voice/executor path.
+- **Nothing turn-specific is module-global.** The active trace is a
+  ContextVar; per-turn data lives on `TurnContext`. Concurrent CLM
+  requests must never see each other's route / trace / response / history
+  write. If you add turn state, put it on `TurnContext`, not the module.
+- **A partial Hume utterance is not a semantic turn.** `_is_revision()` +
+  supersession must stay deterministic (no LLM). A superseded turn never
+  reaches history / memory / the evaluator. Supersession is a cooperative
+  flag, never `task.cancel()` (which breaks the SSE response).
+- **Eliana keeps the floor on ordinary barge-in; only "Eliana stop"
+  forces.** `classify_turn_relationship()` /
+  `split_force_interrupt()` / `_is_interruptible()` stay deterministic (no
+  LLM). ORDINARY_OVERLAP resumes the ORIGINAL buffered response — never
+  regenerate it, never let the barge-in request become its own
+  history/memory/evaluator turn. FORCE_INTERRUPT's abandoned remainder must
+  never be persisted as delivered. Overlap classification must keep
+  requiring a real interruption signal (`interrupted` flag or
+  `status=="interrupted"`) so concurrent independent CLM requests aren't
+  mistaken for barge-in. `_FORCE_INTERRUPT_RE` must only match the complete
+  word "stop" (never a still-arriving prefix). See "Turn-taking".
+- **Self-echo is an AUDIO problem, fixed before transcription.**
+  `eliana_aec.py` (WebRTC AEC3, `audio_output` as the reference) is the
+  PRIMARY mechanism; it is a drop-in mic layer with a raw-mic fallback and
+  MUST NOT become load-bearing for cognition. Never "solve" echo by
+  `allow_user_interrupt=False`, mic muting/gating, transcript gating while
+  Eliana speaks, raising `min_interruption_ms`, or disabling barge-in. The
+  SECONDARY guard (`eliana_aec.echo_likelihood()` in
+  `note_hume_interruption`) is acoustic-only (reference active + post-AEC
+  mic near-silent + AEC removed energy) — it must never read the transcript
+  and never suppress a `user_interruption` that carries residual energy (a
+  real voice the AEC couldn't cancel). A VAD failure inside the APM must
+  never disable echo cancellation. See "Acoustic Echo Cancellation".
+- **CLM bootstrap detection is narrow and explicit.**
+  `eliana_voice._extract_user_turn()` treats a request as the synthetic
+  greeting ONLY when the NEWEST user message matches `_BOOTSTRAP_RE` AND
+  there is no `assistant` message yet. Hume resends the whole history every
+  call including the original "Speak your greeting to the user." — scanning
+  ALL messages for a bootstrap match (the old bug) made every later turn
+  route GREETING. Extraction failure on a non-bootstrap request must raise
+  `ClmParseError` → HTTP 422, never silently fall back to greeting. See
+  "Realtime turn integrity".
+- **Registered deterministic actions bypass Claude Agent.** Add to
+  `ACTION_REGISTRY`, not to conditionals. Fast path = ACK (no LLM) →
+  direct execute → COMPLETION reflecting the real result. The Mafia
+  target (`1030840` / `steam://run/1030840`) is verified — never change it.
+- **The literal transcript and prosody are separate.** Routing /
+  embeddings / history use the clean transcript. Prosody is weak
+  secondary evidence, never ground truth.
+- **All three generation prompts carry `VOICE_RESPONSE_STYLE`** and the
+  conversational prompt carries `CONVERSATIONAL_CONTINUITY`
+  (understanding/pragmatics before personality; RELEVANCE BEFORE
+  PERFORMANCE). Don't let the evaluator optimize Eliana into a parody of
+  her own personality prompt — relevance and understanding are what it
+  protects.
+- Don't duplicate a provider/model-calling implementation when an existing
+  one (e.g. `eliana_conversational.call_model` / `stream_model`) can be
+  reused.
+- Don't create per-mode memory stores. One `eliana_memory/` universe for
+  Conversational, Thinking, and Task. Only `thinking_state.json` and the
+  in-memory task/post-turn state are mode-specific, and none is long-term
+  memory.
+- Don't bypass the executor's permission safeguards (`can_use_tool` /
+  `DESTRUCTIVE_PATTERNS`) — Task mode's own judgment is a first pass, not a
+  replacement for it.
+- Don't route Task clarification/permission follow-ups through intent
+  detection (or `classify_mode()`) while the task lock is active.
+- The escalated-turn ack is a fixed local phrase set — it must never call
+  the full conversational generation just to say "one sec".
+- Prefer minimal files and minimal duplication — this project sits at
+  **ten core Python files** on purpose: `executor.py` + three cognitive
+  modes (`eliana_conversational` / `eliana_thinking` / `eliana_task`) +
+  `eliana_memory` + `eliana_evaluator` + the Hume voice adapter
+  (`eliana_voice`) + `eliana_history` (canonical ledger) + `eliana_context`
+  (shared context builder) + `eliana_affect` (structured affect layer — a leaf
+  above `eliana_memory`, no LLM call, updated off-path from the existing
+  evaluator). `eliana_trace.py` and `eliana_aec.py` are
+  deliberate non-core exceptions: diagnostic-only / drop-in mic layer, no
+  cognition, guarded no-ops, deletable without touching behavior. The
+  `eliana_lab.py` + `_eliana_lab_recorder.py` inspection harness is also
+  non-core (off by default). Do not let cognitive logic leak into any of
+  these. Do not add a tenth core file without a real reason.
+- Eliana is one persistent identity expressed through different cognitive
+  modes, not three separate agents. Keep `SOUL_PROTOCOL` the shared anchor.
+- Voice (Hume) is a transport/presentation layer, not a cognitive mode —
+  it must never gain its own personality, memory, or permission logic.
+  Typed and spoken input must reach `process_user_turn()` identically.
+
+## Known Integration Fixes
+
+Architecturally-relevant bugs found and corrected — noted because they
+reflect real invariants, not as a changelog:
+- `generate_response()`'s return arity has churned (2 → 3 with an
+  `internal_state` dict → back to 2, `(response, system_prompt)`, once the
+  internal-state call was folded away). Any caller unpacking it must match
+  the current signature. Executor no longer calls it — it composes
+  `retrieve_turn_context` + `build_streaming_generation` + `stream_model`
+  + `finalize_turn` directly.
+- Executor-routed Conversational mode once called `generate_response()`
+  directly, bypassing memory retrieval / evaluation / persistence for that
+  path. The composed pipeline (and `process_turn()` for the CLI) exist so
+  every route participates in universal memory.
+- The trace once printed `evaluator off-path: False` at `[DONE]` while the
+  off-path evaluator was in fact about to run, contradicting the later
+  `[trace] ... off-path post-turn` line. Fixed to the `evaluator_status`
+  field (`deferred_not_started` / `running_offpath` / `completed_offpath`).
+- **CLM BOOTSTRAP regression (2026-08-30).** `_extract_user_turn` decided
+  "is this the greeting request?" by scanning every message for a
+  `_BOOTSTRAP_RE` match. Hume resends the full history each call, so the
+  original synthetic "Speak your greeting to the user." matched forever —
+  every turn routed GREETING and Eliana kept re-greeting instead of
+  hearing the user. Fix: bootstrap requires the NEWEST user message to
+  match AND no assistant message yet; a non-bootstrap extraction failure
+  raises `ClmParseError` (HTTP 422) rather than greeting. See "Realtime
+  turn integrity".
+- **Turn-taking `_prev_live_turn` race (2026-08-30).** A barge-in target
+  flagged `interrupted` but left at status `cancelled`/`completed` by the
+  SSE-disconnect race was skipped by `_prev_live_turn`, so the follow-up
+  CLM request occasionally got a fresh answer instead of a pushback+resume.
+  Fixed: an `interrupted` turn stays a valid target regardless of status.
+
+## Known App/Game Mappings
+(Add entries here as they're confirmed — this is the durable lookup table
+so Claude Code never has to guess or re-ask about the same thing twice.)
+
+- "Mafia" → Mafia: Definitive Edition — Steam App ID: `1030840`
+  - Launch via: `start steam://run/1030840`
+  - Verified 2026-08-23 directly against Steam's own app manifest
+    (`C:\Program Files (x86)\Steam\steamapps\appmanifest_1030840.acf`,
+    `"name" "Mafia: Definitive Edition"`) — this is ground truth, not a
+    guess. **`749420` was wrong** and had been sitting in this file as
+    "confirmed" from an earlier session; that confirmation was based only
+    on the launch command returning without a shell error, which is not
+    proof the right game (or any game) actually opened — `749420` has no
+    corresponding appmanifest on this machine at all. Lesson: "the
+    command didn't error" is not the same bar as "verified," especially
+    for Steam URIs, which can silently no-op or show a store page for an
+    unrecognized ID instead of failing loudly.
+- Steam library path: `C:\Program Files (x86)\Steam\steamapps\common`
+- "Open my browser" (no specific site mentioned) → Edge, explicitly, not
+  whatever the OS default happens to be.
+  - Launch via: `start msedge`
+  - Confirmed 2026-08-19: opens a new tab in Edge reliably under both
+    cmd.exe's `start` and PowerShell's `start` alias (`Start-Process`).
+    Do NOT use `start` or `start ""` alone — with no target, cmd's
+    `start` opens a stray **cmd window** instead of a browser (reproduced
+    live). Do NOT use the two-arg form `start "" "about:blank"` either —
+    it works under cmd.exe but throws under PowerShell's `Start-Process`
+    parsing (`""` isn't a valid FilePath), and this executor's Bash tool
+    may route through either shell depending on the command. `start
+    msedge` is the single-arg form that's unambiguous in both.
+- Word document creation (Desktop is OneDrive-redirected on this machine):
+  ```
+  python -c "from docx import Document; d = Document(); d.save(r'C:\Users\ezazl\OneDrive\Desktop\<name>.docx')"
+  ```
+  `python-docx` is already installed in `.venv` — don't re-check with
+  `pip show` / re-install unless this specific command fails.
+- PowerPoint creation (same Desktop path, `python-pptx`):
+  ```
+  python -c "from pptx import Presentation; p = Presentation(); s = p.slides.add_slide(p.slide_layouts[0]); s.shapes.title.text = '<title>'; p.save(r'C:\Users\ezazl\OneDrive\Desktop\<name>.pptx')"
+  ```
+  Confirmed 2026-08-19: `python-pptx` installed in `.venv`, test file
+  created and opened correctly in PowerPoint. Don't re-check/re-install
+  unless this specific command fails.
+- Excel creation (same Desktop path, `openpyxl`):
+  ```
+  python -c "import openpyxl; wb = openpyxl.Workbook(); ws = wb.active; ws['A1'] = '<value>'; wb.save(r'C:\Users\ezazl\OneDrive\Desktop\<name>.xlsx')"
+  ```
+  Confirmed 2026-08-19: `openpyxl` installed in `.venv`, test file
+  created and opened correctly in Excel. Don't re-check/re-install
+  unless this specific command fails.
+- File search/organization by content or topic ("find files mentioning
+  X", "find PDFs in the project folder") → just use Read/Glob/Grep
+  directly. Confirmed 2026-08-19: these are already allow-listed in
+  `executor.py`'s `ALLOWED_TOOLS`, run with zero permission prompts, and
+  need no special command pattern — treat this as already solved.
+- Volume up/down/mute:
+  ```
+  (New-Object -ComObject WScript.Shell).SendKeys([char]175)  # volume up
+  (New-Object -ComObject WScript.Shell).SendKeys([char]174)  # volume down
+  (New-Object -ComObject WScript.Shell).SendKeys([char]173)  # mute/unmute toggle
+  ```
+  Confirmed 2026-08-19 by reading the real system volume back via the
+  CoreAudio API before/after: up moved 0.97→1.0, down x2 moved
+  1.0→0.96, mute/unmute toggled correctly. This simulates the physical
+  media keys (global, works regardless of what has focus) — it is NOT
+  the same kind of COM automation the Office warning below is about; it's
+  a lightweight, reliable Shell.SendKeys call, not driving an app's UI.
+  Brightness/Wi-Fi/DND not built yet — this one worked cleanly on the
+  first pattern tried, so no strong signal on whether those will too.
+- Closing/killing a named running app:
+  ```
+  Stop-Process -Name "<ExactProcessName>" -Force -ErrorAction Stop
+  ```
+  or, if you already have the PID: `Stop-Process -Id <pid> -Force`.
+  Confirmed 2026-08-19 (PowerPoint, Excel, Notepad, and live through
+  `executor.py` itself closing Notepad on instruction). Two gotchas hit
+  during testing: (1) the process name shown by `Get-Process` doesn't
+  always match the launch name — e.g. `start notepad` launches a process
+  named `Notepad`, not `notepad`; look it up with `Get-Process` first if
+  unsure. (2) modern packaged apps (e.g. Windows 11 Notepad) can take
+  2-3 seconds to actually appear as a process after `start` returns —
+  don't assume it's not running just because an immediate check finds
+  nothing.
+  - **Permission note:** `Stop-Process` is NOT covered by the current
+    `Bash(start:*)` / `Bash(Start-Process:*)` allow-list entries, so it
+    always prompts — this is expected and correct (destructive-ish
+    action, should stay gated for now). Important nuance found while
+    testing live through `executor.py`: Claude routed this command
+    through the **`PowerShell` tool**, not `Bash` — a completely
+    separate tool from Claude's perspective. If we ever want to
+    allow-list `Stop-Process`, the entry needs to be
+    `"PowerShell(Stop-Process:*)"` in `ALLOWED_TOOLS`, not a `Bash(...)`
+    pattern — the existing `Bash(start:*)` entries do nothing to cover
+    it even though `start` and `Stop-Process` feel like "the same kind
+    of command."
+
+## Known Limitations
+- **Avoid COM automation for Office document creation.** Driving Word/
+  PowerPoint/Excel via `New-Object -ComObject Word.Application` etc. is
+  unreliable when run non-interactively (no visible desktop session,
+  timing/focus issues) and isn't covered by the permission allow-list.
+  Use the Python library equivalent instead: `python-docx` for Word,
+  `python-pptx` for PowerPoint, `openpyxl` for Excel (see Known
+  App/Game Mappings). These write the file format directly and don't
+  depend on the Office app being installed or interactive. (This does
+  NOT apply to `WScript.Shell.SendKeys` for media-key simulation — see
+  the volume control entry above — which is a different, reliable use
+  of COM.)
+
+## Permission Model (risk-based, not blanket)
+As of 2026-08-23, `executor.py`'s permission gate is risk-based instead of
+blanket. The old model asked a human before every single tool call not on
+the static `ALLOWED_TOOLS` list — which meant a single benign task (e.g.
+"create a Word document") could produce 6-7 separate prompts, most of them
+for genuinely harmless steps like checking whether a package is installed
+or resolving a file path. That was too much friction for actions that are
+low-risk and reversible.
+
+**This is deliberately narrower than full "approve once, trust everything
+for the rest of the task."** That model has a real, documented failure
+mode: a front-door approval at the goal level with no check on what
+commands actually run underneath it is exactly the vulnerability class
+behind a real CVE in a comparable open-source project (OpenClaw, early
+2026). Instead, this is risk-based filtering: fast for everything
+low-risk, still gated for anything genuinely dangerous.
+
+How it works now:
+- Anything already in `executor.py`'s `ALLOWED_TOOLS` runs instantly, as
+  before (unchanged).
+- Everything else is checked against `DESTRUCTIVE_PATTERNS` (see the
+  actual list below — kept in sync with `executor.py`, where it's also
+  visible and easy to edit).
+  - **No match** → runs free-form, no prompt at all, but is
+    unconditionally logged to `action_log.jsonl` (one JSON line per
+    action: timestamp, tool name, input, decision). This is not optional
+    — since nothing pauses for a human to see it live anymore, the log is
+    the only record.
+  - **Match** → still stops and asks a human directly, exactly like
+    before (`y` / `all` / `save` / `n`). `all` approves the rest of the
+    *destructive* prompts for the current instruction only (benign
+    actions never prompted in the first place, so this only ever applies
+    to the destructive path now). `save` approves just this one and
+    records it to `pending_permissions.json` for a human to review later
+    and decide whether it should become a permanent exception — it is a
+    record for review, not a silent bypass.
+- **This human-approval step at the destructive tripwire is a
+  placeholder, not a permanent design choice.** It's the exact point
+  where Eliana's own judgment is eventually meant to replace the raw
+  terminal prompt — but per "Permission / safety — defense in depth"
+  above, that would still sit alongside `DESTRUCTIVE_PATTERNS`, not
+  instead of it. Swapping that in is meant to be a one-branch change in
+  `can_use_tool`, not a redesign.
+
+Current `DESTRUCTIVE_PATTERNS` (case-insensitive substring match against
+tool name + flattened input — deliberately simple, not a parser; the
+canonical copy lives in `executor.py`, this is a mirror for visibility):
+```python
+DESTRUCTIVE_PATTERNS = [
+    # File/data deletion
+    "rm ", "del ", "remove-item", "rd ", "rmdir",
+    # Process termination
+    "stop-process", "taskkill", "kill ",
+    # System-level / disk / registry changes
+    "format ", "diskpart", "reg add", "reg delete", "bcdedit",
+    # Shutdown/restart
+    "shutdown", "restart-computer", "logoff",
+    # Destructive git operations
+    "push --force", "reset --hard", "git clean",
+    # Permission/security/account changes
+    "icacls", "takeown", "net user",
+    # Installing new software (supply-chain risk — allow only what's
+    # already explicitly allow-listed, e.g. python-docx; anything else
+    # installing something new should ask)
+    "pip install", "npm install", "winget install", "choco install",
+    # Meta: changes to the permission/config system itself.
+    ".claude/settings.json", "claude.md",
+]
+```
+When in doubt, ADD to this list, don't remove from it.
+
+## Conventions
+- Launch apps/games via `start` in PowerShell rather than hardcoded .exe
+  paths where possible — more resilient to install location changes.
+- Create Office documents (Word, PowerPoint, Excel) via Python libraries
+  (`python-docx`, `python-pptx`, `openpyxl`) — not COM automation. See
+  Known Limitations.
+- If an instruction is ambiguous (e.g. multiple installed games match),
+  ask a clarifying question before acting. Do not guess.
+- Confirm before any destructive file operation (delete, overwrite).
+- Report back concisely: what action was taken, and whether it succeeded.
+  Don't narrate reasoning steps unless something went wrong.
+
+## Future Capability Extensions (not yet built — planning reference)
+
+### Extensions of the existing executor pattern (low new-architecture cost)
+- File organization/search, PowerPoint creation, Excel creation, volume
+  control, and closing/killing named apps are all DONE — confirmed
+  working commands are in Known App/Game Mappings above (2026-08-19).
+- System settings control — brightness, Wi-Fi toggle, do-not-disturb
+  still untried (volume worked cleanly; these weren't attempted yet).
+
+### New integrations (MCP-based, like email)
+- Email drafting/sending/monitoring (wrap the existing email scheduling
+  agent, or adopt an existing Gmail MCP server) — NEXT PRIORITY
+- Calendar (scheduling, availability checks — related prior art: the
+  HBS Executive Education Agentic Scheduling Coordinator project)
+- Reminders / persistent task tracking
+- Smart home control (lights, thermostat) if applicable
+- Music/media control (Spotify API — high demo value, canonical
+  "JARVIS" capability)
+- Web search / lookup on the user's behalf
+
+### Higher-effort, later
+- Cross-app workflows chaining multiple capabilities (e.g. "summarize this
+  PDF and email it to X") — only worth building once individual
+  capabilities are independently solid
+- Proactive suggestions (Eliana noticing and mentioning something
+  unprompted) — explicitly deferred until the reactive case is fully solid
+
+Suggested build order after the current prototype: finish hardening
+existing verified actions (Steam launch, browser URL, file open, Word
+doc creation) → email → calendar → PowerPoint/Excel → music control →
+everything else as needed.
+
+## Hume Voice Integration
+
+**Implemented, but not yet exercised end-to-end with a live microphone**
+(see Known Limitations below — local dev needs a public HTTPS tunnel this
+environment couldn't set up unilaterally). Hume never records or exposes
+credential values in this file; see `.env` (gitignored) for the actual
+variable names.
+
+### What Hume owns vs. what Eliana-JARVIS owns
+Hume EVI owns real-time audio transport, microphone streaming,
+transcription, turn detection, and expressive speech synthesis. It does
+**not** own `SOUL_PROTOCOL`, personality, memory, evaluators, task logic,
+or the mode classifier — every user turn, typed or spoken, reaches the
+exact same `executor.process_user_turn()` pipeline described in
+"Cognitive Architecture" above. Hume is a voice transport in front of
+Eliana, not a second Eliana.
+
+### Architecture actually implemented
+```text
+microphone → Hume EVI (transcription, turn detection, prosody)
+           → Hume calls our CLM endpoint: POST /chat/completions (SSE)
+           → eliana_voice.py adapts the request: takes ONLY the latest
+             user message (never Hume's full history — that would
+             duplicate/reprocess turns Eliana's own memory already owns)
+           → executor.process_user_turn() — the SAME local intent check /
+             task lock / conversational-thinking-task dispatch typed input
+             uses (async generator of text deltas)
+           → deltas streamed straight back as OpenAI chat.completion.chunk
+             SSE events — one per delta, no buffering — then one finish
+             chunk and one [DONE]
+           → Hume synthesizes speech incrementally in the wardrobe voice
+           → audio_output frames back over the websocket
+           → eliana_voice.run_voice_mode plays them: base64-decoded into
+             `byte_stream` (a hume `Stream`), consumed by MicrophoneInterface
+           → speaker (+ the full text prints in the terminal)
+```
+
+**AEC (2026-08-30).** The stock Hume mic path sends raw mic PCM to Hume
+with no echo cancellation, so on speakers the mic re-captures Eliana's own
+TTS and Hume transcribes it as user speech. `eliana_voice.run_voice_mode`
+now routes the mic through `eliana_aec.AecMicrophoneInterface.start`
+instead — WebRTC AEC3 (`aec-audio-processing` wheel) fed the `audio_output`
+PCM as its reference, cleaning the mic BEFORE Hume transcribes it, with a
+fallback to the raw path. See the "Acoustic Echo Cancellation" subsection
+below and "Done and implemented — acoustic echo cancellation" under
+"Current Work / Status".
+
+`executor.py`'s `process_user_turn(text, session, state)` is the reusable
+"one user turn → Eliana's spoken text" boundary both the typed CLI loop
+and the Hume CLM adapter iterate. It is an **async generator**: it yields
+text deltas as the model produces them (conversation), or a short instant
+ack then the result (task/thinking). A single `asyncio.Lock` on
+`ElianaState` serializes cognitive turns; `ElianaState.pending_post_turn`
+carries the off-path evaluator task the next turn's barrier awaits.
+
+### Launching voice mode
+```text
+python executor.py               # typed CLI, no Hume
+python executor.py --voice       # CLI Hume: local CLM server + EVI microphone client (eliana_voice.py)
+python executor.py --clm-server  # local CLM endpoint ALONE, no Hume connection, no HUME_CONFIG_ID
+python executor.py --ui          # V-Model web interface on :8770
+```
+
+**Browser Hume voice (the primary voice path now).** `--ui` serves the SPA
+which includes a real hand-rolled Hume EVI websocket client
+(`ui/hume-voice.js` — mic → AudioWorklet linear16 → EVI → our CLM → Terra →
+Hume TTS). Set `ELIANA_UI_HUME_CLM_PORT` to also mount a companion CLM server
+at that port (root path `/chat/completions`) on the **same** Session +
+ElianaState, so Hume's config CLM URL (a public tunnel → that port) reaches
+the one shared engine:
+
+```powershell
+cd C:\AIProjects\Eliana-JARVIS
+$env:ELIANA_UI_HUME_CLM_PORT="8765"; python executor.py --ui   # UI at http://127.0.0.1:8770
+```
+```powershell
+Remove-Item Env:ELIANA_UI_HUME_CLM_PORT    # clear the companion-port override
+```
+
+The in-process CLM is always mounted at `/hume/chat/completions` regardless.
+`--clm-server` reuses the same `build_clm_app()` / `eliana_voice.
+start_clm_server()` code as `--voice` — not a second implementation. Voice
+diagnostics: `?vdebug` in the UI URL (browser console) + `HUME_CLM_DEBUG=1`
+(default) on stdout — see "Profanity / explicit-language preservation".
+
+### Environment variables (names only — see `.env`)
+- `HUME_API_KEY` — required for any Hume call (already configured)
+- `HUME_SECRET_KEY` — present, not currently used by the SDK calls made here
+- `HUME_CONFIG_ID` — **required for voice mode**, one-time setup, see below
+- `HUME_CLM_SHARED_SECRET` — optional; if set, the local CLM endpoint requires
+  `Authorization: Bearer <value>` on every request (Hume supports this via
+  its own `language_model_api_key` session setting — sent automatically at
+  connect time in `eliana_voice.run_voice_mode()`, not pasted into the
+  Hume dashboard)
+- `HUME_CLM_HOST` / `HUME_CLM_PORT` — optional, default `127.0.0.1:8765`
+- `ELIANA_UI_HUME_CLM_PORT` — optional; when set, `--ui` also mounts a companion
+  CLM server at that port (root `/chat/completions`) on the shared Session for
+  the browser Hume path. Clear with `Remove-Item Env:ELIANA_UI_HUME_CLM_PORT`.
+- `HUME_CLM_DEBUG` — default `1`; stdout `[CLM SHAPE]` / `[CLM TRANSCRIPT]`
+  diagnostics for the incoming Hume payload + extracted transcript.
+
+### Local CLM endpoint
+```text
+http://127.0.0.1:8765/chat/completions
+```
+Hume's servers must reach this over a **public HTTPS** URL — a local
+address alone is not enough. For local development this means running a
+tunnel (e.g. ngrok, cloudflared) pointed at port 8765 and using the
+tunnel's HTTPS URL as the CLM endpoint in the Hume config below. No
+tunnel tool is installed in this environment yet, and none was installed
+unilaterally — spinning up a public tunnel is a real outward-facing
+action, left for you to do (or ask for explicitly) rather than something
+done without asking.
+
+### One-time Hume dashboard setup (manual — cannot be scripted safely
+### without knowing your tunnel URL in advance)
+Creating your first EVI config has a bootstrap problem: the dashboard
+wants a live, reachable CLM URL, but `--voice` itself won't start the CLM
+server without `HUME_CONFIG_ID` already set — which doesn't exist yet.
+`--clm-server` breaks that deadlock by bringing up just the CLM endpoint,
+with no config required:
+
+1. `python executor.py --clm-server` — keeps `http://127.0.0.1:8765/chat/completions`
+   alive with no Hume connection at all. Leave this running.
+2. In a second terminal, start a tunnel to `localhost:8765` (ngrok,
+   cloudflared, or similar) and copy its `https://...` URL.
+3. In the Hume dashboard, create a new EVI configuration (EVI version 3):
+   - Language Model step → "Custom Language Model" → enter
+     `https://<your-tunnel-url>/chat/completions`
+   - Voice step → default to the Voice Library (`HUME_AI` provider) voice
+     `d6fd5cc2-53e6-4e80-ba83-93972682386a` ("eliana") — see wardrobe note
+     below on provider.
+   - **Interruption step → set `min_interruption_ms` fairly high (~1200–1500
+     ms).** This is config-level only (not settable from our code). It buys
+     the turn-taking layer time: brief overlaps don't trigger Hume's own
+     yield at all, and a deliberate "Eliana stop" (~800 ms+) still gets
+     through. Too low = every backchannel aborts the CLM request; the
+     ceiling is 2000 ms.
+4. Copy the resulting config ID into `.env` as `HUME_CONFIG_ID`.
+5. Stop `--clm-server` (Ctrl+C) and switch to `python executor.py --voice`
+   for real sessions — that's the one that actually connects to Hume and
+   opens the microphone.
+6. Because the tunnel URL changes every time you restart the tunnel (on
+   the free tier), you'll need to update the config's CLM URL each dev
+   session — via the dashboard, or `client.empathic_voice.configs.create_config_version(...)`
+   with the new URL. This project deliberately does not recreate the
+   config automatically on every run.
+
+### Voice wardrobe
+```python
+VOICE_PROFILES = {
+    "eliana": "d6fd5cc2-53e6-4e80-ba83-93972682386a",
+    "shekinah": "f898a92e-685f-43fa-985b-a46920f0650b",
+    "prairie": "aeaaf1f8-fe31-49ae-893d-c744e5207bc2",
+    "vogue": "5bbc32c1-a1f6-44e8-bedb-9870f23619e2",
+    "zeitgeist": "ebba4902-69de-4e01-9846-d8feba5a1a3f",
+    "chokhmah": "a7ecc00a-6fc0-4546-8126-e12cfd8de3bf",
+    "hawwa": "71de875d-bc14-4ed5-87da-8584ba4ea247",
+    "noir": "faf64860-5d8c-44b2-9fc3-88717d307ce8",
+    "kiwi": "35fc083c-a935-40cb-8cfe-805e76009041",
+    "asiyah": "5bb7de05-c8fe-426a-8fcc-ba4fc4ce9f9c",
+}
+```
+Default: `eliana`. **Confirmed live via Hume's TTS API:** these resolve
+under the `HUME_AI` (Voice Library) provider, not `CUSTOM_VOICE` — matters
+if you ever configure a default voice by hand in the dashboard. Voices are
+vocal facets of one Eliana, not separate personas/memories/`SOUL_PROTOCOL`s.
+Switching (`await eliana_voice.set_voice(name)`) sends a Hume
+`session_settings` message with the new `voice_id` over the already-open
+socket — per Hume's own documentation this does not affect chat context
+or conversation history, and it never touches Eliana's memory/task/
+evaluator/executor state.
+
+### `/voice` command
+```text
+/voice              show current voice + full wardrobe
+/voice <name>       switch (case-insensitive; invalid names fail cleanly
+                    and re-show the wardrobe, never silently fall back)
+```
+Intercepted before intent detection in both the typed CLI (`executor.py`
+`main()`) and the CLM adapter (`eliana_voice.build_clm_app`) — zero
+cognition calls, and the command text never enters Eliana's
+conversational memory.
+
+### Hume prosody/emotional context
+Hume attaches vocal-expression (prosody) scores to each user message sent
+to the CLM endpoint. `eliana_voice._extract_user_turn()` pulls out the
+scores (and parses any trailing `{...}` affect annotation), logs them
+(`[VOICE] prosody(evidence): {...}`), and puts them on `TurnContext.prosody`.
+**As of the canonical-history refactor prosody IS wired into generation** —
+`eliana_context.build_context` carries it into the **conversational**
+generation prompt via `_format_prosody`, as clearly-labelled *weak secondary
+evidence* ("evidence, not ground truth; a score near 0.15–0.20 is a faint
+hint"). It is NOT persisted, NOT in canonical history, NOT seen by the
+evaluator, and NOT fed to Thinking or Task generation. See "Emotional State
+Architecture § Prosody" and "Prosody vs transcript (§5)". (The earlier
+"not yet wired into generation" note here was stale.)
+
+### Profanity / explicit-language preservation (spoken transcripts)
+
+**Requirement:** a spoken swear word ("fuck", "shit", "bullshit", …) carries
+real semantic / social / affective signal and must reach canonical history and
+generation **verbatim** — never censored, substituted, omitted, or
+reconstructed downstream. No profanity dictionary, no guessing, no local
+"fix-up" of missing words.
+
+**Status (traced 2026-09-02):** our code preserves profanity verbatim at every
+stage — `eliana_voice._message_text` (verbatim), `_split_transcript_and_prosody`
+(strips only a trailing `{prosody}` block), `eliana_history.commit_user`
+(verbatim), the generation prompt (verbatim), `ui/hume-voice.js` `stripBootstrap`
+(removes only greeting-control strings), UI `createTextNode` (verbatim).
+Verified by unit assertion. The live EVI **config** (fetched via the API) and
+`session_settings` expose **no** transcription / ASR / profanity / explicit-
+language control (config keys: `voice`, `language_model`, `ellm_model`,
+`event_messages`, `timeouts`, `interruption`, `nudges`, `turn_detection`,
+`tools`, `builtin_tools`, `webhooks` — nothing else). **So if a spoken swear is
+missing, it was dropped in Hume EVI's ASR, upstream of the `user_message`
+event, and Hume provides no documented or config-accessible way to disable
+that.** Confirming which stage loses it requires ONE live mic session with the
+diagnostics on.
+
+**Diagnostics** (`?vdebug` in the UI URL, or `localStorage.eliana_vdebug="1"`;
+`HUME_CLM_DEBUG=1` is on by default): browser console `[VDEBUG]` logs the raw
+Hume `user_message` partial + final events (stages 1–2) and the canonical
+render (stage 6); stdout `[CLM TRANSCRIPT] hume_raw=... -> extracted=...` (stage
+3→5) and `[HISTORY] committed user turn ...` (stage 4). If `hume_raw` already
+lacks the word, it is a Hume ASR issue; if `hume_raw` has it and a later stage
+does not, that is our bug.
+
+### Acoustic Echo Cancellation (`eliana_aec.py`)
+
+On speakers (not headphones) the mic re-captures Eliana's TTS and Hume
+reads it as user speech (false interruptions). `run_voice_mode` routes the
+mic through `eliana_aec.AecMicrophoneInterface.start` — a drop-in for
+`hume.MicrophoneInterface.start` that runs **WebRTC AEC3** between mic and
+Hume, fed the `audio_output` PCM (off `byte_stream`) as the far-end
+reference. One full-duplex `sounddevice.RawStream` (48 kHz, 10 ms frames)
+gives capture+render for the same slot in one callback, so alignment needs
+only a fixed device-latency hint. Cleaned mic → `socket._send`. If the
+`aec-audio-processing` wheel / a device / the APM is unavailable it logs
+and falls back to the stock raw-mic path; `ELIANA_AEC=0` forces that.
+
+Transcript matching is NOT used for echo — it's an audio-domain fix before
+transcription. A SECONDARY acoustic-only guard
+(`eliana_aec.echo_likelihood()`, consulted by
+`executor.note_hume_interruption`) drops a `user_interruption` only when
+the post-AEC mic is essentially silent while the reference was playing
+(residual echo during AEC convergence); it never suppresses genuine speech
+and never reads the transcript.
+
+Tuning knobs (env; tune on the live speaker+mic run):
+`ELIANA_AEC` (default 1), `ELIANA_AEC_SR` (48000 | 32000 | 16000),
+`ELIANA_AEC_EXTRA_DELAY_MS` (added to the measured device round-trip when
+seeding the AEC delay estimator; default 20), `ELIANA_AEC_NS_LEVEL` (0-3,
+default 1), `ELIANA_AEC_ECHO_DROP` (secondary-guard threshold, default
+0.85). New deps: `aec-audio-processing`, `numpy`.
+
+### Known Limitations
+- Full EVI + microphone + real speech was not exercised end-to-end in
+  this environment: no tunnel tool is installed, and provisioning a
+  public tunnel is an outward-facing action that wasn't taken without
+  asking first. Everything up to and including a real, live Hume API
+  call and real audio synthesis via Hume's TTS API (confirmed against the
+  actual `eliana` voice ID) was verified; the CLM adapter itself was
+  verified locally end-to-end (synthetic Hume-shaped request → real
+  executor response → valid SSE) without needing a live tunnel.
+- Prosody/emotion metadata is extracted and logged, not yet used in
+  generation (see above).
+- `eliana_thinking.py` still doesn't use the shared `SOUL_PROTOCOL` (a
+  pre-existing asymmetry, unrelated to voice — see "Cognitive
+  Architecture" above).
+- **Turn-taking self-echo (2026-08-30):** the laptop mic re-captures
+  Eliana's own TTS from the speakers and Hume transcribes it as user speech
+  → false interruptions. **Addressed** by `eliana_aec.py` (WebRTC AEC3
+  between mic and Hume) — see "Acoustic Echo Cancellation" above and "Done
+  and implemented" in "Current Work / Status". Verified offline/mocked;
+  **the real acoustic loop still needs a live speaker+mic + Hume run** (AEC
+  effectiveness, `ELIANA_AEC_EXTRA_DELAY_MS` tuning, double-talk /
+  barge-in quality, mic-vs-speaker clock drift). Headphones remain the safe
+  option until that run confirms it.
+- **Turn-taking / interruption policy (2026-08-30):** implemented and
+  covered by `test_turn_taking.py` (mocked provider, real CLM server), but
+  **not yet exercised against live Hume audio.** Open questions for the next
+  live run: (a) does EVI send exactly one fresh CLM request per barge-in,
+  with the interrupting transcript, the way the docs imply? (b) does it
+  abort the in-flight CLM SSE as `CancelledError` or `GeneratorExit`? (c)
+  does `user_interruption` always arrive *before* the SSE drop? The code
+  handles both orderings, but the timing wants confirming. (d) We can't stop
+  Hume's TTS ourselves — a "Eliana stop" spoken *under* `min_interruption_ms`
+  would be heard by us (next turn's transcript) only after Hume finishes the
+  sentence; in practice a deliberate "Eliana stop" is long enough to trip
+  Hume's own interrupt first. (e) A bare network drop with no
+  `user_interruption` briefly looks like a barge-in (`status=="interrupted"`)
+  — the next real turn could get a pushback+resume instead of an answer;
+  the original still commits so nothing is lost, and "Eliana stop" clears
+  it. `min_interruption_ms` tuning (config-level) is covered in the one-time
+  setup section above.
+
+### Next improvements (not yet built)
+- A persistent/reserved tunnel subdomain (or real hosting) so the CLM URL
+  stops changing between dev sessions.
+- Deepen prosody use: it is now wired coarsely into *conversational*
+  generation as weak evidence; still not threaded into Thinking/Task, not
+  persisted, and the `{...}`-annotation parse is deliberately crude.
+- Exercise Tests 5-8 from the original implementation pass (voice
+  synthesis via full EVI, live voice switching mid-session, real
+  microphone input, and a spoken task-lock follow-up) once a tunnel + EVI
+  config exist.
+
+## Voice Latency
+
+`eliana_trace.py` instruments the whole voice-turn path with
+`time.monotonic()` timestamps under one shared turn ID; it prints an
+ASCII per-turn summary and appends a full event list to
+`voice_latency_log.jsonl` (gitignored). Every call site is a guarded
+no-op when `ELIANA_TRACE=0` or when no turn is active. Fields it reports:
+`pre_generation_total`, `ack_at`, `classifier_llm_calls`,
+`generative_llm_calls_before_first_token`, `evaluator_status`
+(`deferred_not_started` / `running_offpath` / `completed_offpath`),
+per-chunk stream timing.
+
+### Baseline (2026-08-28, before the refactor) — CONVERSATIONAL, gpt-4o
+
+```
+                                          short ans    long ans
+classifier LLM call (max_tokens=10)          2922 ms     2969 ms
+memory (2 SEQUENTIAL embedding calls)          797 ms      843 ms
+internal-state / reflection LLM call          1937 ms     2610 ms
+final generation LLM (NON-STREAMED)           1016 ms     4859 ms
+evaluator LLM (BLOCKING — before response)    3719 ms     3938 ms
+─────────────────────────────────────────────────────────────────
+request_received -> first SSE token         10391 ms    15219 ms
+```
+
+Only ~1 s of that was the actual answer.
+
+### After the full refactor (2026-08-28) — measured, synthetic harness
+
+Structural wins (deterministic, verified every run):
+
+| | original | now |
+|---|---|---|
+| classifier LLM calls / normal turn | 1 | **0** |
+| generative LLM calls before first token | 2 (internal-state + generation) | **1** (folded) |
+| generation | buffered, 1 SSE chunk | **streamed, 40-200+ chunks** |
+| evaluator vs. spoken response | blocks it (~3.8 s) | **off-path** (`deferred_not_started` at `[DONE]`) |
+| TASK/THINKING first sound | after full pipeline | **ack at 0 ms**, no model call |
+| embeddings before first token | 2 | 1 (dedup) |
+
+Wall-clock (OpenAI API slow & variable during testing — embedding
+0.2-5 s, gpt-4o TTFT 0.7-3.5 s; ranges, five prompts):
+
+```
+                          original        after voice-latency     now (internal-state folded)
+pre-generation total      ~5.6 s          ~2.5-4.5 s              ~0.3-1.1 s warm  (embedding only)
+final-LLM TTFT            1-4.9 s buffered ~1-2.5 s streamed      ~0.7-3.6 s streamed
+request -> first SSE      10.4-15.2 s     ~3.8-5.5 s warm         ~1.0-3.9 s warm / ~5-8 s cold first turn
+evaluator                 3.7-3.9 s ON    3.4-6.7 s OFF-path      2.0-3.9 s OFF-path (0 on critical path)
+```
+
+Best warm turn measured: **"tell me a joke about airports" → 1047 ms to
+first SSE token** (0 classifier calls, 1 generative call, 58 streamed
+chunks). Personality regression spot-checked across irritation /
+affection / vulnerability / humor / disagreement / identity prompts —
+Eliana's voice intact (humor drops for the heavy one, mild pushback on
+the rude one, honest on the identity one; not a generic assistant).
+
+### What's still on the critical path (report measurements before more)
+
+1. **Provider client construction per call** — `OpenAI(...)` /
+   `Anthropic(...)` built fresh in every `call_model` / `stream_model` /
+   `embed_text`. Cache them.
+2. **No timeout on any LLM call** — SDK default is 600 s. A hung upstream
+   call blocks a turn (and, via the barrier, the next one) — a real 502
+   hazard. Add a ~60 s per-call timeout.
+3. **Cold first turn** — first embedding in a process eats connection
+   setup (~1-4 s). One-time per session; a startup warm-up ping hides it.
+4. Model-tier decisions (fast model for the one generation call) —
+   deferred until the above are done and re-measured.
+
+### TASK-route voice turns
+The ack lands at 0 ms. The result then waits on task cognition (~3-5 s)
++ the Claude Agent SDK `session.send()` (`executor_send` span,
+multi-second). The ack covers the gap; don't benchmark task-by-voice
+against conversational.
+
+## Hume CLM 502 (intermittent, `[VOICE] error (E0724) ... Status code: 502`)
+
+Observed live: successful streamed turns, then two 502s in a row from
+Hume's call to the ngrok URL, then it recovers. **Not reproduced as an
+actual 502 locally** (needs Hume's real CLM timeout + ngrok), but the
+mechanism was reproduced and instrumented.
+
+### Status: two suspects reduced, not confirmed fixed (needs live data)
+
+**Suspect A — evaluator-barrier queueing (mitigated 2026-08-28).** The
+`_drain_pending_post_turn` barrier that serialised the next turn behind
+the previous turn's off-path evaluator is **removed**. `repro_502.py`
+previously showed 5 rapid requests taking up to 37 s to first byte behind
+that barrier; that specific queueing is gone. A turn no longer waits on
+any evaluator.
+
+**Suspect B — mid-stream cancellation → ASGI incomplete response
+(addressed 2026-08-28).** The live log showed `SSE generator closing —
+CANCELLED` followed by `ERROR: ASGI callable returned without completing
+response`. Now: supersession is a cooperative flag (no `task.cancel()`),
+so overlapping partial/revised turns don't cancel mid-stream at all; a
+genuine client disconnect is caught, `turn_lock` released, trace closed
+cleanly. Local repro of a mid-stream disconnect: **no ASGI error**,
+`GET /health` stays 200, next request works. Whether this was *the* cause
+of the historical 502 can only be confirmed on the live ngrok path.
+
+Residual: `turn_lock` is still held across the SSE stream, so a
+genuinely-concurrent (non-superseding) request pair still serialises;
+and there is still no per-LLM-call timeout.
+
+### Instrumentation added (all diagnostic, no cognition/config change)
+- `[CLM <rid>] ...` stdout log for every `POST /chat/completions`:
+  accepted (+ `turn_lock_held`, `off_path_running`, `active_clm_requests`),
+  body parsed, SSE generator opened, first SSE content event, `[DONE]`
+  emitted, generator close reason (`returned` / `CANCELLED` /
+  `GENERATOR_EXIT` / `EXCEPTION` + traceback), request completed
+  (+ elapsed, lock state).
+- `GET /health` — curl the ngrok URL during a 502 to confirm the local
+  server + event loop are alive; returns `turn_lock_held`,
+  `off_path_running`, request counters.
+- `executor._spawn_bg()` wraps every background task with a done-callback
+  that prints exceptions loudly (no silent swallow).
+- `event_stream()` classifies its close reason (`returned` / `CANCELLED` /
+  `GENERATOR_EXIT` / `EXCEPTION` + traceback) and logs `turn_lock_held`;
+  on a non-`GeneratorExit` close it `agen.aclose()`s the inner pipeline so
+  `turn_lock` releases deterministically.
+- Superseded-at-arrival requests get a valid empty SSE completion
+  (`_empty_stream`) — uvicorn never sees an incomplete response.
+- `eliana_trace` `evaluator_status` replaces the misleading
+  `evaluator off-path: False` snapshot.
+
+### To pin it down on the next live voice test
+1. `python executor.py --voice`, keep the terminal.
+2. Natural back-and-forth, ~6-10 turns, some quick follow-ups (to force
+   Hume partial/revised utterances and overlapping requests).
+3. When `[VOICE] error (E0724) ... 502` appears, from another shell:
+   `curl https://<tunnel>/health` and `curl http://127.0.0.1:8765/health`.
+4. Capture the full terminal. For the failing turn the `[CLM rNNN]` lines
+   show exactly how far it got: reached the handler? parsed the body?
+   `SUPERSEDED at arrival`? SSE generator opened? first SSE content event
+   (at what elapsed)? `[DONE]`? or `request completed outcome=cancelled`
+   (Hume gave up) / `outcome=exception` (+ traceback)?
+5. Report per the checklist in the prompt: did the request reach
+   localhost, did the app accept it, did body parsing finish, did
+   `process_user_turn` start, did the SSE generator open, was any SSE
+   emitted, was it cancelled, did Python throw, did `:8765` stay alive,
+   was an off-path evaluator active, was ngrok unable to reach the server
+   or did the app fail after receiving it.
+
+## Roadmap
+1. ✅ **Done:** Minimal text-in → action-out prototype
+2. **Next:** Wrap this as a callable function (`claude -p "<instruction>"`)
+   so it can be invoked programmatically instead of typed interactively
+3. ✅ **Done:** Eliana cognitive layer — persistent identity (`SOUL_PROTOCOL`),
+   universal long-term memory, continuity across turns. Routing is now
+   conversational-by-default with local escalation (was an LLM classifier).
+4. **Implemented, not yet fully exercised:** Hume EVI voice layer sits in
+   front of Eliana via a Custom Language Model adapter — see "Hume Voice
+   Integration" for what's verified vs. what still needs a live
+   microphone + tunnel test.
+5. ✅ **Done (2026-08-28):** voice-latency refactor + single-call cognition
+   — no classifier on the normal path, end-to-end token streaming,
+   evaluator/persistence off-path, instant ack for escalated turns,
+   affective/reflective cognition folded into the ONE generation call
+   (internal-state LLM call removed). Best warm turn ~1 s to first SSE;
+   model tiers untouched. Remaining items (client caching, LLM-call
+   timeouts, cold start, and the Hume CLM 502) in "Voice Latency",
+   "Hume CLM 502", and "Current Work / Status".
+6. ✅ **Done (2026-08-30):** turn-taking / explicit-user-override
+   interruption policy — `allow_user_interrupt=True`, three-way
+   barge-in classification (REVISION / ORDINARY_OVERLAP resume /
+   FORCE_INTERRUPT "Eliana stop"), detachable pump. Verified in tests.
+7. ✅ **Done (2026-08-30), pending live test:** acoustic echo cancellation
+   — `eliana_aec.py` runs WebRTC AEC3 between the mic and Hume, fed the
+   `audio_output` reference, so Eliana's speaker echo is removed before
+   Hume transcribes it. Genuine barge-in / "Eliana stop" preserved;
+   secondary acoustic-only self-echo guard; raw-mic fallback. Verified
+   offline; needs a live speaker+mic + Hume run.
+8. ✅ **Done (2026-09-01):** structured affect / emotion / adaptive-sensitivity
+   layer — `eliana_affect.py`. Two separate canonical 17D states (USER + ELIANA),
+   traditional-emotion projections, six now-adaptive sensitivities; all inferred
+   + updated inside the existing off-path evaluator (no extra LLM call, no
+   barrier), turn_version-guarded, persisted to `affect_state.json` +
+   `affect_history.jsonl`, rendered compactly into the one generation prompt.
+   Verified (`test_affect.py` + real smoke).
+9. ✅ **Done (2026-09-01 → 2026-09-02):** **V-Model web interface** —
+   `eliana_ui.py` + `ui/`. `python executor.py --ui` → :8770. Read-only view
+   over the ONE production engine: avatar driven by real affect, live state
+   panels, WS + SSE, an inline STATE/CONTEXT/PROMPT/EVALUATOR/RUNTIME inspector
+   over the recorder's exact captures. Text + browser-voice share one session.
+   Refined across two visual passes; **2026-09-02 the avatar became the REAL
+   flat portrait** (`ui/avatar/eliana_base.png` via `ImagePortraitRenderer` —
+   whole-figure animation only). `test_ui.py` + live Chrome verification.
+   **Remaining avatar work: facial rigging** — a layered / Live2D / glTF
+   renderer against the SAME unchanged `pose` contract
+   (`ui/avatar/manifest.json § future_rig_layers`).
+10. **Later:** MCP integrations for email, calendar, and other external
+    services, orchestrated the same way — Eliana decides, Claude Code (or
+    the relevant MCP-backed tool) executes; then avatar facial rigging.
+
+## First-Boot Onboarding (planned, Eliana layer)
+On first launch (no user mappings exist yet beyond framework defaults),
+Eliana should:
+1. State her capabilities plainly — what works out of the box
+   (launching apps, opening URLs, opening/creating documents) vs. what
+   needs per-user setup (specific games, less common apps).
+2. Ask a few SCOPED questions, not an open-ended "tell me everything"
+   (e.g. "what games do you want me to be able to launch?", "what's
+   your default browser?") and write answers into the mapping table
+   as they come in.
+3. After onboarding, fall back to reactive mapping: if she hits
+   something genuinely unmapped later, she asks in the moment
+   ("I don't know this yet — what command should I use?") rather
+   than interrupting proactively.
+This should follow the same "conscious yes" pattern as permissions —
+Eliana records what the user tells her, she doesn't self-expand
+mappings or infer them silently.
+
+## Session Hygiene
+This project is used interactively for now. If a session gets long
+(~10+ turns) and starts feeling sluggish or context-heavy, just start a
+fresh session rather than continuing — this file plus any committed
+mappings above ensure nothing durable is lost by doing so.
+
+## Session Handoff — state as of 2026-09-02
+
+**Nothing is committed to git.** The whole cognitive layer + voice + AEC +
+the canonical-history / context / personalization refactor + the
+AEC-crash / THINKING-routing / evaluator-model changes + the `eliana_lab`
+inspection harness + the **2026-09-01 structured affect layer** + the
+**V-Model web interface (built 2026-09-01, refined across two visual passes) +
+the real avatar portrait (2026-09-02)** all sit in the working tree, untracked
+or staged-but-uncommitted. `git status` shows:
+- `eliana_*.py` (incl. new `eliana_history.py`, `eliana_context.py`,
+  `eliana_affect.py`, `eliana_ui.py`, `eliana_lab.py`, `_eliana_lab_recorder.py`),
+  `executor.py`, `.claude/settings.json`, `.gitignore`, `CLAUDE.md`,
+  `requirements.txt`.
+- `ui/` — the V-Model SPA:
+  - `index.html`, `styles.css`, `app.js` — inline (non-modal) inspector, serif
+    typography, floating chat card, segmented controls, voice-bug fixes, the
+    honest `voice · browser` pill.
+  - `avatar.js` — `AvatarController` + `AvatarViewport` + 3 renderers
+    (`ImagePortraitRenderer` default, `LayeredSvgRenderer` `?renderer=svg`,
+    `CanvasNoirRenderer` `?renderer=canvas`) + a portrait→svg→canvas fallback
+    chain.
+  - `avatar/eliana_base.png` — **the real Eliana artwork** (1056×1489 flat
+    portrait, ~1.5 MB).
+  - `avatar/manifest.json` — declares the flat base + `future_rig_layers` spec.
+- `design_reference/` (`eliana_vmodel_reference.png` = the UI visual target;
+  `current_ui_before_refinement.png` = an old baseline — consider gitignoring
+  the PNGs).
+- `eliana_lab/` (recorded conversation JSONs, ~1 MB each — consider gitignoring).
+- `test_*.py` (incl. `test_canonical_history.py`, `test_consolidation.py`,
+  `test_aec_trace_crash.py`, `test_evaluator_model.py`,
+  `test_thinking_escalation.py`, `test_affect.py`, `test_ui.py`).
+
+`eliana_ui.py` endpoints (all read-only view; no cognition): `/`,
+`/api/state`, `/api/turns`, `/api/turn/{id}/inspect`, `/api/chat` (SSE),
+`/api/voice/{partial,state,backend}`, `/api/voice/hume/token`, `WS /ws`,
+`/ui/*` (mtime-stamped, `no-store`). Committing is the user's call — do not
+commit unless asked.
+
+**Permission refactor: APPLIED.** `.claude/settings.local.json` (gitignored,
+not in `git status`) now carries capability-level `allow` (in-repo `Edit`,
+`.venv` python + env-prefixed forms + pip inspection, `jobs`/`tasklist`/
+`Get-Process`/`Get-NetTCPConnection`, `WebSearch`, 3 `WebFetch` domains,
+`Skill(claude-api|update-config)`, the test-harness launchers) and `ask`
+(rm/rmdir/del/Remove-Item, git reset/clean/checkout/restore/push,
+kill/taskkill/Stop-Process, pip/npm/winget install, shutdown/Restart-Computer/
+reg/Set-ItemProperty/icacls/takeown). **No `deny` array** — the user
+explicitly allowed credential access. See [[eliana-permission-proposal-pending]].
+
+**One-time cleanup pending:** `test_conversation.py` ran once against the real
+`eliana_memory/` before store isolation was added to it, creating
+`relationship.jsonl` (4), `self_model.jsonl` (3), `pending_threads.jsonl` (5)
+entries + ~10 rows in `memories.jsonl` / `user_model.jsonl` — all test data.
+The three new files are 100% test-generated: `rm eliana_memory/{relationship,
+self_model,pending_threads}.jsonl` is safe. `memories.jsonl` / `user_model.jsonl`
+have mixed test rows (same as the long-standing `test_lifecycle.py` behaviour)
+— left for the user to decide. All test files now isolate a temp memory dir.
+
+### Repo layout now
+- **Core (10):** `executor.py`, `eliana_conversational.py`,
+  `eliana_thinking.py`, `eliana_task.py`, `eliana_memory.py`,
+  `eliana_evaluator.py`, `eliana_voice.py`, `eliana_history.py`,
+  `eliana_context.py`, `eliana_affect.py` (structured affect / emotion /
+  adaptive-sensitivity layer, added 2026-09-01 — leaf above `eliana_memory`,
+  no LLM call).
+- **Non-core, deletable:** `eliana_trace.py` (diagnostics),
+  `eliana_aec.py` (drop-in mic layer, `ELIANA_AEC=0` bypasses),
+  `eliana_lab.py` + `_eliana_lab_recorder.py` (off-by-default provider-boundary
+  inspection harness — see "Emotional State Architecture § Provider-boundary
+  observability"; writes `eliana_lab/*.json`),
+  `eliana_ui.py` + `ui/{index.html,styles.css,app.js,avatar.js}` +
+  `ui/avatar/{eliana_base.png,manifest.json}` (the V-Model web interface —
+  read-only view layer, `python executor.py --ui` → :8770; no cognition, no LLM
+  call — see "V-Model Web Interface". `eliana_base.png` is the real Eliana
+  portrait; `manifest.json` documents the flat base + the future rig spec).
+- **Tests (all in repo root, run with `.venv/Scripts/python.exe <file>`).**
+  Offline tests: set `ELIANA_HISTORY_PERSIST=0 ELIANA_CONTEXT_NO_MEMORY=1` (the
+  test files that need it already do).
+  - `test_canonical_history.py` — canonical ledger (chunks/revisions/fragments →
+    one turn, superseded/bootstrap/ACK not persisted, interrupted = delivered
+    only), shared context builder (all modes, budgets, no divergence),
+    provenance + stability-aware updates, relationship/self/thread stores,
+    non-fatal persistence. Offline, instant.
+  - `test_thinking_escalation.py` — explicit THINKING routing + Conversation →
+    Thinking handoff A–E (message NOT rewritten, canonical dialogue passed, one
+    Thinking turn, no overlap pushback), turn-taking priority. Real CLM server,
+    provider + Thinking pipeline mocked. ~1 min.
+  - `test_evaluator_model.py` — evaluator = gpt-5.6-terra, `--model`-independent,
+    off-path, centralized config. Offline, instant.
+  - `test_consolidation.py` — `apply_consolidation` applies memories + user
+    model + relationship + self-model + pending threads + narrative from one
+    evaluator result, grounded in canonical turn ids, no extra LLM call.
+    Offline, instant.
+  - `test_aec.py` / `test_aec_trace_crash.py` — AEC DSP + `echo_likelihood` +
+    the `TurnTrace.mark()` `label`-collision fix + trace-failure resilience.
+    Offline, instant.
+  - `test_clm_parse.py` — CLM transcript extraction / bootstrap regression.
+    Offline, instant.
+  - `test_turn_taking.py` — interruption-policy scenarios (revision / overlap /
+    "Eliana stop"). Real uvicorn CLM server, provider mocked. ~1-2 min.
+  - `test_deterministic.py` — bootstrap detection, `_is_revision`, prosody,
+    escalation (incl. explicit-THINKING phrases). Offline, instant.
+  - `test_affect.py` — structured affect layer (`eliana_affect`): the canonical
+    17-dimension schema + USER/ELIANA separation, clamp, bounded Eliana signed
+    deltas, decay-to-baseline, emotion persistence + anti-flicker smoothing,
+    sensitivity adaptation (bounded, ≠ evaluator scores, drifts back to
+    default), stale-write rejection of a late older evaluator, the generation
+    prompt carrying the committed affect + adapted sensitivities, exactly ONE
+    latency-critical generation call, an exploding/missing evaluator not
+    blocking the reply, and the recorder `commit_from_evaluation` event.
+    Offline (mocked provider + evaluator), instant.
+  - `test_ui.py` — V-Model interface backend: `ElianaUIState` contract +
+    serialization, no secrets, USER/ELIANA affect + emotions + sensitivities
+    exposed, typed message uses the production `process_user_turn` path,
+    response streams, canonical history grows exactly one pair per turn, text +
+    browser-voice share ONE session/history, mode change reflected in
+    cognition.mode + one canonical conversation, evaluator stays off-path,
+    evaluator async completion updates the UI, exact provider request
+    inspectable, historical turn keeps its own generation-time snapshot,
+    frontend disconnect + evaluator failure don't break the backend, avatar
+    renderer swap doesn't change the contract, WS live push. Real uvicorn on
+    :8770 + httpx + websockets; generation + evaluator mocked, 2 real
+    `haiku`/`terra` calls for the exact-prompt-capture checks (skipped without
+    `ANTHROPIC_API_KEY`). ~2-4 min.
+  - `test_lifecycle.py` — concurrency / supersession / fast path / SSE
+    cancellation / evaluator-barrier / server health. **Real conversational API
+    calls** (Steam launch + memory dir isolated; `ELIANA_EVALUATOR_MODEL=haiku`
+    for fast off-path flush). Several minutes; run backgrounded.
+  - `test_presets.py` — all 5 `--model` presets parity. **Real API calls to
+    every provider** (memory dir isolated) — slow (grok ~40 s TTFT), needs
+    `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `XAI_API_KEY`.
+  - `test_conversation.py` — older conversational spot-checks (§21 A-F). Real API.
+- `test_lifecycle/deterministic/presets/conversation.py` carry a
+  `sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")` line — harmless on
+  this machine, edit if the repo ever moves.
+- `test_turn_taking.py` / `test_lifecycle.py` bind a real uvicorn server on
+  `:8765`. Back-to-back runs can hit `SystemExit: 3 / STARTUP_FAILURE`
+  because the port is still in TCP `TIME_WAIT` — not a regression; wait
+  ~30-90 s (or `Get-NetTCPConnection -LocalPort 8765` until clear) and
+  re-run.
+
+### Dependencies
+`requirements.txt` was generated from the working `.venv` on 2026-08-31
+(`pip freeze`, `pyaec` excluded — it was installed while probing SpeexDSP
+as the AEC fallback and is unused; `pip uninstall pyaec` is safe but needs
+the user's OK). New this session vs. the pre-AEC state:
+`aec-audio-processing` (WebRTC AEC3 wheel) + `numpy` — both needed for the
+AEC path; without them `run_voice_mode` falls back to the raw Hume mic.
+
+### What's DONE (verified offline/mocked) and what needs a LIVE run
+| Feature | Status |
+|---|---|
+| CLM transcript parse / bootstrap fix | done + `test_clm_parse.py`. Live: confirm `[CLM SHAPE]` matches the real Hume payload, then set `HUME_CLM_DEBUG=0` / remove `_log_payload_shape`. |
+| Turn-taking (REVISION / OVERLAP-resume / FORCE_INTERRUPT) | done + `test_turn_taking.py`. Live: see "Turn-taking §Known Limitations" (does EVI send one CLM req per barge-in with the interrupting transcript; `user_interruption` ordering vs SSE drop). |
+| Acoustic echo cancellation (`eliana_aec.py`) | done + `test_aec.py`. Live: the real acoustic loop, `ELIANA_AEC_EXTRA_DELAY_MS` tuning, double-talk / "Eliana stop" over speakers, mic-vs-speaker clock drift. Headphones are the safe fallback meanwhile. |
+| Voice end-to-end (mic + tunnel + EVI) | **never run** — no tunnel tool installed; provisioning one is an outward-facing action left for the user. |
+| V-Model web interface (`eliana_ui.py` + `ui/`) | done + `test_ui.py` + live Chrome verification (3 passes). `python executor.py --ui` → :8770. Avatar = the real flat portrait `ui/avatar/eliana_base.png` (`ImagePortraitRenderer`, whole-figure animation). Browser Web Speech mic (Chrome/Edge) is a documented stand-in for Hume audio; `/api/voice/backend` says so honestly. **Remaining: avatar facial rigging** — a layered / Live2D / glTF renderer against the unchanged `pose` contract (`ui/avatar/manifest.json § future_rig_layers`). |
+
+### Open, not started
+- **Live voice test** (top priority — see below).
+- `eliana_lab/*.json` inspection: the project owner is meant to manually
+  review the 3 recorded conversations before any prompt tuning. Nothing in
+  them has been acted on.
+- Roadmap item 2 (`claude -p` programmatic wrapper), MCP integrations
+  (email first), `eliana_thinking.py` still not importing `SOUL_PROTOCOL`,
+  provider-client caching + per-LLM-call timeout, the intermittent Hume CLM
+  502 (instrumented, not root-caused — needs live ngrok data).
+- The structured 17D affect layer (`eliana_affect.py`), the V-Model web
+  interface (`eliana_ui.py` + `ui/`, two visual passes), and the real avatar
+  portrait (`ui/avatar/eliana_base.png`, 2026-09-02) are **built and verified**.
+  Still open on the avatar: **facial rigging** — replace the one flat image with
+  independently-controllable layers (or a Live2D / glTF rig). It is purely a new
+  frontend renderer against the SAME `AvatarController` → numeric `pose`; no
+  backend / `avatar_state` change. `ui/avatar/manifest.json § future_rig_layers`
+  carries the exact layer-id list + the 4 delivery-format options + art
+  requirements. `ImagePortraitRenderer` already routes the flat asset; the
+  procedural `LayeredSvgRenderer` (`?renderer=svg`) shows the 12-layer rig
+  shape a real layered SVG would slot straight into.
+- Still open on affect: threading structured affect into Thinking / Task
+  generation (deliberately conversation-only); tuning decay rates / bounds
+  against real long sessions; the ~4-5-turn off-path evaluator lag means adapted
+  affect/sensitivities mostly land on later turns / the next session (same lag
+  as `next_turn_feedback`).
+- The UI's browser Web Speech mic (`SpeechRecognition` + `speechSynthesis`) is a
+  documented stand-in for the Hume audio path — not wired to Hume EVI. A real
+  browser↔Hume integration needs the EVI websocket client + mic PCM streaming;
+  `POST /api/voice/hume/token` already mints the token such a client would need.
+- One-time memory cleanup still pending (test data from a pre-isolation
+  `test_conversation.py` run): `rm eliana_memory/{relationship,self_model,
+  pending_threads}.jsonl` is safe (100% test-generated); `memories.jsonl` /
+  `user_model.jsonl` have mixed test rows — user's call.
+
+### To run a live voice test (the top priority)
+1. `python executor.py --clm-server`, point a tunnel (ngrok/cloudflared —
+   not installed) at `:8765`, finish the one-time Hume EVI config (set
+   `min_interruption_ms` ~1200-1500), put `HUME_CONFIG_ID` in `.env`.
+2. `python executor.py --voice` on SPEAKERS (the AEC's reason to exist),
+   natural back-and-forth ~10 turns with deliberate barge-ins and one
+   "Eliana stop". Watch `[AEC] …`, `[OVERLAP] …`, `[FORCE_INTERRUPT] …`,
+   `[CLM …]` lines. Capture the terminal.
+3. Tune `ELIANA_AEC_EXTRA_DELAY_MS` if echo still trips Hume's VAD; try
+   `ELIANA_AEC_SR=16000` if 48 kHz full-duplex is unstable.

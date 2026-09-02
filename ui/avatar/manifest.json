@@ -1,0 +1,75 @@
+{
+  "name": "eliana-base-portrait",
+  "kind": "image-portrait",
+  "asset": "/ui/avatar/eliana_base.png",
+  "asset_natural_size": [1056, 1489],
+  "placeholder": false,
+  "rigged": false,
+  "stage": "flat-base-portrait",
+  "note": "REAL Eliana base artwork — ONE flat portrait (1056x1489, ~3/4 view, chest/waist-up, warm noir key light from the left). ImagePortraitRenderer (ui/avatar.js) displays it via a CSS background-image (never stretched — `background-size:cover` preserves aspect) and animates ONLY whole-figure motion: subtle breathing-scale, tiny parallax translation, gentle roll/sway, and renderer-level warm rim light + shadow-side depth that modulate perceived lighting WITHOUT altering the pixels. It deliberately does NOT draw eyes / pupils / eyelids / brows / a mouth over the face, does not fake blinking, and does not attempt lip-sync — a baked photo cannot be facially rigged without visible damage. The procedural LayeredSvgRenderer stays available at ?renderer=svg and CanvasNoirRenderer at ?renderer=canvas (both also serve as automatic fallbacks if the PNG fails to load).",
+
+  "flat_base": {
+    "file": "eliana_base.png",
+    "type": "single baked RGB portrait — no alpha, no layers",
+    "composition": "figure occupies roughly the central 70% width; hair-top ~5% from top, chin ~30%, shoulders ~40%, waist ~92%; head turned ~3/4 to camera-right, gaze up-right; warm gold rim on the left contour of hair/cheek/shoulder; dark environment with soft blurred warm vertical light bands on the left.",
+    "renderer": "ImagePortraitRenderer",
+    "framing_css": "background-size:cover; background-position:44% 6%; slight negative inset so figure edges never enter frame during motion"
+  },
+
+  "controller_params_emitted": [
+    "phase (idle|listening|thinking|speaking)",
+    "expression (16-word traditional-emotion vocabulary)", "expression_intensity",
+    "headYaw", "headPitch", "headRoll", "headTx", "headTy",
+    "breath", "sway", "audioLevel",
+    "gazeX", "gazeY", "eyeOpen", "eyeOpenL", "eyeOpenR", "blink (via eyeOpen)",
+    "browRaise", "browFurrow", "browAsym",
+    "mouthOpen", "mouthCurve", "mouthAsym",
+    "lidTension", "shoulder",
+    "rim", "shade", "warmthGlow",
+    "energy (arousal)", "tension", "reducedMotion"
+  ],
+  "params_used_by_flat_renderer": [
+    "phase", "headTx", "headTy", "headRoll", "gazeX",
+    "breath", "energy", "audioLevel", "rim", "shade", "reducedMotion"
+  ],
+  "params_ignored_by_flat_renderer": [
+    "expression / expression_intensity (no facial geometry to move)",
+    "headYaw / headPitch (would need a 3/4-turn head layer)",
+    "gazeY", "eyeOpen / eyeOpenL / eyeOpenR / blink",
+    "browRaise / browFurrow / browAsym",
+    "mouthOpen / mouthCurve / mouthAsym", "lidTension", "shoulder",
+    "pupil translation"
+  ],
+
+  "future_rig_layers": {
+    "note": "To move from this flat portrait to an independently-controllable rig, the SAME AvatarController pose contract stays — only a new renderer is written. No backend / avatar_state change. Deliver ONE of the formats below.",
+    "layer_ids_expected_by_LayeredSvgRenderer": [
+      "layer-env", "layer-body", "layer-hair-back", "layer-head", "layer-brows",
+      "layer-eyes", "layer-pupils", "layer-lids", "layer-mouth",
+      "layer-hair-front", "layer-rim", "layer-shade"
+    ],
+    "named_parts_for_rigging": {
+      "brow-l / brow-r": "eyebrow shapes — translate/rotate for raise + furrow + asymmetry",
+      "lid-l / lid-r": "upper-eyelid shapes — translateY + scaleY to close over the eye (real blink)",
+      "pupil-l / pupil-r": "iris+pupil groups, each clipped to its eye socket, translated for gaze (gazeX/gazeY)",
+      "lip-line": "mouth outline path whose `d` is morphed for curve / asymmetry / open",
+      "mouth-inner": "dark mouth cavity revealed as mouthOpen increases",
+      "lip-lo": "lower-lip highlight"
+    },
+    "delivery_options": [
+      "(a) Layered SVG using the layer ids above — drops straight into LayeredSvgRenderer, ZERO code change (just point manifest.asset at the .svg and set kind:'svg').",
+      "(b) Photoshop/Figma source exported per-layer as transparent PNGs @2x + a JSON mapping layer-id -> {pivot:[x,y], z}. Needs a thin PNG-compositing variant of LayeredSvgRenderer.",
+      "(c) Live2D Cubism rig (.moc3 + .model3.json + textures + physics) — write a Live2DRenderer that maps the pose params to Cubism parameters (ParamAngleX/Y/Z, ParamEyeLOpen/ROpen, ParamEyeBallX/Y, ParamBrowLY/RY, ParamMouthOpenY, ParamMouthForm, ParamBreath, ParamBodyAngleX/Z).",
+      "(d) Rigged glTF/GLB head+bust with blendshapes (ARKit-style: eyeBlink_L/R, browInnerUp, browDown_L/R, jawOpen, mouthSmile_L/R, plus neck bone rotation) — write a ThreeAvatarRenderer."
+    ],
+    "art_requirements_for_a_or_b": [
+      "Same character, lighting and wardrobe as eliana_base.png (continuity).",
+      "Neutral rest pose: eyes open, gaze forward-ish, mouth closed, brows relaxed — expression is added by the rig, not baked.",
+      "Eyelids on their OWN layer (not painted into the head); a full eye/sclera+iris beneath each lid.",
+      "Pupil/iris as a separate maskable layer per eye.",
+      "Either a mouth whose outline path can be morphed, OR 3-5 discrete mouth/viseme shapes (closed / slightly-open / open / wide / 'oo').",
+      "Hair split into hair-back and hair-front layers for parallax.",
+      "Head/neck as a layer separable from the torso, with a defined pivot at the base of the neck."
+    ]
+  }
+}

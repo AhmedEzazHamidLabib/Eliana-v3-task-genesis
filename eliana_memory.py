@@ -1,0 +1,712 @@
+"""
+eliana_memory.py
+
+Persistent long-term cognition for conversational Eliana:
+    - retrieval memories   (atomic, semantically retrieved facts)
+    - user model           (evolving hypotheses about how the user operates)
+    - narrative summary    (one concise running story of context)
+    - last evaluator result
+
+Local files only. No database, no vector store, no framework. This file
+has zero dependency on eliana_conversational.py or eliana_evaluator.py —
+it's a leaf module; both of those import it, never the other way.
+
+Failure behavior: embedding/persistence problems never raise past this
+module's public functions — they fall back (lexical matching, empty
+results, skipped writes) and print a short warning instead.
+"""
+
+import json
+import os
+import threading
+import uuid
+from pathlib import Path
+from typing import Optional
+
+import eliana_trace as trace  # diagnostic latency instrumentation only (no-op when no turn active)
+
+# Off-path finalizers from overlapping turns can now run concurrently (the
+# §11 evaluator barrier is gone). Serialize every store WRITE so two
+# background threads can't corrupt a file mid-rewrite. Reads are unlocked.
+_WRITE_LOCK = threading.RLock()
+
+MEMORY_DIR = Path(__file__).resolve().parent / "eliana_memory"
+MEMORIES_PATH = MEMORY_DIR / "memories.jsonl"
+USER_MODEL_PATH = MEMORY_DIR / "user_model.jsonl"
+NARRATIVE_PATH = MEMORY_DIR / "narrative_summary.txt"
+LAST_EVAL_PATH = MEMORY_DIR / "last_evaluation.json"
+THINKING_STATE_PATH = MEMORY_DIR / "thinking_state.json"
+# new stores (2026-08-31). Same local-JSONL model, same failure philosophy.
+RELATIONSHIP_PATH = MEMORY_DIR / "relationship.jsonl"      # Eliana <-> this user
+SELF_MODEL_PATH = MEMORY_DIR / "self_model.jsonl"          # what Eliana holds about herself
+PENDING_THREADS_PATH = MEMORY_DIR / "pending_threads.jsonl"  # open loops
+# structured affect / emotion layer (2026-09-01) — canonical state lives here so
+# the standard store-isolation (repointing these attrs) covers it. Logic +
+# schema are in eliana_affect.py; this module only persists what it is handed.
+AFFECT_STATE_PATH = MEMORY_DIR / "affect_state.json"       # USER + ELIANA 17D + emotions + sensitivities
+AFFECT_HISTORY_PATH = MEMORY_DIR / "affect_history.jsonl"  # per-committed-turn snapshots (for the V-model)
+
+EMBEDDING_MODEL = "text-embedding-3-small"
+
+# Cosine-similarity thresholds — the only "clustering" this uses.
+MEMORY_DUPLICATE_THRESHOLD = 0.92   # near-identical -> confirm existing (don't re-add)
+USER_MODEL_MATCH_THRESHOLD = 0.85   # same-topic -> update in place instead of appending
+STORE_MATCH_THRESHOLD = 0.84        # relationship / self-model in-place match
+
+# A hypothesis at/above this confidence AND observation count is "well
+# established" — one lone contradictory observation may lower its confidence but
+# must NOT casually overwrite its text.
+STABLE_OBS_COUNT = 3
+STABLE_CONFIDENCE = 0.7
+
+
+def _now_iso() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _merge_ids(existing, new) -> list:
+    out = list(existing or [])
+    for i in (new or []):
+        if i and i not in out:
+            out.append(i)
+    return out[-24:]  # keep provenance bounded
+
+
+def _ensure_dir() -> None:
+    MEMORY_DIR.mkdir(exist_ok=True)
+
+
+def _new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:10]}"
+
+
+def clamp01(value) -> float:
+    try:
+        return max(0.0, min(1.0, float(value)))
+    except (TypeError, ValueError):
+        return 0.5
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# JSONL helpers
+# ─────────────────────────────────────────────────────────────────────────
+def _read_jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    entries = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entries.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue  # skip a corrupt line rather than lose the whole file
+    except OSError as e:
+        print(f"[memory warning: could not read {path.name}: {e}]")
+    return entries
+
+
+def _write_jsonl(path: Path, entries: list[dict]) -> None:
+    with _WRITE_LOCK:
+        try:
+            _ensure_dir()
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                for entry in entries:
+                    f.write(json.dumps(entry) + "\n")
+            os.replace(tmp, path)  # atomic — a concurrent reader never sees a half-file
+        except OSError as e:
+            print(f"[memory warning: could not write {path.name}: {e}]")
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Embeddings + scoring
+# ─────────────────────────────────────────────────────────────────────────
+def embed_text(text: str) -> list[float]:
+    """Returns an embedding vector, or [] if embeddings are unavailable.
+    Callers must treat [] as 'fall back to lexical matching', not an error."""
+    if not text or not text.strip():
+        return []
+    trace.span_start("embed", chars=len(text))
+    try:
+        from openai import OpenAI
+        client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+        resp = client.embeddings.create(model=EMBEDDING_MODEL, input=text)
+        trace.span_end("embed", ok=True)
+        return resp.data[0].embedding
+    except Exception as e:
+        trace.span_end("embed", ok=False)
+        print(f"[memory warning: embedding unavailable, falling back to lexical match: {e}]")
+        return []
+
+
+def cosine_similarity(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = sum(x * x for x in a) ** 0.5
+    norm_b = sum(y * y for y in b) ** 0.5
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _lexical_overlap(query: str, text: str, tags: Optional[list] = None) -> float:
+    """Crude fallback relevance signal — word overlap between the query and
+    an entry's text/tags. Used whenever an embedding isn't available."""
+    query_words = set(query.lower().split())
+    if not query_words:
+        return 0.0
+    entry_words = set(text.lower().split()) | set(" ".join(tags or []).lower().split())
+    overlap = len(query_words & entry_words)
+    return min(1.0, overlap / max(3, len(query_words)))
+
+
+def _score_entry(query: str, query_embedding: list[float], entry: dict,
+                  text_field: str, tag_field: str, weight_field: str) -> float:
+    entry_embedding = entry.get("embedding") or []
+    entry_text = entry.get(text_field, "")
+    tags = entry.get(tag_field, [])
+
+    if query_embedding and entry_embedding:
+        semantic = cosine_similarity(query_embedding, entry_embedding)
+    else:
+        semantic = _lexical_overlap(query, entry_text, tags)
+
+    lexical = _lexical_overlap(query, entry_text, tags)
+    weight = clamp01(entry.get(weight_field, 0.5))
+
+    return 0.75 * semantic + 0.15 * weight + 0.10 * lexical
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Retrieval memories
+# ─────────────────────────────────────────────────────────────────────────
+def load_memories() -> list[dict]:
+    _ensure_dir()
+    return _read_jsonl(MEMORIES_PATH)
+
+
+def add_memory(text: str, retrieval_text: str, tags: list, importance: float,
+               confidence: float, source_turn_ids: list | None = None) -> None:
+    """Adds a new atomic memory. If a near-duplicate already exists, CONFIRM it
+    instead of adding again: bump its observation count, refresh last_confirmed,
+    merge provenance, and nudge its confidence up a little. Provenance fields
+    (created_at / last_confirmed / source_turn_ids / observation_count /
+    contradiction_count) are new and optional — older entries load without them.
+
+    The embed call is done first (outside the lock), then the read-modify-write
+    is serialized."""
+    text = (text or "").strip()
+    if not text:
+        return
+
+    embedding = embed_text(retrieval_text or text)
+    now = _now_iso()
+    with _WRITE_LOCK:
+        memories = load_memories()
+        if embedding:
+            for m in memories:
+                if cosine_similarity(embedding, m.get("embedding") or []) >= MEMORY_DUPLICATE_THRESHOLD:
+                    m["observation_count"] = int(m.get("observation_count", 1)) + 1
+                    m["last_confirmed"] = now
+                    m["source_turn_ids"] = _merge_ids(m.get("source_turn_ids"), source_turn_ids)
+                    m["confidence"] = clamp01(m.get("confidence", confidence) + 0.03)
+                    _write_jsonl(MEMORIES_PATH, memories)
+                    return
+        memories.append({
+            "id": _new_id("mem"),
+            "text": text,
+            "retrieval_text": retrieval_text or text,
+            "tags": tags or [],
+            "importance": clamp01(importance),
+            "confidence": clamp01(confidence),
+            "created_at": now,
+            "last_confirmed": now,
+            "source_turn_ids": list(source_turn_ids or []),
+            "observation_count": 1,
+            "contradiction_count": 0,
+            "embedding": embedding,
+        })
+        _write_jsonl(MEMORIES_PATH, memories)
+
+
+def retrieve_memories(query: str, top_k: int = 8, query_embedding: list[float] | None = None) -> list[dict]:
+    memories = load_memories()
+    if not memories or not query.strip():
+        return []
+    # query_embedding may be supplied by the caller to avoid recomputing the
+    # SAME embedding for retrieve_memories + retrieve_user_model (identical
+    # query -> identical vector -> identical results; pure latency dedup).
+    if query_embedding is None:
+        query_embedding = embed_text(query)
+    scored = [(_score_entry(query, query_embedding, m, "text", "tags", "importance"), m) for m in memories]
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [m for score, m in scored[:top_k] if score > 0]
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# User model
+# ─────────────────────────────────────────────────────────────────────────
+def load_user_model() -> list[dict]:
+    _ensure_dir()
+    return _read_jsonl(USER_MODEL_PATH)
+
+
+def apply_user_model_update(update: dict) -> None:
+    """
+    update: {"action": "add|strengthen|revise|remove", "text", "domains",
+             "confidence", "stability", "source_turn_ids", "contradicts": bool}
+
+    Finds the nearest existing entry (cosine similarity). If close enough,
+    updates it IN PLACE.
+
+    A well-established hypothesis (stability="stable" AND observation_count >=
+    STABLE_OBS_COUNT AND confidence >= STABLE_CONFIDENCE) is NOT casually
+    overwritten by a single observation:
+      - a lone contradiction lowers its confidence a little and bumps
+        contradiction_count; the text is replaced only on an explicit
+        action="revise" carrying its OWN high confidence (>= STABLE_CONFIDENCE).
+      - consistent repeat evidence (add/strengthen matching an existing entry)
+        raises confidence + observation_count and promotes tentative -> stable
+        past STABLE_OBS_COUNT.
+    """
+    action = (update.get("action") or "add").lower()
+    text = (update.get("text") or "").strip()
+    if action == "remove" and not text:
+        return
+
+    embedding = embed_text(text) if text else []  # slow part, outside the lock
+    _WRITE_LOCK.acquire()
+    try:
+        _apply_hypothesis_update_locked(
+            USER_MODEL_PATH, load_user_model, "user", "domains",
+            action, text, embedding, update, USER_MODEL_MATCH_THRESHOLD)
+    finally:
+        _WRITE_LOCK.release()
+
+
+def _apply_hypothesis_update_locked(path, loader, id_prefix, tag_field,
+                                    action, text, embedding, update, match_threshold):
+    """Shared confidence/stability-aware update logic for the user model, the
+    relationship model, and the self-model — all three are confidence-weighted
+    hypothesis stores with the same 'don't let one observation overwrite a
+    well-established belief' rule."""
+    entries = loader()
+    now = _now_iso()
+    best_idx, best_sim = None, 0.0
+    if embedding:
+        for i, e in enumerate(entries):
+            sim = cosine_similarity(embedding, e.get("embedding") or [])
+            if sim > best_sim:
+                best_sim, best_idx = sim, i
+    matched = best_idx is not None and best_sim >= match_threshold
+
+    if action == "remove":
+        if matched:
+            entries.pop(best_idx)
+            _write_jsonl(path, entries)
+        return
+    if not text:
+        return
+
+    src = update.get("source_turn_ids") or []
+    incoming_conf = update.get("confidence")
+
+    if matched:
+        entry = entries[best_idx]
+        obs = int(entry.get("observation_count", 1))
+        cur_conf = clamp01(entry.get("confidence", 0.5))
+        stable = (entry.get("stability") == "stable" and obs >= STABLE_OBS_COUNT
+                  and cur_conf >= STABLE_CONFIDENCE)
+        contradicts = bool(update.get("contradicts")) or action == "revise"
+
+        if stable and contradicts and not (
+                action == "revise" and incoming_conf is not None
+                and clamp01(incoming_conf) >= STABLE_CONFIDENCE):
+            # protect the established belief: register the contradiction, nudge
+            # confidence down, keep the text.
+            entry["contradiction_count"] = int(entry.get("contradiction_count", 0)) + 1
+            entry["confidence"] = clamp01(cur_conf - 0.08)
+            entry["last_observed"] = now
+            entry["source_turn_ids"] = _merge_ids(entry.get("source_turn_ids"), src)
+            if entry["contradiction_count"] >= 3:
+                entry["stability"] = "tentative"   # enough pushback to reopen it
+        else:
+            if action == "revise":
+                entry["text"] = text
+                entry["embedding"] = embedding or entry.get("embedding", [])
+            entry["observation_count"] = obs + 1
+            if incoming_conf is not None:
+                entry["confidence"] = clamp01(0.5 * cur_conf + 0.5 * clamp01(incoming_conf) + 0.05)
+            else:
+                entry["confidence"] = clamp01(cur_conf + 0.05)
+            entry["last_observed"] = now
+            entry["source_turn_ids"] = _merge_ids(entry.get("source_turn_ids"), src)
+            entry[tag_field] = update.get("domains") or update.get(tag_field) or entry.get(tag_field, [])
+            new_stability = update.get("stability")
+            if new_stability:
+                entry["stability"] = new_stability
+            elif entry.get("observation_count", 1) >= STABLE_OBS_COUNT and entry.get("confidence", 0) >= STABLE_CONFIDENCE:
+                entry["stability"] = "stable"
+        entries[best_idx] = entry
+    else:
+        entries.append({
+            "id": _new_id(id_prefix),
+            "text": text,
+            tag_field: update.get("domains") or update.get(tag_field) or [],
+            "kind": update.get("kind"),
+            "confidence": clamp01(incoming_conf if incoming_conf is not None else 0.5),
+            "stability": update.get("stability") or "tentative",
+            "created_at": now,
+            "last_observed": now,
+            "observation_count": 1,
+            "contradiction_count": 0,
+            "source_turn_ids": list(src),
+            "embedding": embedding,
+        })
+
+    _write_jsonl(path, entries)
+
+
+def retrieve_user_model(query: str, top_k: int = 6, query_embedding: list[float] | None = None) -> list[dict]:
+    entries = load_user_model()
+    if not entries or not query.strip():
+        return []
+    if query_embedding is None:
+        query_embedding = embed_text(query)
+    scored = [(_score_entry(query, query_embedding, e, "text", "domains", "confidence"), e) for e in entries]
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [e for score, e in scored[:top_k] if score > 0]
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Relationship model  (Eliana <-> this user) and Eliana self-model.
+#
+# Both are confidence-weighted hypothesis stores with the SAME schema and the
+# SAME "one observation doesn't overwrite an established belief" update rule as
+# the user model (_apply_hypothesis_update_locked). They differ only in what
+# they describe:
+#   USER MODEL         — what Eliana believes about the USER
+#   RELATIONSHIP MODEL — what Eliana believes about the RELATIONSHIP
+#                        (norms, running jokes, unresolved disagreements,
+#                         shared events, trust/familiarity)
+#   SELF MODEL         — persistent things Eliana holds about HERSELF
+#                        (preferences, judgments, commitments, boundaries,
+#                         recurring reactions, things she's changed her mind on)
+# ─────────────────────────────────────────────────────────────────────────
+def load_relationship() -> list[dict]:
+    _ensure_dir()
+    return _read_jsonl(RELATIONSHIP_PATH)
+
+
+def load_self_model() -> list[dict]:
+    _ensure_dir()
+    return _read_jsonl(SELF_MODEL_PATH)
+
+
+def apply_relationship_update(update: dict) -> None:
+    """update: same shape as a user-model update, plus optional "kind"
+    (norm|joke|disagreement|event|trust|pattern). Not certainty — a lone
+    observation cannot rewrite an established relationship fact."""
+    action = (update.get("action") or "add").lower()
+    text = (update.get("text") or "").strip()
+    if action == "remove" and not text:
+        return
+    embedding = embed_text(text) if text else []
+    _WRITE_LOCK.acquire()
+    try:
+        _apply_hypothesis_update_locked(
+            RELATIONSHIP_PATH, load_relationship, "rel", "domains",
+            action, text, embedding, update, STORE_MATCH_THRESHOLD)
+    finally:
+        _WRITE_LOCK.release()
+
+
+def apply_self_model_update(update: dict) -> None:
+    """update: same shape, plus optional "kind"
+    (preference|judgment|commitment|boundary|reaction|changed_mind).
+
+    IMPORTANT: user disagreement or an evaluator score ALONE must never rewrite
+    Eliana's self-model — callers should only emit these updates when there is
+    actual evidence from Eliana's OWN expressed behavior/judgment this turn. The
+    stability protection here is the last line of defense, not the policy."""
+    action = (update.get("action") or "add").lower()
+    text = (update.get("text") or "").strip()
+    if action == "remove" and not text:
+        return
+    embedding = embed_text(text) if text else []
+    _WRITE_LOCK.acquire()
+    try:
+        _apply_hypothesis_update_locked(
+            SELF_MODEL_PATH, load_self_model, "self", "domains",
+            action, text, embedding, update, STORE_MATCH_THRESHOLD)
+    finally:
+        _WRITE_LOCK.release()
+
+
+def _retrieve_store(loader, query: str, top_k: int, tag_field: str,
+                    query_embedding=None) -> list[dict]:
+    entries = loader()
+    if not entries:
+        return []
+    q = (query or "").strip()
+    if not q:
+        # no query context: surface the most-established entries
+        return sorted(entries, key=lambda e: (e.get("confidence", 0) or 0)
+                      + 0.05 * (e.get("observation_count", 0) or 0), reverse=True)[:top_k]
+    if query_embedding is None:
+        query_embedding = embed_text(q)
+    scored = [(_score_entry(q, query_embedding, e, "text", tag_field, "confidence"), e) for e in entries]
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [e for score, e in scored[:top_k] if score > 0]
+
+
+def retrieve_relationship(query: str, top_k: int = 5, query_embedding=None) -> list[dict]:
+    return _retrieve_store(load_relationship, query, top_k, "domains", query_embedding)
+
+
+def retrieve_self_model(query: str, top_k: int = 5, query_embedding=None) -> list[dict]:
+    return _retrieve_store(load_self_model, query, top_k, "domains", query_embedding)
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Pending threads / open loops.  active | waiting | resolved | abandoned
+# ─────────────────────────────────────────────────────────────────────────
+_THREAD_STATES = {"active", "waiting", "resolved", "abandoned"}
+
+
+def load_pending_threads() -> list[dict]:
+    _ensure_dir()
+    return _read_jsonl(PENDING_THREADS_PATH)
+
+
+def apply_pending_thread_update(update: dict) -> None:
+    """update: {"action": "add|update|resolve|abandon", "id"?, "topic",
+                "status"?, "importance"?, "confidence"?, "source_turn_ids"?}"""
+    action = (update.get("action") or "add").lower()
+    topic = (update.get("topic") or "").strip()
+    tid = update.get("id")
+    now = _now_iso()
+
+    embedding = embed_text(topic) if topic else []
+    with _WRITE_LOCK:
+        threads = load_pending_threads()
+        idx = None
+        if tid:
+            idx = next((i for i, t in enumerate(threads) if t.get("id") == tid), None)
+        if idx is None and embedding:
+            best_sim = 0.0
+            for i, t in enumerate(threads):
+                sim = cosine_similarity(embedding, t.get("embedding") or [])
+                if sim > best_sim:
+                    best_sim, idx = sim, i
+            if best_sim < STORE_MATCH_THRESHOLD:
+                idx = None
+
+        if action in ("resolve", "abandon"):
+            if idx is not None:
+                threads[idx]["status"] = "resolved" if action == "resolve" else "abandoned"
+                threads[idx]["updated_at"] = now
+                threads[idx]["source_turn_ids"] = _merge_ids(
+                    threads[idx].get("source_turn_ids"), update.get("source_turn_ids"))
+                _write_jsonl(PENDING_THREADS_PATH, threads)
+            return
+
+        if not topic and idx is None:
+            return
+
+        new_status = update.get("status")
+        if new_status not in _THREAD_STATES:
+            new_status = None
+
+        if idx is not None:
+            t = threads[idx]
+            if topic:
+                t["topic"] = topic
+                t["embedding"] = embedding or t.get("embedding", [])
+            if new_status:
+                t["status"] = new_status
+            if update.get("importance") is not None:
+                t["importance"] = clamp01(update["importance"])
+            if update.get("confidence") is not None:
+                t["confidence"] = clamp01(update["confidence"])
+            t["updated_at"] = now
+            t["source_turn_ids"] = _merge_ids(t.get("source_turn_ids"), update.get("source_turn_ids"))
+            threads[idx] = t
+        else:
+            threads.append({
+                "id": _new_id("thread"),
+                "topic": topic,
+                "status": new_status or "active",
+                "importance": clamp01(update.get("importance", 0.5)),
+                "confidence": clamp01(update.get("confidence", 0.6)),
+                "created_at": now,
+                "updated_at": now,
+                "source_turn_ids": list(update.get("source_turn_ids") or []),
+                "embedding": embedding,
+            })
+        _write_jsonl(PENDING_THREADS_PATH, threads)
+
+
+def retrieve_pending_threads(query: str = "", top_k: int = 5, query_embedding=None,
+                             include_closed: bool = False) -> list[dict]:
+    threads = load_pending_threads()
+    if not include_closed:
+        threads = [t for t in threads if (t.get("status") or "active") in ("active", "waiting")]
+    if not threads:
+        return []
+    q = (query or "").strip()
+    if not q:
+        return sorted(threads, key=lambda t: (t.get("importance", 0) or 0), reverse=True)[:top_k]
+    if query_embedding is None:
+        query_embedding = embed_text(q)
+    scored = [(_score_entry(q, query_embedding, t, "topic", "domains", "importance"), t) for t in threads]
+    scored.sort(key=lambda x: x[0], reverse=True)
+    # always keep at least the most important active thread in scope
+    picked = [t for s, t in scored[:top_k] if s > 0]
+    if not picked:
+        picked = sorted(threads, key=lambda t: (t.get("importance", 0) or 0), reverse=True)[:1]
+    return picked
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Narrative summary
+# ─────────────────────────────────────────────────────────────────────────
+def load_narrative() -> str:
+    _ensure_dir()
+    if NARRATIVE_PATH.exists():
+        try:
+            return NARRATIVE_PATH.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    return ""
+
+
+def save_narrative(text: str) -> None:
+    _ensure_dir()
+    with _WRITE_LOCK:
+        try:
+            NARRATIVE_PATH.write_text((text or "").strip() + "\n", encoding="utf-8")
+        except OSError as e:
+            print(f"[memory warning: could not save narrative summary: {e}]")
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Last evaluator result
+# ─────────────────────────────────────────────────────────────────────────
+def load_last_evaluation() -> Optional[dict]:
+    _ensure_dir()
+    if LAST_EVAL_PATH.exists():
+        try:
+            return json.loads(LAST_EVAL_PATH.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return None
+    return None
+
+
+def save_last_evaluation(evaluation: dict) -> None:
+    _ensure_dir()
+    with _WRITE_LOCK:
+        try:
+            LAST_EVAL_PATH.write_text(json.dumps(evaluation, indent=2), encoding="utf-8")
+        except OSError as e:
+            print(f"[memory warning: could not save last evaluation: {e}]")
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Thinking-mode working state — NOT long-term memory. Tiny, mode-specific
+# (current phi + the single most recent Thinking evaluation). Ownership of
+# what phi *means* and its default/clamp range stays in eliana_thinking.py;
+# this module just persists whatever dict it's handed.
+# ─────────────────────────────────────────────────────────────────────────
+def load_thinking_state() -> dict:
+    _ensure_dir()
+    if THINKING_STATE_PATH.exists():
+        try:
+            return json.loads(THINKING_STATE_PATH.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            pass
+    return {}
+
+
+def save_thinking_state(state: dict) -> None:
+    _ensure_dir()
+    with _WRITE_LOCK:
+        try:
+            THINKING_STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        except OSError as e:
+            print(f"[memory warning: could not save thinking state: {e}]")
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Context assembly — compact block handed to generation + internal state
+# ─────────────────────────────────────────────────────────────────────────
+def format_memory_section(narrative: str, user_model_entries: list[dict], memories: list[dict]) -> str:
+    """Builds the compact NARRATIVE/USER MODEL/MEMORIES block described in
+    the architecture doc. Never dumps the full stores — only what was
+    already retrieved as relevant for this turn."""
+    user_model_text = "\n".join(f"- {e['text']}" for e in user_model_entries) or "None yet."
+    memories_text = "\n".join(f"- {m['text']}" for m in memories) or "None retrieved."
+
+    return f"""NARRATIVE CONTEXT:
+{narrative or "None yet — no persistent narrative established."}
+
+RELEVANT USER MODEL:
+{user_model_text}
+
+RELEVANT MEMORIES:
+{memories_text}"""
+
+
+def strip_embeddings(entries: list[dict]) -> list[dict]:
+    """For CLI inspection — same entries, without the giant vectors."""
+    return [{k: v for k, v in e.items() if k != "embedding"} for e in entries]
+
+
+# ─────────────────────────────────────────────────────────────────────────
+# Structured affect / emotion state — canonical machine representation of
+# USER_17D_STATE / ELIANA_17D_STATE / USER_EMOTIONS / ELIANA_EMOTIONS + the
+# six cognitive sensitivities. This module only reads/writes the blob; all
+# schema, decay, clamping and update logic is in eliana_affect.py.
+# ─────────────────────────────────────────────────────────────────────────
+def load_affect_state() -> Optional[dict]:
+    _ensure_dir()
+    if AFFECT_STATE_PATH.exists():
+        try:
+            return json.loads(AFFECT_STATE_PATH.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return None
+    return None
+
+
+def save_affect_state(state: dict) -> None:
+    _ensure_dir()
+    with _WRITE_LOCK:
+        try:
+            tmp = AFFECT_STATE_PATH.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            os.replace(tmp, AFFECT_STATE_PATH)  # atomic
+        except OSError as e:
+            print(f"[memory warning: could not save affect state: {e}]")
+
+
+def append_affect_snapshot(snapshot: dict) -> None:
+    """One line per committed turn — the historical record a future V-model /
+    avatar reads to show the affect state that went with each turn."""
+    _ensure_dir()
+    with _WRITE_LOCK:
+        try:
+            with open(AFFECT_HISTORY_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(snapshot) + "\n")
+        except OSError as e:
+            print(f"[memory warning: could not append affect history: {e}]")
+
+
+def load_affect_history(limit: int = 0) -> list[dict]:
+    entries = _read_jsonl(AFFECT_HISTORY_PATH)
+    return entries[-limit:] if (limit and limit > 0) else entries
