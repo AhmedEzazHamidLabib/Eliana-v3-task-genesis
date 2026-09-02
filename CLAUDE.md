@@ -65,7 +65,52 @@ silhouette (`LayeredSvgRenderer`) is now `?renderer=svg` / crash-fallback only.
 independently-controllable layers (or a Live2D / glTF rig) against the SAME
 unchanged `AvatarController` → `pose` contract. See "V-Model Web Interface".
 
+**As of 2026-09-02 (later that day)** a dedicated **avatar-animation phase**
+began — small, safe, reversible checkpoints that improve the *life / presence*
+of the existing flat portrait WITHOUT new art, a rig, or any backend/cognition/
+voice change. Work is isolated on branch **`avatar-animation`**; the pre-work
+repo state is the permanent tag **`avatar-baseline-v0`**. Track A (flat-portrait
+motion polish — `ui/avatar.js` `AvatarController` + `ui/styles.css` only, whole-
+figure motion only) runs first; Track B (real facial animation) is deferred and
+starts with an art/rig-format decision, not code. Each good stage is its own
+commit + `avatar-cpN` tag. `ImagePortraitRenderer` is preserved as the default +
+crash fallback and must never be deleted. See "Avatar Animation Phase" below.
+
 ## Current Work / Status
+
+### In progress — avatar animation phase, Track A (2026-09-02)
+
+**Frontend-only, fully reversible. NOTHING in cognition / affect / evaluator /
+memory / voice / routing / prompts / `eliana_ui.py` changes. The `avatar_state`
+JSON contract and the `AvatarController → pose` channel NAMES are frozen (values
+/ curves may improve; new channels may be added).** See "Avatar Animation Phase"
+for the full plan, boundary, and checkpoint/rollback strategy.
+
+- **A0 — baseline preserved (done).** Stray `[p]` typo in a `CLAUDE.md` test
+  note reverted. Tag **`avatar-baseline-v0`** at the pre-animation `main` HEAD
+  (instant full rollback point). Branch **`avatar-animation`** created off it;
+  all Track-A work lives there. `main` stays pristine until a deliberate merge.
+- **A1 — layered breathing + non-repeating idle variance (done).** In
+  `ui/avatar.js`, `AvatarController.update()` ONLY: the single `sin(t*1.3)`
+  breath became a layered breath (slow primary + small faster secondary + a
+  very-low-frequency amplitude envelope so breath DEPTH itself varies; `thinking`
+  still slows it); `sway` / `microNod` became 3-term incommensurate-frequency
+  sums (cheap value-noise) so the horizontal drift + micro-nod never visibly
+  loop; a **postural "settle"** every ~12–25 s injects a small eased offset into
+  `headTx/headTy/headRoll` that decays over ~1.5 s (a weight shift — the cue
+  that most reads as "alive"). No new `pose` channels, no renderer change, no
+  CSS change, no contract change. `reduced-motion` keeps its `0.12` clamp. The
+  affected channels (`breath`, `headTx`, `headTy`, `headRoll`) are the ones
+  `ImagePortraitRenderer` already consumes, so it shows on the real portrait;
+  the PNG is pixel-identical (renderer only transforms the element). Verified:
+  `node -c ui/avatar.js` + `test_ui.py` (contract green). Commit + tag
+  `avatar-cp1`.
+- **Next (not started):** A2 distinct per-phase posture + timing · A3 restrained
+  parallax + readable affect-scaled energy · A4 cinematic rim/shade
+  choreography · A5 whole-head "attention" illusion (no face). Then Track B
+  (B0 = art/rig-format decision from `manifest.json § future_rig_layers`).
+
+
 
 ### Done — assertive-expressiveness personhood shift + voice transcription instrumentation (2026-09-02)
 
@@ -2447,6 +2492,160 @@ axis labels are abbreviated (VAL/ARO/…); per-panel "DETAILS" affordances from 
 mock are omitted (no destination yet); the header waveform is subtle rather than
 always-prominent.
 
+## Avatar Animation Phase
+
+**Started 2026-09-02.** A dedicated phase to gradually bring the existing flat
+portrait to life in **small, safe, reversible checkpoints**. The general result
+of the current portrait (subtle breathing / movement) is liked and is the
+starting point — this evolves it, it does NOT replace it.
+
+### The invariant for this phase (restated)
+
+> Same Eliana · same `avatar_state` (backend `_avatar_state_from` output —
+> **frozen**, `test_ui.py` §8/§14 assert the exact key set and renderer-agnosticism)
+> · same `AvatarController → pose` **channel names** (values / curves are free to
+> improve; NEW channels may be added; names are append-only this phase) ·
+> progressively more capable **renderer**. Moving to a real rig = writing a NEW
+> renderer against the same `pose` + new artwork — never editing `eliana_base.png`,
+> never touching the backend.
+
+### Current avatar path (audited 2026-09-02)
+
+```
+eliana_affect.snapshot() + _LIVE["phase"]
+  → eliana_ui._avatar_state_from(affect, phase)   [PURE; the whole contract]
+      expression = top eliana emotion if intensity ≥ 0.18 else "neutral"
+      dynamics{ energy←arousal, warmth←social_warmth,
+                confidence←(dominance+self_assurance)/2,
+                tension←max(conflict,irritation,anger),
+                playfulness, vulnerability, engagement, valence }
+      audio_level = 0.0   (real level comes from the browser, not here)
+  → build_ui_state()["avatar_state"]  → WS {kind:"state"} + {kind:"phase"}
+  → ui/app.js pushAvatar(): viewport.setState({...avatar_state, phase: <FRONTEND
+      mapping>})   — app.js's avatarPhase() OVERRIDES phase (generating/routing
+      → "thinking"); the backend phase value is effectively unused by the renderer
+  → AvatarController.update(dt)  [renderer-INDEPENDENT] → numeric `pose` (~30 ch)
+  → active renderer.frame(pose)
+      ImagePortraitRenderer (DEFAULT) — reads phase, headTx, headTy, headRoll,
+        gazeX, breath, energy, audioLevel, rim, shade, reducedMotion; IGNORES
+        headYaw/headPitch/gazeY/eyeOpen*/blink/brow*/mouth*/lidTension/shoulder/
+        pupils/expression-geometry (a baked photo can't honour them). Transforms
+        .ap-figure as a whole (translate3d + rotate ≤0.5° + scale ≈0.996–1.014)
+        + .ap-rim / .ap-shade opacity. NEVER touches PNG pixels.
+      LayeredSvgRenderer  ?renderer=svg   — 12-layer procedural rig stand-in
+      CanvasNoirRenderer  ?renderer=canvas — debug
+  → ui/avatar/eliana_base.png  (1056×1489 flat RGB, CSS background-image)
+```
+
+Audio level is a **separate** feed: `ui/hume-voice.js` AnalyserNode RMS →
+`HUME_HANDLERS.onLevel` → `viewport.setAudioLevel()`, OR the browser-TTS
+synthetic envelope in `speakReply()`. `avatar_state.audio_level` stays `0.0`.
+
+### What already moves on the flat portrait (pre-A1 baseline)
+
+1. **Breathing** — vertical drift (via `headTy` + a direct `breath` term in the
+   renderer) + a ≤0.6 % scale pulse. Period ≈4.83 s idle (`sin(t*1.3)`), ≈7.4 s
+   thinking.
+2. **Micro-sway / parallax** — `headTx` from a 2-sine `sway` (periods ≈11.4 s,
+   ≈28.6 s) + `gazeX` wander → ~1–4 px horizontal drift.
+3. **Roll** — sub-degree, from `headRoll` (`tiltBias` from the expression preset
+   + `sin(t*0.5)`).
+4. **Speaking head-bob** — `sin(t*5.2)` into `headTy`, amplitude tracks
+   `audioLevel`, `speaking` phase only.
+5. **Per-phase posture** — `phaseScale`: listening 1.014 (lean-in), thinking
+   0.996 (settled), speaking 1.005, idle 1.0; eased ≈1 s.
+6. **Affect-scaled energy** — whole amplitude scales `lerp(0.7,1.25)` with
+   arousal; damped by tension.
+7. **Rim key-light** (`.ap-rim`) — brightens with energy / listening / speaking-
+   audio, dims idle/thinking (JS ease + CSS `transition:opacity .6s`).
+8. **Shade** (`.ap-shade`) — deepens with tension + vulnerability.
+9. **reduced-motion** — `k=0.28` amp, `breatheAmp 0.0012`, controller
+   `motionScale 0.12`; blink schedule still runs (invisible on flat asset).
+
+**Computed every frame but NOT rendered** (live in `controller.pose`, ready for
+a rig renderer with zero controller work): blink schedule, gaze targets
+(`gazeX/gazeY`), brows (`browRaise/Furrow/Asym`), mouth (`mouthOpen` already has
+a speaking amplitude envelope; `mouthCurve/Asym`), `headYaw/headPitch`,
+`lidTension`, `shoulder`, pupil translation.
+
+**Quirks (noted, not bugs):** backend `avatar_state.phase` is dead (frontend
+overrides); `secondary_expressions` is sent to `setState` but `AvatarController`
+ignores it; `expression` is `"neutral"` most of the time (evaluator lag +
+near-baseline affect), so the `EXPR` facial presets barely move even in the SVG
+renderer.
+
+### Safe change boundary
+
+| May change for animation | Must NOT change |
+|---|---|
+| `ui/avatar.js` — `AvatarController.update()` motion math; **new** renderer classes (additive) + fallback wiring | removing/renaming existing `pose` channel keys; deleting or unreachable-ing `ImagePortraitRenderer` |
+| `ui/styles.css` — `.ap-figure` / `.ap-rim` / `.ap-shade` tuning; new `.avatar-*` layer classes | the `prefers-reduced-motion` guards; adding a CSS `transition` on `.ap-figure` transform (JS eases per-frame — would double-ease) |
+| `ui/index.html` — `#asset-tag` text; a `?renderer=` note | script order / element ids `app.js` consumes |
+| `ui/avatar/manifest.json` — doc; later a new asset entry + `kind` | the `image-portrait` default until a rig is proven |
+| `ui/avatar/` — **add** new asset files | overwrite / edit `eliana_base.png` — EVER |
+| `ui/app.js` — only if a checkpoint needs a new client signal (unlikely in Track A) | WS / SSE / voice / inspector / `pushAvatar` logic |
+
+**Never touched this phase:** all 10 core modules; `eliana_ui.py`
+(`_avatar_state_from`, `build_ui_state`, `ElianaUIState`, `_set_phase`);
+`eliana_affect`; `eliana_voice`; `ui/hume-voice.js`; the `avatar_state` JSON
+shape; any prompt / evaluator / memory / affect-schema / Hume / routing.
+
+### Checkpoint / rollback strategy
+
+- **`avatar-baseline-v0`** — permanent tag at the pre-animation `main` HEAD.
+  `git switch main` or `git checkout avatar-baseline-v0 -- ui/` = full restore.
+- **`avatar-animation`** — branch holding all Track-A work; `main` stays pristine
+  until a deliberate merge.
+- Per checkpoint: change `ui/avatar.js` (± `ui/styles.css`) → `node -c
+  ui/avatar.js && node -c ui/app.js` → `.venv/Scripts/python.exe test_ui.py`
+  (contract guard — must stay green) → visual pass at
+  `python executor.py --ui` (`:8770`, check IDLE/LISTENING/THINKING/SPEAKING +
+  reduced-motion) → one focused commit `avatar(cpN): …` → tag `avatar-cpN` on
+  success only.
+- Rollback: `git reset --hard avatar-cp<N-1>` (or `git checkout avatar-cp<N-1>
+  -- ui/avatar.js ui/styles.css` to keep other work). Abandon everything:
+  `git switch main`.
+- Rules: never delete `ImagePortraitRenderer`; additive renderers only (new
+  class + new `?renderer=` key; default flips via `manifest.json` only once a
+  rig is signed off); `pose` channel names append-only; one concern per
+  checkpoint; `eliana_base.png` read-only forever.
+
+### Roadmap (reordered from the naive 0→blink→gaze→brows→mouth)
+
+Blink / gaze / brows / mouth **cannot** happen on a flat baked photo (drawing
+features over her face is forbidden by the renderer, the manifest, and the
+invariants). They are ONE dependency — independently-controllable facial layers
+— not separable checkpoints on the current asset. So:
+
+**Track A — flat-portrait presence (`ui/avatar.js` + `ui/styles.css` only,
+whole-figure motion only, near-zero risk, no new art):**
+- A0 preserve baseline (tag + branch). ✅
+- A1 layered breathing + non-repeating idle variance + postural "settle". ✅
+- A2 distinct per-phase posture + timing (widen `phaseScale` spread; each phase
+  its own translate/roll signature + settle time).
+- A3 restrained parallax + readable affect-scaled energy (bounded; keep
+  `.ap-figure` bleed hiding edges at max amplitude).
+- A4 cinematic rim/shade choreography (breathe the light; warm on SPEAKING,
+  cool+dim on THINKING, lift on LISTENING — CSS + renderer opacity, no pixels).
+- A5 whole-head "attention" illusion — `gazeX` drives a whole-head micro-
+  translation toward/away from the user by phase; the impression of "looking at
+  you" via body, not eyes.
+
+**Track B — real facial animation (deferred; starts with a decision, not code):**
+- B0 art/rig-format decision from `manifest.json § future_rig_layers` — layered
+  SVG (drops into `LayeredSvgRenderer`, zero code) / per-layer PNG+pivot JSON /
+  Live2D Cubism / rigged glTF. Art must match `eliana_base.png` lighting +
+  wardrobe, neutral rest pose, eyelids + iris on their own layers.
+- B1 new renderer class consuming the EXISTING `pose` verbatim (blink/gaze/brow/
+  mouth channels are already computed), gated behind `?renderer=rig`;
+  `ImagePortraitRenderer` stays default.
+- B2 blink → B3 gaze → B4 brows (+ wire `secondary_expressions` into
+  `AvatarController.setState`) → B5 head/hair layer motion (`headYaw/headPitch`
+  become real) → B6 mouth (3 static shapes from the existing `mouthOpen`
+  envelope first; viseme lip-sync much later — highest uncanny risk, last).
+- B7 flip `manifest.json` default `kind` once B2–B6 are solid;
+  `ImagePortraitRenderer` remains `?renderer=portrait` + crash fallback.
+
 ## Architecture Invariants
 
 Things future sessions should not casually change without a real reason:
@@ -2506,6 +2705,16 @@ Things future sessions should not casually change without a real reason:
   perceived lighting but never the pixels. Keep the fallback chain (portrait →
   svg → canvas) and `manifest.json`'s honest flat-vs-rig distinction
   (`placeholder:false`, `rigged:false`, `future_rig_layers`).
+- **Avatar animation is a frontend-only, checkpointed phase.** Motion work
+  changes `ui/avatar.js` (`AvatarController.update()` math) and `ui/styles.css`
+  (`.ap-*`) ONLY; `pose` channel names are append-only (values/curves free to
+  improve; new channels additive); `avatar_state` (backend) is frozen; nothing
+  in cognition / affect / evaluator / memory / voice / routing / prompts /
+  `eliana_ui.py` moves. Track A (flat-portrait, whole-figure motion) before
+  Track B (real facial rig — starts with an art/rig-format decision). Each stage
+  = one commit + `avatar-cpN` tag; `avatar-baseline-v0` is the permanent
+  rollback anchor; work stays on branch `avatar-animation`. See "Avatar
+  Animation Phase".
 - **The structured affect layer (`eliana_affect.py`) adds NO LLM call and NO
   barrier.** USER/ELIANA 17D + emotions + the six sensitivities are inferred and
   updated ONLY inside the existing off-path conversational evaluator
@@ -3406,9 +3615,16 @@ and there is still no per-LLM-call timeout.
    **Remaining avatar work: facial rigging** — a layered / Live2D / glTF
    renderer against the SAME unchanged `pose` contract
    (`ui/avatar/manifest.json § future_rig_layers`).
+9b. 🔄 **In progress (2026-09-02):** **avatar animation phase** — small,
+    reversible, frontend-only checkpoints improving the life/presence of the
+    flat portrait. Track A (`ui/avatar.js` `AvatarController` + `ui/styles.css`,
+    whole-figure motion) on branch `avatar-animation`, tag `avatar-baseline-v0`
+    for rollback, `avatar-cpN` per stage. A1 (layered breathing + non-repeating
+    idle + postural settle) done. Track B (real facial rig) deferred, starts
+    with an art/rig-format decision. See "Avatar Animation Phase".
 10. **Later:** MCP integrations for email, calendar, and other external
     services, orchestrated the same way — Eliana decides, Claude Code (or
-    the relevant MCP-backed tool) executes; then avatar facial rigging.
+    the relevant MCP-backed tool) executes; then (Track B) avatar facial rigging.
 
 ## First-Boot Onboarding (planned, Eliana layer)
 On first launch (no user mappings exist yet beyond framework defaults),
@@ -3436,17 +3652,23 @@ mappings above ensure nothing durable is lost by doing so.
 
 ## Session Handoff — state as of 2026-09-02
 
-**Nothing is committed to git.** The whole cognitive layer + voice + AEC +
-the canonical-history / context / personalization refactor + the
-AEC-crash / THINKING-routing / evaluator-model changes + the `eliana_lab`
-inspection harness + the **2026-09-01 structured affect layer** + the
-**V-Model web interface (built 2026-09-01, refined across two visual passes) +
-the real avatar portrait (2026-09-02)** all sit in the working tree, untracked
-or staged-but-uncommitted. `git status` shows:
-- `eliana_*.py` (incl. new `eliana_history.py`, `eliana_context.py`,
-  `eliana_affect.py`, `eliana_ui.py`, `eliana_lab.py`, `_eliana_lab_recorder.py`),
-  `executor.py`, `.claude/settings.json`, `.gitignore`, `CLAUDE.md`,
-  `requirements.txt`.
+**The whole project IS committed now.** Commit `1af1023` ("Sharpen Eliana
+personhood and voice transcription") is a squash of everything built across
+prior sessions — the full cognitive layer + voice + AEC + canonical-history /
+context / personalization refactor + `eliana_lab` harness + the 2026-09-01
+structured affect layer + the V-Model web interface + the real avatar portrait
++ all `test_*.py` + `.claude/settings.json` + `.gitignore` + `CLAUDE.md` +
+`requirements.txt` + the entire `ui/` tree (incl. `ui/avatar/eliana_base.png`).
+`88f6c91` / `3f73731` are near-empty bootstrap commits. Branch `main`, up to
+date with `origin/main`.
+
+**Avatar animation phase (2026-09-02, later):** branch **`avatar-animation`**
+off `main`; permanent rollback tag **`avatar-baseline-v0`** at the pre-animation
+`main` HEAD (which also carries this doc update). Track-A checkpoints tagged
+`avatar-cp1`, `avatar-cp2`, … on that branch. `main` stays pristine until a
+deliberate merge. See "Avatar Animation Phase". The earlier stray `[p]` typo in
+the `test_ui.py` handoff note was fixed in the same doc pass.
+
 - `ui/` — the V-Model SPA:
   - `index.html`, `styles.css`, `app.js` — inline (non-modal) inspector, serif
     typography, floating chat card, segmented controls, voice-bug fixes, the
@@ -3454,23 +3676,18 @@ or staged-but-uncommitted. `git status` shows:
   - `avatar.js` — `AvatarController` + `AvatarViewport` + 3 renderers
     (`ImagePortraitRenderer` default, `LayeredSvgRenderer` `?renderer=svg`,
     `CanvasNoirRenderer` `?renderer=canvas`) + a portrait→svg→canvas fallback
-    chain.
+    chain. **Under active Track-A animation work on `avatar-animation`.**
   - `avatar/eliana_base.png` — **the real Eliana artwork** (1056×1489 flat
-    portrait, ~1.5 MB).
+    portrait, ~1.5 MB). Read-only forever.
   - `avatar/manifest.json` — declares the flat base + `future_rig_layers` spec.
-- `design_reference/` (`eliana_vmodel_reference.png` = the UI visual target;
-  `current_ui_before_refinement.png` = an old baseline — consider gitignoring
-  the PNGs).
-- `eliana_lab/` (recorded conversation JSONs, ~1 MB each — consider gitignoring).
-- `test_*.py` (incl. `test_canonical_history.py`, `test_consolidation.py`,
-  `test_aec_trace_crash.py`, `test_evaluator_model.py`,
-  `test_thinking_escalation.py`, `test_affect.py`, `test_ui.py`).
+- `design_reference/`, `eliana_lab/`, `eliana_memory/`, `.env`, `__pycache__/`,
+  `*.jsonl` logs — all git-ignored (see `.gitignore`).
 
 `eliana_ui.py` endpoints (all read-only view; no cognition): `/`,
 `/api/state`, `/api/turns`, `/api/turn/{id}/inspect`, `/api/chat` (SSE),
 `/api/voice/{partial,state,backend}`, `/api/voice/hume/token`, `WS /ws`,
-`/ui/*` (mtime-stamped, `no-store`). Committing is the user's call — do not
-commit unless asked.
+`/ui/*` (mtime-stamped, `no-store`). Further commits are the user's call — do
+not commit `main` or merge `avatar-animation` unless asked.
 
 **Permission refactor: APPLIED.** `.claude/settings.local.json` (gitignored,
 not in `git status`) now carries capability-level `allow` (in-repo `Edit`,
