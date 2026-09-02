@@ -70,10 +70,10 @@
   // ty: + = settle down at rest · - = lift/lean toward the user.
   // roll: small tilt. breathRate/settleMul/amp scale the A1 motion by state.
   const PH = {
-    idle:      { tx:  0.00, ty:  0.03, roll:  0.00, breathRate: 1.00, settleMul: 1.20, amp: 0.90 },
-    listening: { tx:  0.14, ty: -0.10, roll:  0.05, breathRate: 1.06, settleMul: 0.70, amp: 1.06 },
-    thinking:  { tx: -0.12, ty:  0.07, roll: -0.05, breathRate: 1.00, settleMul: 2.30, amp: 0.55 },
-    speaking:  { tx:  0.04, ty: -0.05, roll:  0.02, breathRate: 1.05, settleMul: 0.85, amp: 1.14 },
+    idle:      { tx:  0.00, ty:  0.03, roll:  0.00, breathRate: 1.00, settleMul: 1.10, amp: 1.00 },
+    listening: { tx:  0.14, ty: -0.10, roll:  0.05, breathRate: 1.06, settleMul: 0.70, amp: 1.14 },
+    thinking:  { tx: -0.12, ty:  0.07, roll: -0.05, breathRate: 1.00, settleMul: 2.30, amp: 0.50 },
+    speaking:  { tx:  0.04, ty: -0.05, roll:  0.02, breathRate: 1.05, settleMul: 0.85, amp: 1.22 },
   };
   const phFor = (n) => PH[n] || PH.idle;
 
@@ -94,10 +94,11 @@
       this.blink = 0; this.nextBlink = 1.5 + Math.random() * 3;
       this.gaze = { x: 0, y: 0, tx: 0, ty: 0, nextShift: 0 };
       this.headBob = 0;
-      // postural "settle" (A1) — every ~11–27s a small transient weight-shift:
-      // the target (tx/ty/tr) jumps then decays to 0 while the value (x/y/r)
-      // eases toward it, giving a smooth ~5–7s bump rather than a step.
-      this.settle = { x: 0, y: 0, r: 0, tx: 0, ty: 0, tr: 0, next: 7 + Math.random() * 9 };
+      // postural "settle" (A1, cadence raised in A3) — a transient weight-shift
+      // every ~8–24s (× per-phase settleMul): the target (tx/ty/tr) jumps then
+      // decays to 0 while the value (x/y/r) eases toward it → a smooth ~5–7s
+      // bump rather than a step.
+      this.settle = { x: 0, y: 0, r: 0, tx: 0, ty: 0, tr: 0, next: 5 + Math.random() * 7 };
       // smoothed per-phase posture (A2) — eased toward PH[phase] every frame
       this.php = { ...PH.idle };
       this.pose = null;
@@ -147,12 +148,12 @@
       } else {
         this.settle.next -= dt;
         if (this.settle.next <= 0) {
-          const reach = lerp(0.5, 1.15, energy) * lerp(1, 0.55, dyn.tension) * php.amp;
-          this.settle.tx = (Math.random() * 2 - 1) * 0.50 * reach;
-          this.settle.ty = (Math.random() * 2 - 1) * 0.32 * reach;
-          this.settle.tr = (Math.random() * 2 - 1) * 0.40 * reach;
+          const reach = lerp(0.55, 1.25, energy) * lerp(1, 0.55, dyn.tension) * php.amp;
+          this.settle.tx = (Math.random() * 2 - 1) * 0.64 * reach;
+          this.settle.ty = (Math.random() * 2 - 1) * 0.40 * reach;
+          this.settle.tr = (Math.random() * 2 - 1) * 0.50 * reach;
           // cadence: alert states shift more often, thinking holds a pose
-          this.settle.next = lerp(22, 11, energy) * (0.7 + Math.random() * 0.9) * php.settleMul;
+          this.settle.next = lerp(17, 8.5, energy) * (0.7 + Math.random() * 0.9) * php.settleMul;
         }
         this.settle.tx = approach(this.settle.tx, 0, 3.5, dt);
         this.settle.ty = approach(this.settle.ty, 0, 3.5, dt);
@@ -196,14 +197,15 @@
       // ── layered breathing (A1) ── a slow primary + a small faster chest
       // component, under a very-slow envelope so the DEPTH of breath itself
       // drifts. Peak deviation still ±0.5 (unchanged); typical is shallower.
-      const bRate = (s.phase === "thinking" ? 0.85 : 1.30) * php.breathRate;
+      // rate rises a little with arousal (calmer = slower breath), A3
+      const bRate = (s.phase === "thinking" ? 0.85 : 1.30) * php.breathRate * lerp(0.90, 1.20, energy);
       const bEnv = 0.80 + 0.20 * Math.sin(this.t * 0.19 + 0.6);   // ~0.03 Hz depth drift
       const breath = rm ? 0.5 : 0.5 + bEnv * (
           Math.sin(this.t * bRate) * 0.44
         + Math.sin(this.t * bRate * 2.7 + 1.1) * 0.06);
       // ── non-repeating idle drift (A1) ── 3-term incommensurate noise ──
-      const sway = rm ? 0 : noise3(this.t, 0.55, [0, 1.7, 4.1]) * 0.030 * motionScale;
-      const microNod = rm ? 0 : noise3(this.t, 0.63, [0.5, 2.9, 5.3]) * 0.016 * motionScale;
+      const sway = rm ? 0 : noise3(this.t, 0.55, [0, 1.7, 4.1]) * 0.044 * motionScale;
+      const microNod = rm ? 0 : noise3(this.t, 0.63, [0.5, 2.9, 5.3]) * 0.022 * motionScale;
 
       const b = this.exprBase;
       const inten = 0.35 + 0.65 * s.intensity;
@@ -689,12 +691,14 @@
       const energy = p.energy == null ? 0.35 : p.energy;
       const phase = p.phase || "idle";
 
-      // whole-figure translation only — a few px of parallax from head motion +
-      // gaze, plus breathing lift. Never enough to reveal a hard PNG edge.
-      const amp = k * lerp(0.7, 1.25, clamp(energy));
-      m.tx     = ez(m.tx,    (p.headTx * 5.5 + (p.gazeX || 0) * 2.4) * amp, 0.05);
-      m.ty     = ez(m.ty,    (p.headTy * 4.5 - (p.breath - 0.5) * 3.0) * amp, 0.05);
-      m.roll   = ez(m.roll,  (p.headRoll || 0) * 0.9 * amp, 0.04);
+      // whole-figure translation only (A3 — amplitudes raised from the
+      // perception floor to clearly readable; affect-energy band widened so
+      // calm vs animated reads). The .ap-figure bleed inset (-4%/-7% ≈ 30px)
+      // absorbs this with room to spare; a hard PNG edge is never revealed.
+      const amp = k * lerp(0.50, 1.80, clamp(energy));
+      m.tx     = ez(m.tx,    (p.headTx * 9.0 + (p.gazeX || 0) * 4.0) * amp, 0.055);
+      m.ty     = ez(m.ty,    (p.headTy * 7.0 - (p.breath - 0.5) * 9.0) * amp, 0.06);
+      m.roll   = ez(m.roll,  (p.headRoll || 0) * 1.7 * amp, 0.045);
       m.breath = ez(m.breath, p.breath == null ? 0.5 : p.breath, 0.07);
       m.energy = ez(m.energy, clamp(energy), 0.04);
       m.rim    = ez(m.rim,   p.rim == null ? 0.4 : p.rim, 0.05);
@@ -712,14 +716,23 @@
       const scaleTau   = phase === "listening" ? 0.090
                        : phase === "thinking"  ? 0.022
                        : phase === "speaking"  ? 0.055 : 0.032;
-      const breatheAmp = this.rm ? 0.0012 : 0.006;
+      const breatheAmp = this.rm ? 0.0018 : 0.011;   // A3: chest rise now reads
       const target = phaseScale * (1 + (m.breath - 0.5) * breatheAmp);
       m.scale = ez(m.scale, target, this.rm ? 0.02 : scaleTau);
 
       this.el.style.transform =
         `translate3d(${m.tx.toFixed(2)}px, ${m.ty.toFixed(2)}px, 0)`
-        + ` rotate(${(m.roll * 0.5).toFixed(3)}deg)`
+        + ` rotate(${(m.roll * 0.7).toFixed(3)}deg)`
         + ` scale(${m.scale.toFixed(4)})`;
+
+      // restrained counter-parallax (A3) — the key light + shadow sit a touch
+      // "behind" the figure, lagging opposite its motion for a hint of depth.
+      // Sub-pixel-to-~1px; the stage vignette covers the outer edges anyway.
+      const par = this.rm ? 0 : 1;
+      this.rimEl.style.transform =
+        `translate3d(${(-m.tx * 0.22 * par).toFixed(2)}px, ${(-m.ty * 0.16 * par).toFixed(2)}px, 0)`;
+      this.shadeEl.style.transform =
+        `translate3d(${(m.tx * 0.12 * par).toFixed(2)}px, ${(m.ty * 0.09 * par).toFixed(2)}px, 0)`;
 
       // restrained warm key-light from upper-left; brighter while speaking/
       // listening, dimmer while idle/thinking. Kept well below "glowing".
