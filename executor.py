@@ -1273,6 +1273,13 @@ class ElianaState:
         # the target a barge-in (ORDINARY_OVERLAP / FORCE_INTERRUPT) acts on.
         self.active_turn: Optional[TurnContext] = None
 
+        # §6: Hume re-injects its synthetic "Speak your greeting to the user."
+        # on EVERY EVI (re)connect. The greeting is generated exactly once per
+        # backend process; this latch (set by the CLM adapter before it
+        # dispatches the greeting) makes every later bootstrap a no-op —
+        # regardless of reconnect timing or canonical-history state.
+        self.greeting_emitted: bool = False
+
     # ── read-only compat views over the canonical ledger ──────────────
     # These derive from self.history — the single source of truth. Anything
     # that used to MUTATE state.*_history now commits through self.history

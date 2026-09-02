@@ -92,12 +92,20 @@
   // connect ("Speak your greeting to the user.") and emits it as a
   // `user_message` to clients too. It is PROTOCOL METADATA, never user speech —
   // it must never reach onUser/onPartial. Mirrors eliana_voice._BOOTSTRAP_RE.
-  const BOOTSTRAP_RE = /^\s*(?:please\s+)?(speak your greeting to the user|generate (?:a|your) greeting|greet the user|begin the conversation|start the conversation|say hello to the user|introduce yourself to the user)\s*[.!]?\s*$/i;
+  const BOOTSTRAP_PHRASES =
+    "speak your greeting to the user|generate (?:a|your) greeting|greet the user|" +
+    "begin the conversation|start the conversation|say hello to the user|" +
+    "introduce yourself to the user";
+  const BOOTSTRAP_RE = new RegExp("^\\s*(?:please\\s+)?(?:" + BOOTSTRAP_PHRASES + ")\\s*[.!]?\\s*$", "i");
+  // same phrases as a PREFIX — EVI occasionally glues the control string onto
+  // the first real transcript ("Speak your greeting to the user. Do you ...").
+  const BOOTSTRAP_PREFIX_RE = new RegExp("^\\s*(?:please\\s+)?(?:" + BOOTSTRAP_PHRASES + ")\\s*[.!]?\\s+", "i");
+  // Mirrors eliana_voice._strip_bootstrap — the control string is PROTOCOL
+  // METADATA and must never reach onUser/onPartial, alone or prefixed.
   function stripBootstrap(text) {
     let t = (text || "").trim();
     if (BOOTSTRAP_RE.test(t)) return "";
-    // EVI sometimes prepends the control string to the real transcript
-    const m = t.match(/^\s*(?:please\s+)?speak your greeting to the user\s*[.!]?\s+/i);
+    const m = t.match(BOOTSTRAP_PREFIX_RE);
     if (m) t = t.slice(m[0].length).trim();
     return t;
   }

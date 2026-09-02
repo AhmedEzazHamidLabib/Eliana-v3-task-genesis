@@ -78,6 +78,75 @@ crash fallback and must never be deleted. See "Avatar Animation Phase" below.
 
 ## Current Work / Status
 
+### Done — voicefix: bootstrap / endpointing / mic ownership (2026-09-02)
+
+**Small isolated voice/UI repair from a live test. Branch `voicefix` off `main`
+(separate from the avatar checkpoints — `avatar-cp3` untouched). NO change to
+Eliana prompts / personhood / evaluator / memory / the avatar / the PNG / the
+Hume protocol.** Three bugs, three root causes:
+
+1. **Greeting bootstrap leaked / repeated / showed as a "You" message.**
+   *Root cause:* `eliana_voice._extract_user_turn` only recognised Hume's
+   synthetic `"Speak your greeting to the user."` as a bootstrap when there was
+   **no assistant message in the payload** (`not has_assistant`). On every EVI
+   RECONNECT (page refresh, mic toggle, network blip) Hume re-injects that
+   instruction as a fresh newest user message **while also resending the prior
+   assistant greeting** — so `has_assistant` was true, the re-injected
+   instruction was treated as real speech, generated a reply, and was committed
+   as a canonical USER turn (fed to memory + evaluator). The reconnect
+   suppression (`is_bootstrap and any(assistant in history)`) never triggered
+   because `is_bootstrap` was already false.
+   *Fix:* bootstrap is now decided **only from the newest message** (exact match
+   OR bootstrap-prefix, via new `_strip_bootstrap`), independent of
+   `has_assistant`. A bootstrap-instruction **prefix glued onto real speech** is
+   stripped — only the real remainder becomes the transcript. And the greeting
+   is now latched **once per backend session**: `executor.ElianaState.
+   greeting_emitted`, set by the CLM adapter **before** it dispatches the
+   greeting (race-proof against a reconnect landing mid-greeting); every later
+   bootstrap returns an empty completion with **no TurnContext, no observer
+   notification, no cognition, no canonical commit**. `ui/hume-voice.js`
+   `stripBootstrap` was aligned to strip every bootstrap-phrase variant as a
+   prefix too (browser-side defense). Also fixed a pre-existing double-decrement
+   of `_clm["active"]` on the suppression path.
+2. **Voice endpointing too aggressive — a natural pause submitted an unfinished
+   sentence.** *Root cause:* `ui/app.js` treated `SpeechRecognition.onend` (which
+   `continuous:false` fires after every utterance / short pause) as a semantic
+   end-of-turn and submitted immediately. *Fix:* new `ui/mic-session.js`
+   (`createMicSession`) — final fragments accumulate in a `buffer`; on `onend`
+   with buffered text it starts a **deterministic ~1 s silence grace** (tunable
+   `graceMs`, no LLM) AND restarts recognition so resumed speech appends to the
+   SAME buffer; only if the silence persists is the turn submitted, **exactly
+   once**. Resumed speech (`recognitionStarted`) cancels the pending submit.
+3. **Mic OFF didn't stay OFF.** *Root cause:* `applyState` did
+   `micWanted = !!it.voice_mic_on || micWanted` — a WS/server snapshot (another
+   client, or stale `_LIVE`) could turn the mic back on, and `|| micWanted` made
+   it sticky-on; recognition `onend` / TTS-completion also auto-restarted it.
+   *Fix:* `MicSession` keeps **three explicitly separate** concepts — `micWanted`
+   (user intent — ONLY an explicit user action changes it), `recognizing` (an SR
+   session is live), `ttsSpeaking` (Eliana's TTS is playing). Recognition
+   (re)start happens ONLY when `micWanted`; `disableMic()` stops recognition,
+   cancels every pending restart/submit timer, drops the half-spoken buffer, and
+   stays off until `enableMic()`. `applyState` no longer touches mic/TTS intent
+   (the browser client owns its own session prefs). Spoken Replies (`ttsWanted`)
+   is fully independent — Eliana still speaks with the mic off.
+
+**Files:** `eliana_voice.py` (`_strip_bootstrap` + `_BOOTSTRAP_PREFIX_RE`,
+`_extract_user_turn` bootstrap detection, once-per-session latch),
+`executor.py` (`ElianaState.greeting_emitted`), `ui/mic-session.js` (new —
+`createMicSession`), `ui/app.js` (wire MicSession to the DOM + SpeechRecognition;
+`applyState` no longer overrides mic/TTS; `speakReply` drives `ttsStarted/
+ttsEnded`; Hume start/stop no longer poke a shared `micWanted`), `ui/hume-voice.js`
+(`stripBootstrap` prefix variants), `ui/index.html` (load `mic-session.js`).
+**Tests:** `test_voicefix.py` (backend — bootstrap once / reconnect-storm
+suppressed / never a USER turn / concat-strip / real turn after unaffected),
+`test_voicefix.js` (Node unit of `createMicSession` — pause+resume → one turn,
+mic-off-stays-off, TTS-independent-of-mic, no dup submit, hold-release).
+`test_clm_parse.py` / `test_turn_taking.py` / `test_ui.py` / `test_deterministic`
+/ `test_canonical_history` / `test_consolidation` all still pass.
+**Manual live check still needed:** a real Hume EVI mic session over a tunnel —
+confirm one greeting on connect, none on refresh/toggle; the ~1 s Web-Speech
+grace against real speech cadence (tune `graceMs` in `app.js` if needed).
+
 ### In progress — avatar animation phase, Track A (2026-09-02)
 
 **Frontend-only, fully reversible. NOTHING in cognition / affect / evaluator /
@@ -1364,11 +1433,19 @@ Hume's `POST /chat/completions` body carries the FULL conversation every
 call (OpenAI shape: `{"messages":[{role,content}…]}`; `content` is a string
 OR a `[{"type":"text","text":…}]` array — `_message_text()` handles both).
 The transcript is the **newest `role=="user"` message**, prosody stripped
-(§5). `is_bootstrap` is true ONLY when that newest user message (or the
-newest message, if none is a user message) matches `_BOOTSTRAP_RE` AND no
-`assistant` message exists yet — a stale "Speak your greeting to the user."
-sitting further back in the resent history never makes a later real turn
-bootstrap (that was the regression: the old code scanned every message).
+(§5). `is_bootstrap` is true when that newest message (or the newest message,
+if none is from the user) IS Hume's synthetic greeting instruction or BEGINS
+with it (`_strip_bootstrap`) — decided from the **newest message only**, never
+by scanning the resent history (that scan was the original regression: every
+later turn → GREETING), and **NOT gated on `has_assistant`** (the over-correction:
+on reconnect Hume re-injects the instruction as a fresh newest user message
+alongside the resent greeting, and that must still read as a bootstrap so the
+once-per-session latch can suppress it — not as "You: Speak your greeting…").
+A bootstrap **prefix** on real speech is stripped; only the remainder is the
+transcript. `executor.ElianaState.greeting_emitted` (set by the CLM adapter
+before dispatch) makes the greeting fire exactly once per backend process;
+later bootstraps get an empty completion, zero cognition, zero commit. See the
+2026-09-02 voicefix entry.
 If there are user messages but none yields text, or `messages` isn't a
 list → `ClmParseError` → the handler logs `[CLM PARSE ERROR]` + payload
 shape and returns HTTP 422; it never silently greets. Temporary
@@ -2801,15 +2878,34 @@ Things future sessions should not casually change without a real reason:
   and never suppress a `user_interruption` that carries residual energy (a
   real voice the AEC couldn't cancel). A VAD failure inside the APM must
   never disable echo cancellation. See "Acoustic Echo Cancellation".
-- **CLM bootstrap detection is narrow and explicit.**
-  `eliana_voice._extract_user_turn()` treats a request as the synthetic
-  greeting ONLY when the NEWEST user message matches `_BOOTSTRAP_RE` AND
-  there is no `assistant` message yet. Hume resends the whole history every
-  call including the original "Speak your greeting to the user." — scanning
-  ALL messages for a bootstrap match (the old bug) made every later turn
-  route GREETING. Extraction failure on a non-bootstrap request must raise
-  `ClmParseError` → HTTP 422, never silently fall back to greeting. See
-  "Realtime turn integrity".
+- **CLM bootstrap detection is narrow, and the greeting fires once per backend
+  session.** `eliana_voice._extract_user_turn()` treats a request as the
+  synthetic greeting ONLY from the **newest** message — exact `_BOOTSTRAP_RE`
+  match OR a bootstrap-phrase prefix (`_strip_bootstrap`), **independent of
+  whether an `assistant` message is present** (Hume re-injects the instruction
+  as a fresh newest user message on every reconnect while also resending the
+  prior greeting — the `not has_assistant` guard used to misread that as real
+  speech → a "You: Speak your greeting…" turn fed to memory). Scanning ALL
+  messages for a bootstrap match is the OTHER old bug (every later turn → GREETING)
+  — still forbidden; only the newest message decides. A bootstrap-instruction
+  **prefix glued onto real speech** is stripped; only the remainder is the
+  transcript. The greeting is latched by `executor.ElianaState.greeting_emitted`,
+  set by the CLM adapter **before dispatch** (race-proof); every later bootstrap
+  → empty completion, no TurnContext, no observer notify, no cognition, no
+  commit. Extraction failure on a non-bootstrap request must still raise
+  `ClmParseError` → HTTP 422, never silently greet. See "Realtime turn
+  integrity" + the 2026-09-02 voicefix entry.
+- **Browser voice: mic intent is user-owned and endpointing is deterministic.**
+  `ui/mic-session.js` (`createMicSession`) is the ONE place browser-speech mic
+  state lives — three SEPARATE concepts: `micWanted` (user intent, changed ONLY
+  by an explicit user action), `recognizing` (an SR session is live),
+  `ttsSpeaking` (Eliana's TTS is playing). WS/server state, `SpeechRecognition.
+  onend`, and TTS completion must NEVER flip `micWanted`; recognition (re)starts
+  ONLY while `micWanted`. `onend` is NOT a semantic end-of-turn — a ~1 s silence
+  grace (`graceMs`, no LLM) buffers final fragments and only submits (exactly
+  once) if the silence persists; resumed speech continues the same turn.
+  `applyState` must not adopt `voice_mic_on` / `voice_tts_on` into local intent.
+  Spoken Replies (`ttsWanted`) stays independent of the mic.
 - **Registered deterministic actions bypass Claude Agent.** Add to
   `ACTION_REGISTRY`, not to conditionals. Fast path = ACK (no LLM) →
   direct execute → COMPLETION reflecting the real result. The Mafia

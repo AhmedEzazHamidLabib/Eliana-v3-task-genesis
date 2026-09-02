@@ -77,6 +77,9 @@
   let inspecting = false;         // true while the right column shows a past turn
   let selectedTurn = null;
   const rendered = new Set();     // canonical ids already in the transcript
+  let micSession = null;          // browser-speech mic coordinator (created in the VOICE section)
+  const micSpeaking = () => !!(micSession && micSession.ttsSpeaking);
+  const micRecognizing = () => !!(micSession && micSession.recognizing);
 
   // avatar phase is ALWAYS live, independent of inspection / streaming
   let localPhase = "idle";       // client-authoritative during voice TTS
@@ -118,13 +121,13 @@
   function applyPhase(p) {
     if (!p) return;
     if (LIVE_STATE) { LIVE_STATE.interaction = LIVE_STATE.interaction || {}; LIVE_STATE.interaction.phase = p.phase; }
-    const shown = ttsActive ? "speaking" : p.phase;
+    const shown = micSpeaking() ? "speaking" : p.phase;
     app.dataset.phase = shown || "idle";
     $("#phase-label").textContent = shown || "idle";
     setTextFlash($("#tb-status"), ({ idle: "Ready", listening: "Listening", routing: "Routing",
       thinking: "Thinking", generating: "Responding", speaking: "Speaking" }[shown] || cap(shown)));
     if (p.route) setTextFlash($("#tb-mode"), routeName(p.route));
-    pushAvatar(ttsActive ? "speaking" : null);
+    pushAvatar(micSpeaking() ? "speaking" : null);
   }
   function routeName(r) {
     return ({ CONVERSATIONAL: "Conversation", THINKING: "Thinking", TASK: "Task",
@@ -140,7 +143,7 @@
     if (!s || s.error) return;
     const it = s.interaction || {};
     setTextFlash($("#tb-mode"), routeName((s.cognition && s.cognition.mode) || "CONVERSATIONAL"));
-    if (!ttsActive) {
+    if (!micSpeaking()) {
       app.dataset.phase = it.phase || "idle";
       $("#phase-label").textContent = it.phase || "idle";
       setTextFlash($("#tb-status"), ({ idle: "Ready", listening: "Listening", routing: "Routing",
@@ -152,18 +155,19 @@
         `${(rt.conversational_model.provider || "").toUpperCase()} · ${rt.conversational_model.model || ""}`;
       $("#badge-name").textContent = rt.conversational_model.alias || "eliana";
     }
-    // voice switches from server (other clients / restored state)
-    micWanted = !!it.voice_mic_on || micWanted;
-    ttsWanted = it.voice_tts_on !== false;
+    // The browser client OWNS its own mic + spoken-replies intent for this
+    // session. WS state (another client, or a stale server _LIVE) is ADVISORY
+    // and must NEVER flip them — an explicit user mic-off has to stay off
+    // (bug #3). No `micWanted = it.voice_mic_on` here, deliberately.
     reflectVoiceUI();
 
-    pushAvatar(ttsActive ? "speaking" : null);
+    pushAvatar(micSpeaking() ? "speaking" : null);
 
     if (!inspecting) renderPanels(s);
     renderTranscript(s.conversation || []);
     // partial transcript (voice) near the input
     const pt = $("#partial-transcript");
-    if (it.partial_transcript && recording) { pt.hidden = false; pt.textContent = it.partial_transcript; }
+    if (it.partial_transcript && micRecognizing()) { pt.hidden = false; pt.textContent = it.partial_transcript; }
   }
 
   // ── right panels (LIVE) ──
@@ -403,14 +407,18 @@
   const micBtn = $("#mic-btn"), micToggle = $("#mic-toggle"), ttsToggle = $("#tts-toggle");
   const partial = $("#partial-transcript");
 
-  let recog = null;
-  let recording = false;        // a recognition session is live
-  let micWanted = false;        // user has the mic "armed" (toggle)
-  let ttsWanted = true;         // spoken replies on
-  let ttsActive = false;        // browser TTS audio currently playing
-  let finalText = "", interimText = "", submitted = false;
+  // spoken-replies (TTS) is INDEPENDENT of the mic — Eliana speaks whenever
+  // this is on, whether or not the mic is armed (bug #3). Client-owned; the
+  // server never flips it.
+  let ttsWanted = true;
 
   let voiceEngine = "browser_webspeech";   // resolved by initVoiceEngine()
+
+  // MicSession — the ONE place browser-speech mic state lives (three separate
+  // concepts: micWanted / recognizing / ttsSpeaking) + deterministic silence-
+  // grace endpointing. Defined in ui/mic-session.js so it is unit-testable in
+  // Node (test_voicefix.js). This file wires it to the DOM + SpeechRecognition.
+  const createMicSession = window.createMicSession;
   const humeOK = !!(window.ElianaHumeVoice && window.ElianaHumeVoice.supported);
 
   async function initVoiceEngine() {
@@ -505,11 +513,11 @@
       $("#voice-note").textContent = "Hume voice error — " + msg
         + (SR ? ". Falling back to browser speech." : ".");
       voiceEngine = SR ? "browser_webspeech" : "hume_evi_browser";
-      micWanted = false; reflectVoiceUI(); refreshVoicePill(); clearVoiceHint();
+      reflectVoiceUI(); refreshVoicePill(); clearVoiceHint();
       postVoiceState({ engine: voiceEngine === "browser_webspeech" ? "browser_webspeech" : null, mic_on: false });
     },
     onClose() {
-      micWanted = false; clearVoiceHint();
+      clearVoiceHint();
       reflectVoiceUI(); refreshVoicePill(); setAudioLevel(0);
       app.dataset.phase = "idle"; $("#phase-label").textContent = "idle";
       setTextFlash($("#tb-status"), "Ready");
@@ -526,17 +534,17 @@
   async function startHume() {
     if (humeBusy || window.ElianaHumeVoice.isRunning()) return;
     humeBusy = true;
-    micWanted = true; reflectVoiceUI();
+    reflectVoiceUI();
     $("#voice-note").textContent = "Connecting to Hume EVI…";
     try { await window.ElianaHumeVoice.start(HUME_HANDLERS); }
-    finally { humeBusy = false; refreshVoicePill(); }
+    finally { humeBusy = false; reflectVoiceUI(); refreshVoicePill(); }
   }
   function stopHume() {
     if (humeBusy) return;
     if (window.ElianaHumeVoice.isRunning() || window.ElianaHumeVoice.state === "connecting") {
       window.ElianaHumeVoice.stop();
     }
-    micWanted = false; reflectVoiceUI(); refreshVoicePill();
+    reflectVoiceUI(); refreshVoicePill();
   }
   // the composer mic: START the session; while it's live, a press is a no-op
   // (Hume is already listening — just speak).
@@ -564,102 +572,90 @@
   }
 
   function reflectVoiceUI() {
-    micToggle.classList.toggle("on", micWanted);
+    const hume = voiceEngine === "hume_evi_browser";
+    const micOn = hume
+      ? !!(humeOK && (window.ElianaHumeVoice.isRunning() || window.ElianaHumeVoice.state === "connecting"))
+      : !!(micSession && micSession.micWanted);
+    micToggle.classList.toggle("on", micOn);
     ttsToggle.classList.toggle("on", ttsWanted);
-    $("#bs-voice").textContent = micWanted ? "On" : "Off";
-    $("#bs-voice").className = micWanted ? "bs-on" : "bs-off";
+    $("#bs-voice").textContent = micOn ? "On" : "Off";
+    $("#bs-voice").className = micOn ? "bs-on" : "bs-off";
     $("#bs-tts").textContent = ttsWanted ? "On" : "Off";
     $("#bs-tts").className = ttsWanted ? "bs-on" : "bs-off";
+    if (!hume) micBtn.classList.toggle("recording", !!(micSession && micSession.recognizing));
   }
 
-  function startListening() {
-    if (!SR || recording || ttsActive) return;
-    recog = new SR();
-    recog.lang = "en-US";
-    recog.interimResults = true;
-    recog.continuous = false;     // ONE utterance per activation — no restart loop
-    recog.maxAlternatives = 1;
-    finalText = ""; interimText = ""; submitted = false;
-
-    recog.onstart = () => {
-      recording = true;
-      micBtn.classList.add("recording"); micToggle.classList.add("on");
-      partial.hidden = false; partial.textContent = "…";
-      postVoiceState({ mic_on: true, phase: "listening" });
-      postPartial("", true);
-    };
-    recog.onresult = (e) => {
-      interimText = "";
+  // ── Web-Speech recognition: (re)created per activation; MicSession decides
+  // WHEN one runs. This layer only translates SR events into session hooks. ──
+  let recog = null;
+  function _startRecognition() {
+    if (!SR || recog) return;
+    const r = new SR();
+    recog = r;
+    r.lang = "en-US"; r.interimResults = true;
+    r.continuous = false; r.maxAlternatives = 1;
+    r.onstart = () => micSession.recognitionStarted();
+    r.onresult = (e) => {
+      let finalDelta = "", interimText = "";
       for (let i = e.resultIndex; i < e.results.length; i++) {
-        const r = e.results[i];
-        if (r.isFinal) finalText += r[0].transcript;
-        else interimText += r[0].transcript;
+        const res = e.results[i];
+        if (res.isFinal) finalDelta += res[0].transcript;
+        else interimText += res[0].transcript;
       }
-      const show = (finalText + " " + interimText).trim();
-      partial.textContent = show || "…";
-      postPartial(show, true);
+      micSession.recognitionResult(finalDelta, interimText);
     };
-    recog.onerror = (ev) => {
-      // no-speech / aborted are normal — just reset, never submit.
-      finishListening(ev.error === "no-speech" || ev.error === "aborted" ? null : null);
-    };
-    recog.onend = () => {
-      // the SINGLE completion path: submit the finalized utterance exactly once.
-      const text = (finalText || interimText).trim();
-      finishListening(text);
-    };
-    try { recog.start(); } catch { /* already started */ }
+    r.onerror = (ev) => { if (recog === r) recog = null; micSession.recognitionError(ev && ev.error); };
+    r.onend   = () => { if (recog === r) recog = null; micSession.recognitionEnded(); };
+    try { r.start(); } catch { if (recog === r) recog = null; }
+  }
+  function _stopRecognition() {
+    const r = recog; recog = null;
+    if (!r) return;
+    // abort with EVERY handler detached — after an explicit stop, no stray
+    // onend/onresult/onerror can flip MicSession state back.
+    try { r.onstart = r.onresult = r.onerror = r.onend = null; r.abort(); } catch {}
   }
 
-  function finishListening(textToSubmit) {
-    recording = false;
-    micBtn.classList.remove("recording");
-    micToggle.classList.toggle("on", micWanted);
-    partial.hidden = true; partial.textContent = "";
-    postPartial("", false);
-
-    if (textToSubmit && !submitted) {
-      submitted = true;
-      sendTurn(textToSubmit, "voice");
-      // phase -> generating happens server-side once /api/chat starts
-    } else {
-      postVoiceState({ phase: micWanted ? "listening" : "idle" });
-      if (micWanted && !ttsActive) setTimeout(() => { if (micWanted && !recording) startListening(); }, 350);
-    }
-  }
-
-  function stopListening() {
-    if (recog && recording) { try { recog.onend = recog.onerror = null; recog.stop(); } catch {} }
-    const text = (finalText || interimText).trim();
-    recording = false;
-    micBtn.classList.remove("recording");
-    partial.hidden = true; partial.textContent = "";
-    postPartial("", false);
-    if (text && !submitted) { submitted = true; sendTurn(text, "voice"); }
-    else postVoiceState({ phase: micWanted ? "listening" : "idle" });
-  }
+  micSession = createMicSession({
+    graceMs: 1000,                    // silence grace before a spoken turn submits — tune here
+    startRecognition: _startRecognition,
+    stopRecognition: _stopRecognition,
+    submitTurn: (text) => sendTurn(text, "voice"),
+    onChange: (s) => {
+      const show = ((s.buffer ? s.buffer + " " : "") + (s.interim || "")).trim();
+      if (s.recognizing || s.buffering) {
+        partial.hidden = false; partial.textContent = show || "…";
+        postPartial(show, true);
+      } else {
+        partial.hidden = true; partial.textContent = "";
+        postPartial("", false);
+      }
+      reflectVoiceUI();
+      postVoiceState({
+        mic_on: s.micWanted,
+        phase: s.ttsSpeaking ? "speaking"
+             : (s.recognizing || s.micWanted) ? "listening" : "idle",
+      });
+    },
+  });
+  window.__micSession = micSession;   // debug handle
 
   // mic button. Hume mode: a plain toggle (Hume runs a continuous session with
-  // its own VAD). Web Speech mode: press-and-hold OR tap-to-toggle.
+  // its own VAD). Web Speech mode: press-and-hold to talk, or tap to toggle armed.
   let holdTimer = null, wasHold = false;
   micBtn.addEventListener("pointerdown", (e) => {
     if (voiceEngine === "hume_evi_browser") return;
     e.preventDefault(); wasHold = false;
-    holdTimer = setTimeout(() => { wasHold = true; micWanted = true; reflectVoiceUI(); startListening(); }, 180);
+    holdTimer = setTimeout(() => { wasHold = true; micSession.enableMic(); }, 180);
   });
   window.addEventListener("pointerup", () => {
     if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
-    if (wasHold && recording) { wasHold = false; stopListening(); micWanted = false; reflectVoiceUI();
-      postVoiceState({ mic_on: false }); }
+    if (wasHold) { wasHold = false; micSession.endTurnNow(false); }  // release = send now + mic off
   });
   micBtn.addEventListener("click", () => {
     if (voiceEngine === "hume_evi_browser") { micButtonHume(); return; }
     if (wasHold) { wasHold = false; return; }
-    // tap toggle
-    if (recording) { stopListening(); micWanted = false; }
-    else { micWanted = true; startListening(); }
-    reflectVoiceUI();
-    postVoiceState({ mic_on: micWanted });
+    micSession.toggleMic();          // tap = toggle armed; OFF discards a half-spoken buffer
   });
   micToggle.addEventListener("click", () => {
     if (voiceEngine === "hume_evi_browser") {
@@ -668,9 +664,7 @@
       else startHume();
       return;
     }
-    micWanted = !micWanted; reflectVoiceUI(); postVoiceState({ mic_on: micWanted });
-    if (micWanted) startListening();
-    else if (recording) stopListening();
+    micSession.toggleMic();
   });
   ttsToggle.addEventListener("click", () => {
     ttsWanted = !ttsWanted; reflectVoiceUI(); postVoiceState({ tts_on: ttsWanted });
@@ -678,20 +672,25 @@
   });
 
   // TTS — frontend OWNS the SPEAKING -> listening/idle transition (only it knows
-  // when the audio actually finished). Backend phase is advisory.
+  // when the audio actually finished). Backend phase is advisory. Spoken replies
+  // are INDEPENDENT of the mic: this runs whenever `ttsWanted`, and only the
+  // FINAL `micSession.ttsEnded()` decides whether to resume listening — which it
+  // does iff the user still wants the mic on (bug #3). Web-Speech voice turns
+  // only.
   function speakReply(text) {
     text = (text || "").trim();
+    // mark TTS active up front so no recognition restart races the audio.
+    micSession.ttsStarted();
     let resolved = false, raf = 0;
     const done = () => {
       if (resolved) return;
-      resolved = true; ttsActive = false;
+      resolved = true;
       cancelAnimationFrame(raf); setAudioLevel(0);
-      const next = micWanted ? "listening" : "idle";
-      postVoiceState({ phase: next });
+      micSession.ttsEnded();      // clears ttsSpeaking; resumes listening IFF micWanted
+      const next = micSession.micWanted ? "listening" : "idle";
       app.dataset.phase = next;
       $("#tb-status").textContent = next === "listening" ? "Listening" : "Ready";
       pushAvatar();
-      if (micWanted && !recording) setTimeout(() => { if (micWanted && !recording) startListening(); }, 300);
     };
     // ALWAYS resolve the SPEAKING phase after a bounded window, even if the
     // speech engine drops onstart/onend/onerror (or has no installed voices).
@@ -700,7 +699,7 @@
 
     if (!ttsWanted || !("speechSynthesis" in window) || !text || !speechSynthesis.getVoices().length) {
       // no usable TTS — hold "speaking" briefly so the transition reads, then resolve
-      ttsActive = true; app.dataset.phase = "speaking"; $("#tb-status").textContent = "Speaking";
+      app.dataset.phase = "speaking"; $("#tb-status").textContent = "Speaking";
       pushAvatar("speaking");
       setTimeout(done, Math.min(6000, 900 + text.length * 22));
       return;
@@ -715,9 +714,8 @@
       setAudioLevel(env);
       raf = requestAnimationFrame(pump);
     };
-    u.onstart = () => { ttsActive = true; app.dataset.phase = "speaking";
-      $("#tb-status").textContent = "Speaking"; pushAvatar("speaking");
-      postVoiceState({ phase: "speaking" }); pump(); };
+    u.onstart = () => { app.dataset.phase = "speaking";
+      $("#tb-status").textContent = "Speaking"; pushAvatar("speaking"); pump(); };
     u.onboundary = () => { env = 0.95; };
     u.onerror = done;
     u.onend = done;
