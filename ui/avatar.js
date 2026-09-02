@@ -31,6 +31,12 @@
   const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x == null ? 0 : x));
   const lerp = (a, b, t) => a + (b - a) * t;
   const approach = (cur, to, tau, dt) => (tau <= 0 ? to : lerp(cur, to, 1 - Math.exp(-dt / tau)));
+  // 3-term incommensurate-frequency sum, ≈ [-1,1] — cheap value-noise so the
+  // idle drift never visibly loops (A1). f sets the base rate; p are phases.
+  const noise3 = (t, f, p) =>
+      Math.sin(t * f + p[0]) * 0.5
+    + Math.sin(t * f * 0.37 + p[1]) * 0.32
+    + Math.sin(t * f * 0.211 + p[2]) * 0.18;
   const SVGNS = "http://www.w3.org/2000/svg";
 
   // ── expression base poses ──────────────────────────────────────────────
@@ -75,6 +81,10 @@
       this.blink = 0; this.nextBlink = 1.5 + Math.random() * 3;
       this.gaze = { x: 0, y: 0, tx: 0, ty: 0, nextShift: 0 };
       this.headBob = 0;
+      // postural "settle" (A1) — every ~11–27s a small transient weight-shift:
+      // the target (tx/ty/tr) jumps then decays to 0 while the value (x/y/r)
+      // eases toward it, giving a smooth ~5–7s bump rather than a step.
+      this.settle = { x: 0, y: 0, r: 0, tx: 0, ty: 0, tr: 0, next: 7 + Math.random() * 9 };
       this.pose = null;
     }
     setRenderer(r) { this.renderer = r; }
@@ -105,6 +115,28 @@
 
       const dyn = s.dyn, energy = dyn.energy;
       const motionScale = rm ? 0.12 : lerp(0.55, 1.35, energy) * lerp(1, 0.5, dyn.tension);
+
+      // ── postural settle (A1) ── an occasional slow weight-shift — the cue
+      // that most reads as a living person rather than a loop.
+      if (rm) {
+        this.settle.x = this.settle.y = this.settle.r = 0;
+        this.settle.tx = this.settle.ty = this.settle.tr = 0;
+      } else {
+        this.settle.next -= dt;
+        if (this.settle.next <= 0) {
+          const reach = lerp(0.5, 1.15, energy) * lerp(1, 0.55, dyn.tension);
+          this.settle.tx = (Math.random() * 2 - 1) * 0.50 * reach;
+          this.settle.ty = (Math.random() * 2 - 1) * 0.32 * reach;
+          this.settle.tr = (Math.random() * 2 - 1) * 0.40 * reach;
+          this.settle.next = lerp(22, 11, energy) * (0.7 + Math.random() * 0.9);
+        }
+        this.settle.tx = approach(this.settle.tx, 0, 3.5, dt);
+        this.settle.ty = approach(this.settle.ty, 0, 3.5, dt);
+        this.settle.tr = approach(this.settle.tr, 0, 3.5, dt);
+      }
+      this.settle.x = approach(this.settle.x, this.settle.tx, 0.9, dt);
+      this.settle.y = approach(this.settle.y, this.settle.ty, 0.9, dt);
+      this.settle.r = approach(this.settle.r, this.settle.tr, 1.1, dt);
 
       // blink — natural, randomised, kept even under reduced motion
       this.nextBlink -= dt;
@@ -137,10 +169,17 @@
         ? Math.sin(this.t * 5.2) * 0.09 * (0.4 + this.audioSm) * lerp(0.6, 1.15, dyn.playfulness) : 0;
       this.headBob = approach(this.headBob, bobT, 0.08, dt);
 
-      const breath = rm ? 0.5 : Math.sin(this.t * (s.phase === "thinking" ? 0.85 : 1.3)) * 0.5 + 0.5;
-      const sway = rm ? 0 : Math.sin(this.t * 0.55) * 0.02 * motionScale
-                          + Math.sin(this.t * 0.22 + 1.7) * 0.013 * motionScale;
-      const microNod = rm ? 0 : Math.sin(this.t * 0.85 + 0.5) * 0.014 * motionScale;
+      // ── layered breathing (A1) ── a slow primary + a small faster chest
+      // component, under a very-slow envelope so the DEPTH of breath itself
+      // drifts. Peak deviation still ±0.5 (unchanged); typical is shallower.
+      const bRate = s.phase === "thinking" ? 0.85 : 1.30;
+      const bEnv = 0.80 + 0.20 * Math.sin(this.t * 0.19 + 0.6);   // ~0.03 Hz depth drift
+      const breath = rm ? 0.5 : 0.5 + bEnv * (
+          Math.sin(this.t * bRate) * 0.44
+        + Math.sin(this.t * bRate * 2.7 + 1.1) * 0.06);
+      // ── non-repeating idle drift (A1) ── 3-term incommensurate noise ──
+      const sway = rm ? 0 : noise3(this.t, 0.55, [0, 1.7, 4.1]) * 0.030 * motionScale;
+      const microNod = rm ? 0 : noise3(this.t, 0.63, [0.5, 2.9, 5.3]) * 0.016 * motionScale;
 
       const b = this.exprBase;
       const inten = 0.35 + 0.65 * s.intensity;
@@ -161,9 +200,11 @@
                           + (s.phase === "listening" ? 0.05 : 0)
                           + (s.phase === "thinking" ? -0.04 : 0), -1, 1),
         headRoll:  clamp(b.tiltBias * inten * lerp(0.5, 1.25, dyn.playfulness)
-                          + Math.sin(this.t * 0.5) * 0.02 * motionScale, -1, 1),
-        headTx:    clamp(this.gaze.x * 0.20 + sway * 1.4, -1, 1),
-        headTy:    clamp((breath - 0.5) * 0.5 + this.headBob * 0.7 - dyn.vulnerability * 0.06, -1, 1),
+                          + Math.sin(this.t * 0.5) * 0.02 * motionScale
+                          + this.settle.r * 0.8, -1, 1),
+        headTx:    clamp(this.gaze.x * 0.20 + sway * 1.4 + this.settle.x * 1.1, -1, 1),
+        headTy:    clamp((breath - 0.5) * 0.5 + this.headBob * 0.7 - dyn.vulnerability * 0.06
+                          + this.settle.y * 0.8, -1, 1),
         gazeX: this.gaze.x, gazeY: this.gaze.y,
         eyeOpen: eyeOpenBase * (1 - this.blink),
         eyeOpenL: eyeOpenBase * (1 - this.blink),
