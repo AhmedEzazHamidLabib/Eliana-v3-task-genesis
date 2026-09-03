@@ -195,25 +195,39 @@ button,textarea,input{font-family:inherit;color:inherit}
 
 /* ───────────────────────── CENTER · conversation ───────────────────────── */
 .top-bar{
-  display:flex;align-items:center;gap:18px;
-  padding:22px 22px 16px clamp(24px,4%,44px);flex:0 0 auto;position:relative;z-index:2;
+  display:flex;align-items:center;gap:12px 18px;flex-wrap:wrap;
+  padding:22px 22px 16px clamp(24px,4%,44px);flex:0 0 auto;position:relative;z-index:5;
 }
-.tb-group{display:flex;flex-direction:column;gap:4px}
+/* Mode / Status groups may compress (and the whole bar wrap) rather than letting
+   the right-hand controls be clipped by .col-center's overflow:hidden. */
+.tb-group{display:flex;flex-direction:column;gap:4px;flex:0 1 auto;min-width:0}
 .tb-label{font-size:9.5px;letter-spacing:.24em;text-transform:uppercase;color:var(--text-faint)}
 .tb-value{font-size:16px;color:var(--text);letter-spacing:.02em;position:relative;padding-bottom:5px;
-  transition:color .3s}
+  transition:color .3s;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 .tb-value::after{content:"";position:absolute;left:0;bottom:0;width:100%;height:1px;background:var(--gold-dim);opacity:.4}
 #tb-status{color:var(--gold-bright)}
 #tb-status::after{background:var(--gold);opacity:.7}
-.tb-wave{flex:0 1 150px;min-width:0;height:30px;opacity:.5;transition:opacity .4s}
+/* the waveform is decorative: it collapses first when space is tight and is
+   hidden entirely on narrower desktops so it can never push a control offscreen. */
+.tb-wave{flex:0 1 130px;min-width:0;height:30px;opacity:.5;transition:opacity .4s}
 [data-phase="idle"] .tb-wave{opacity:.14}
-.tb-right{margin-left:auto;display:flex;align-items:center;gap:8px;flex:0 0 auto;flex-wrap:nowrap;position:relative}
-.tb-group{flex:0 0 auto}
+@media (max-width:1480px){ .tb-wave{display:none} }
+/* .tb-right keeps the primary controls together. With .top-bar wrapping it drops
+   to its own right-aligned row rather than being clipped by .col-center's
+   overflow:hidden; its own children wrap only as a genuine last resort at very
+   narrow widths. The session / mic / TTS / settings controls are NEVER clipped
+   or hidden. */
+.tb-right{margin-left:auto;display:flex;align-items:center;gap:6px;flex:0 1 auto;
+  flex-wrap:wrap;justify-content:flex-end;row-gap:6px;position:relative}
 .model-pill,.voice-pill{
-  display:flex;align-items:center;gap:7px;font-size:10.5px;color:var(--text-dim);
-  border:1px solid var(--line);border-radius:18px;padding:6px 13px;letter-spacing:.03em;white-space:nowrap;
+  display:flex;align-items:center;gap:6px;font-size:10px;color:var(--text-dim);
+  border:1px solid var(--line);border-radius:18px;padding:5px 11px;letter-spacing:.02em;
+  white-space:nowrap;min-width:0;max-width:190px;
 }
-.voice-pill{text-transform:uppercase;font-size:9px;letter-spacing:.1em;padding:6px 11px}
+.model-pill #model-pill-text,.voice-pill #voice-pill-text{
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;
+}
+.voice-pill{text-transform:uppercase;font-size:9px;letter-spacing:.08em;padding:5px 10px}
 .voice-pill.hume{color:var(--gold-bright);border-color:var(--gold-dim)}
 .voice-pill.hume-cfg{border-color:var(--line);color:var(--text-dim)}
 .voice-pill.hume-cfg::before{content:"";width:4px;height:4px;border-radius:50%;
@@ -232,9 +246,12 @@ button,textarea,input{font-family:inherit;color:inherit}
 .tb-icon.on{color:var(--gold-bright);border-color:var(--gold-dim);background:var(--gold-ghost)}
 
 .settings-pop{
-  position:absolute;top:66px;right:26px;z-index:20;background:var(--surface-2);
+  /* anchored to the bottom edge of .top-bar (its positioned parent) so it stays
+     put whether the bar is one row or has wrapped to two. */
+  position:absolute;top:calc(100% - 4px);right:22px;z-index:30;background:var(--surface-2);
   border:1px solid var(--line);border-radius:10px;padding:14px 18px;font-size:12.5px;
   box-shadow:0 20px 50px rgba(0,0,0,.5);animation:pop-in .18s var(--ease);
+  max-width:calc(100vw - 44px);
 }
 @keyframes pop-in{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:translateY(0)}}
 .settings-pop label{display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text-dim)}
@@ -242,7 +259,7 @@ button,textarea,input{font-family:inherit;color:inherit}
 .settings-note b{color:var(--gold-dim);font-weight:400}
 
 /* ── Session / Data menu ── */
-.session-pop{width:290px;padding:12px 14px}
+.session-pop{width:min(290px,calc(100% - 8px));padding:12px 14px}
 .sp-head{font-family:var(--serif-display);font-size:13px;letter-spacing:.06em;color:var(--gold-bright);margin-bottom:2px}
 .sp-sub{font-size:10px;letter-spacing:.08em;color:var(--text-faint);text-transform:uppercase;margin-bottom:10px}
 .sp-btn{

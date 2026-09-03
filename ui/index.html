@@ -84,27 +84,29 @@
           <svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 .1-1 7.6 7.6 0 0 0-.1-1l2-1.6-2-3.4-2.4 1a7.3 7.3 0 0 0-1.7-1L14.8 3H9.2l-.4 2.6a7.3 7.3 0 0 0-1.7 1l-2.4-1-2 3.4L4.7 11a7.6 7.6 0 0 0 0 2L2.7 14.6l2 3.4 2.4-1a7.3 7.3 0 0 0 1.7 1l.4 2.6h5.6l.4-2.6a7.3 7.3 0 0 0 1.7-1l2.4 1 2-3.4Zm-7.4 3a4 4 0 1 1 0-8 4 4 0 0 1 0 8Z"/></svg>
         </button>
       </div>
+
+      <!-- popovers live INSIDE the top-bar (its positioned box) so they anchor
+           to its bottom edge regardless of whether the bar wraps to two rows -->
+      <div class="settings-pop" id="settings-pop" hidden>
+        <label><input type="checkbox" id="reduced-motion-toggle" /> Reduce avatar motion</label>
+        <div class="settings-note">Renderer: <b id="settings-renderer">…</b></div>
+      </div>
+
+      <div class="settings-pop session-pop" id="session-pop" hidden>
+        <div class="sp-head">Session &amp; Data</div>
+        <div class="sp-sub" id="sp-session-line">session —</div>
+        <button class="sp-btn" data-act="new">End Session &amp; Start New
+          <span class="sp-hint">freeze this session, consolidate what it taught, start fresh</span></button>
+        <button class="sp-btn" data-act="clear">Wipe Current Session
+          <span class="sp-hint">discard this session without learning from it — no consolidation, no capsule</span></button>
+        <div class="sp-div"></div>
+        <button class="sp-btn danger" data-act="clear-memories">Clear Memories…
+          <span class="sp-hint">delete long-term memory, user / self / relationship model, narrative, pending threads, affect — keeps the conversation</span></button>
+        <button class="sp-btn danger" data-act="clear-all">Clear All Stored Eliana Data…
+          <span class="sp-hint">everything durable — canonical history, memory, capsules, affect, thinking state</span></button>
+        <div class="sp-note" id="sp-note"></div>
+      </div>
     </header>
-
-    <div class="settings-pop" id="settings-pop" hidden>
-      <label><input type="checkbox" id="reduced-motion-toggle" /> Reduce avatar motion</label>
-      <div class="settings-note">Renderer: <b id="settings-renderer">…</b></div>
-    </div>
-
-    <div class="settings-pop session-pop" id="session-pop" hidden>
-      <div class="sp-head">Session &amp; Data</div>
-      <div class="sp-sub" id="sp-session-line">session —</div>
-      <button class="sp-btn" data-act="new">New Session
-        <span class="sp-hint">freeze &amp; consolidate this one, start fresh</span></button>
-      <button class="sp-btn" data-act="clear">Clear Current Session
-        <span class="sp-hint">discard this conversation — no memory changes</span></button>
-      <div class="sp-div"></div>
-      <button class="sp-btn danger" data-act="clear-memories">Clear Memories…
-        <span class="sp-hint">delete long-term memory / user &amp; self model / narrative</span></button>
-      <button class="sp-btn danger" data-act="clear-all">Clear All Stored Eliana Data…
-        <span class="sp-hint">everything durable — history, memory, capsules, affect</span></button>
-      <div class="sp-note" id="sp-note"></div>
-    </div>
 
     <div class="chat-card">
       <div id="transcript" class="transcript" aria-live="polite">

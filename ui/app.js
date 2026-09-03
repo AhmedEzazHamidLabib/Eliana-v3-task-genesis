@@ -151,9 +151,12 @@
     }
     const rt = s.runtime || {};
     if (rt.conversational_model) {
-      $("#model-pill-text").textContent =
-        `${(rt.conversational_model.provider || "").toUpperCase()} · ${rt.conversational_model.model || ""}`;
-      $("#badge-name").textContent = rt.conversational_model.alias || "eliana";
+      const cm = rt.conversational_model;
+      $("#model-pill-text").textContent = `${(cm.provider || "").toUpperCase()} · ${cm.model || ""}`;
+      // full text as a tooltip so a narrow, ellipsis-truncated pill stays legible
+      $("#model-pill").title = `Conversational model — ${cm.provider || "?"} / ${cm.model || "?"}`
+        + (cm.alias ? ` (${cm.alias})` : "");
+      $("#badge-name").textContent = cm.alias || "eliana";
     }
     // The browser client OWNS its own mic + spoken-replies intent for this
     // session. WS state (another client, or a stale server _LIVE) is ADVISORY
@@ -458,16 +461,19 @@
   function refreshVoicePill() {
     const txt = $("#voice-pill-text"), pill = $("#voice-pill");
     if (!txt) return;
+    // short label (the pill is self-evidently the voice engine; the full story
+    // is in the tooltip). Keeps the top-bar control cluster narrow enough to
+    // never crowd the session / settings icons out.
     const running = humeOK && window.ElianaHumeVoice.isRunning();
     if (running) {
       humeFellBack = false;
-      txt.textContent = "voice · Hume EVI"; pill.classList.add("hume-live"); pill.classList.remove("hume-cfg");
+      txt.textContent = "Hume EVI"; pill.classList.add("hume-live"); pill.classList.remove("hume-cfg");
     } else if (humeFellBack) {
-      txt.textContent = "voice · browser (Hume dropped)"; pill.classList.add("hume-cfg"); pill.classList.remove("hume-live");
+      txt.textContent = "browser · Hume ↓"; pill.classList.add("hume-cfg"); pill.classList.remove("hume-live");
     } else if (voiceEngine === "hume_evi_browser") {
-      txt.textContent = "voice · Hume (idle)"; pill.classList.add("hume-cfg"); pill.classList.remove("hume-live");
+      txt.textContent = "Hume · idle"; pill.classList.add("hume-cfg"); pill.classList.remove("hume-live");
     } else {
-      txt.textContent = "voice · browser"; pill.classList.remove("hume-live", "hume-cfg");
+      txt.textContent = "browser"; pill.classList.remove("hume-live", "hume-cfg");
     }
     pill.title = running
       ? "Live Hume EVI session — real STT / VAD / prosody / wardrobe voice; turns run through the in-process CLM on the shared Eliana session."
@@ -969,7 +975,9 @@
     if (act === "new") { url = "/api/session/new"; }
     else if (act === "clear") {
       url = "/api/session/clear";
-      confirmMsg = "Discard the current conversation? Long-term memory is kept.";
+      confirmMsg = "Wipe the current session?\n\nThis discards the current conversation " +
+                   "without learning from it — no consolidation runs and no session capsule " +
+                   "is written. Long-term memory and archived sessions are untouched.";
     } else if (act === "clear-memories") {
       url = "/api/data/clear-memories"; body = { confirm: "CLEAR MEMORIES" };
       confirmMsg = "Delete ALL of Eliana's long-term memory, user model, self model, " +

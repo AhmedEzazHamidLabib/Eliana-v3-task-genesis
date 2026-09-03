@@ -13,12 +13,33 @@ launching games, browsing to URLs, file operations, and (later)
 drafting/monitoring email via MCP connectors. See "Cognitive
 Architecture" below.
 
-## Current Phase: architecture consolidated — the gate is one live speaker+mic + Hume run
+## Current Phase: ONE branch (`main`), voice path hardened — the gate is one live speaker+mic + Hume run
 
 A Hume EVI voice interface exists (see "Hume Voice Integration"). Typed
 input (`python executor.py`) is fully working. The original prototype goal
 — Claude Code reliably executing real actions from a plain instruction —
 is done and sits under a working cognitive layer with universal memory.
+
+**As of 2026-09-03 there is ONE canonical branch, `main`.** All prior feature
+branches (`avatar-animation`, `voicefix`, `session-integrity`,
+`integrated-eliana`, `evaluator-upgrade`) were fast-forward-merged into `main`
+and deleted; the `avatar-baseline-v0` + `avatar-cp1..cp4` tags are kept for
+rollback. Normal launch is `git switch main && python executor.py --ui`. Do NOT
+recreate feature branches; work on `main`.
+
+**As of 2026-09-03 the browser voice path had three checkpoints** (all on `main`,
+no cognition/evaluator/avatar/prompt/memory-schema change):
+1. **Transcript-stability endpointing** (`81b5763`) — browser Web-Speech
+   submission is driven by *transcript stability + ~1 s silence*, NEVER by
+   `SpeechRecognition.onend` / `isFinal`. Fixes "recognized speech shows as a
+   pending preview and never commits".
+2. **Self-echo + output ownership + restart backoff** (`05a45db`) — Eliana no
+   longer hears her own TTS/EVI output as a user turn; exactly one voice-output
+   provider per turn (`voiceOutputMode()`); a mic that can't start backs off
+   instead of spinning. See the two 2026-09-03 "Done" entries and
+   "Hume Voice Integration § Browser voice path (2026-09-03)".
+   **Still needs the user's hardware + a public tunnel:** the §11 physical
+   speaker+mic acceptance and the "5 consecutive Hume-spoken turns" proof.
 
 **As of 2026-08-28** the voice path was re-architected for latency (was
 ~10-15 s to first audio). **As of 2026-08-30** the turn-taking /
@@ -68,15 +89,90 @@ unchanged `AvatarController` → `pose` contract. See "V-Model Web Interface".
 **As of 2026-09-02 (later that day)** a dedicated **avatar-animation phase**
 began — small, safe, reversible checkpoints that improve the *life / presence*
 of the existing flat portrait WITHOUT new art, a rig, or any backend/cognition/
-voice change. Work is isolated on branch **`avatar-animation`**; the pre-work
-repo state is the permanent tag **`avatar-baseline-v0`**. Track A (flat-portrait
-motion polish — `ui/avatar.js` `AvatarController` + `ui/styles.css` only, whole-
-figure motion only) runs first; Track B (real facial animation) is deferred and
-starts with an art/rig-format decision, not code. Each good stage is its own
-commit + `avatar-cpN` tag. `ImagePortraitRenderer` is preserved as the default +
-crash fallback and must never be deleted. See "Avatar Animation Phase" below.
+voice change. Track A (A1–A4) is **DONE and merged to `main`** (`ui/avatar.js`
+`AvatarController` + `ui/styles.css` only, whole-figure motion only); the pre-work
+repo state is the permanent tag **`avatar-baseline-v0`**, each stage tagged
+`avatar-cp1..cp4`. Track B (real facial animation) is deferred and starts with an
+art/rig-format decision, not code. `ImagePortraitRenderer` is preserved as the
+default + crash fallback and must never be deleted. Do NOT continue avatar work
+(A5 / Track B) until asked. See "Avatar Animation Phase" below.
 
 ## Current Work / Status
+
+### Done — CHECKPOINT 2A: top-bar layout fix so Session & Data is reachable (2026-09-03)
+
+**`ui/index.html` + `ui/styles.css` + a 2-line `ui/app.js` tweak. NO backend /
+cognition / evaluator / affect / voice / avatar / prompt change. On `main`.**
+
+The audit (CHECKPOINT 1) found the Session & Data menu — and the settings gear,
+and the top-bar mic / TTS toggles — were *rendered but horizontally clipped*:
+`.top-bar` was a single non-wrapping flex row whose content (`Mode` + `Status` +
+waveform + `.tb-right` = model pill + voice pill + 4 × 32 px icons ≈ 700 px)
+overflowed the ~490 px centre column, and `.col-center` is `overflow:hidden`, so
+the rightmost icons (incl. `#session-toggle`) landed 80–160 px outside the
+visible box and were unclickable. Backend / endpoints / DOM / handlers / the menu
+itself were all correct — only the trigger was unreachable.
+
+Fix (presentation only):
+- `.top-bar` is now `flex-wrap:wrap` with a row-gap; `.tb-right` is
+  `flex-wrap:wrap; justify-content:flex-end` — the control cluster drops to its
+  own right-aligned second row when the bar is narrow, and its own children wrap
+  only as a last resort. Nothing is ever clipped or hidden.
+- `.tb-wave` became a flexible spacer (`flex:1 1 80px; min-width:0`) — it grows to
+  push the controls right on a wide bar and is the first thing to collapse when
+  space is tight; it can never force a control offscreen.
+- `.tb-group` values may compress (`flex:0 1 auto`, ellipsis) before the bar
+  wraps. Pills get `min-width:0; max-width:220px` + ellipsis on the inner text;
+  `#model-pill` gets a full-text `title` (set in `app.js applyState`).
+- `#settings-pop` / `#session-pop` moved *inside* `<header class="top-bar">` (its
+  positioned box) and re-anchored `top:calc(100% - 4px); right:22px` so they sit
+  just under the bar whether it is one row or two. All handler / outside-click
+  logic is unchanged (ID lookups, `.contains`).
+- Session/Data **wording** clarified (backend APIs + `data-act` values
+  unchanged): "New Session" → **"End Session & Start New"** (the consolidation
+  boundary), "Clear Current Session" → **"Wipe Current Session"** with the hint
+  "discard this session without learning from it — no consolidation, no capsule";
+  Clear Memories / Clear All hints made accurate to the real wipe scope. The
+  `clear` confirm dialog now states it does not consolidate.
+
+`rotate_session` / `clear_session` / `wipe_data` / `eliana_memory.wipe` /
+`eliana_consolidation` are **untouched** — the audit already verified their
+semantics and `test_session_integrity.py` covers them. No new memory store, no
+"personality fragment" store (the abstraction already lives in
+`user_model` / `relationship` / `self_model` / `memories`). Stale orphaned
+`eliana_memory/user_model.jsonl.tmp` (interrupted atomic write, never read by any
+recovery path — `_read_jsonl` only reads the real file, `wipe()` already tidies
+stray `.tmp`s) removed manually.
+
+Verified: `node -c` all UI JS; `test_ui` / `test_session_integrity` /
+`test_consolidation` / `test_canonical_history` / `test_deterministic` all pass;
+live Chrome at 1536 / 1366 / ~1200 px centre-column widths — Session & Data,
+settings, mic, TTS all on-screen and clickable (`getBoundingClientRect` inside
+`.col-center` bounds), menu opens on click with all four actions, no horizontal
+page overflow; End Session & Start New and Wipe Current Session exercised live
+from the visible menu.
+
+### Done — branch consolidation: everything on `main` (2026-09-03)
+
+**No code change — a git integration.** The project was spread across parallel
+feature branches; it is now ONE canonical runnable branch.
+
+- Topology found: `evaluator-upgrade` was a strict linear descendant of
+  `integrated-eliana` → which was a strict descendant of `session-integrity`
+  (← `voicefix` ← `main`) merged with `avatar-animation` (A1–A4). `main`
+  (`fc47f1f`) was an ancestor of all of it.
+- Integration = **`git merge --ff-only`** `main` → `evaluator-upgrade`
+  (`fc47f1f..25041f4`, 21 files, +3202/−279). ZERO conflicts, zero cherry-picks,
+  nothing stranded (`git rev-list --count main..<branch>` = 0 for every branch).
+- The 5 now-redundant local branches (`avatar-animation`, `voicefix`,
+  `session-integrity`, `integrated-eliana`, `evaluator-upgrade`) were **deleted**
+  (`git branch -d` — all merged). The 5 checkpoint tags
+  (`avatar-baseline-v0`, `avatar-cp1..cp4`) are **kept** — rollback preserved,
+  and every deleted branch's tip is still reachable from `main`.
+- `main` is ahead of `origin/main` (not pushed — the user's call).
+- **Invariant going forward:** `main` = the newest complete Eliana. Do NOT create
+  feature branches; commit to `main`. The two 2026-09-03 voice checkpoints below
+  (`81b5763`, `05a45db`) are already on `main`.
 
 ### Done — voice stability checkpoint: self-echo, output ownership, restart backoff (2026-09-03)
 
@@ -2887,25 +2983,34 @@ is filtered by `stripBootstrap` + `_BOOTSTRAP_RE` and never renders as a user
 turn; transcript revisions / premature‑endpoint fragments fold into one
 `CanonicalTurn`; `user_interruption` + "Eliana stop" honoured.
 
-**Fallback: browser Web Speech** (`SpeechRecognition` + `speechSynthesis`) —
-used when Hume isn't configured/available. Contract:
-- recognition is `continuous = false` — **one utterance per mic activation, no
-  restart loop**. The single completion path (`recog.onend` → `finishListening`,
-  or manual `stopListening`) + a `submitted` guard ⇒ `sendTurn(text,"voice")`
-  fires **exactly once** ⇒ exactly one canonical USER turn.
+**Fallback: browser Web Speech** (`SpeechRecognition` + `speechSynthesis`,
+`ui/mic-session.js` + `ui/app.js`) — used when Hume isn't configured/available or
+after a live Hume session drops. Contract (rewritten 2026-09-03 — see
+"Hume Voice Integration § Browser voice path — the durable design" for the full
+statement; older passes above describe the superseded `onend`-gated design):
+- **endpointing = transcript stability + ~1 s silence, NEVER `onend` / `isFinal`.**
+  `continuous = false` recognition auto-restarts; the silence timer is armed on a
+  meaningful candidate CHANGE and is NOT reset by an identical partial or by an
+  engine restart. On silence → finalize + `sendTurn(.,"voice")` exactly once
+  (`gen` + `submittedInActivation` guards) ⇒ exactly one canonical USER turn.
+  A mid-sentence pause / a restart that re-hears words is folded in
+  (`promoteInterim` / `mergeText`), never split or duplicated.
+- **`micWanted` is user-owned.** WS/server state, `onend`, TTS-end must not flip
+  it. A mic that can't start (permission denied / no device) backs off
+  (`micStalled`), it does NOT restart-spin.
+- **self-echo** — `sanitizeVoiceText` = `ElianaVoiceText.voiceClean`
+  (`bootstrap → prosody → self-echo`); a fragment that echoes Eliana's just-spoken
+  reply while she is speaking (+ a ~1.6 s tail) is dropped before the buffer /
+  `sendTurn`. `run_chat_turn` has a server backstop.
+- **output owner** — `speakReply()` (browser `speechSynthesis`) runs ONLY when
+  `voiceOutputMode() === "browser_tts"` (no live Hume). It registers the reply
+  text for the self-echo guard, and ALWAYS resolves the `speaking → listening/idle`
+  phase after a bounded cap. POSTs `POST /api/voice/state {mic_on,tts_on,phase}`.
 - interim transcript shows near the input (`/api/voice/partial`), never enters
-  canonical history.
-- the browser client OWNS the `speaking → listening/idle` transition (only it
-  knows when TTS audio ends). `speakReply()` ALWAYS resolves the phase after a
-  bounded cap even if the speech engine drops events or has no installed voices,
-  and POSTs `POST /api/voice/state {mic_on,tts_on,phase}` so the backend +
-  other WS clients agree. `run_chat_turn`'s `finally` leaves a streamed voice
-  turn at `speaking` (not `idle`) for the client to resolve.
-- text input is never disabled by voice; only concurrent `/api/chat` is
-  serialised (same as text↔text).
+  canonical history; text input is never disabled by voice; concurrent
+  `/api/chat` is serialised (`sending` guard).
 - mouth openness = an amplitude envelope on `speechSynthesis` boundaries;
-  blink / head / emotion animation are independent; `setAudioLevel()` is the
-  seam for a real viseme feed.
+  `setAudioLevel()` is the seam for a real viseme feed.
 
 ### Inspector tabs: STATE / CONTEXT / PROMPT / EVALUATOR / RUNTIME
 `eliana_ui` enables `_eliana_lab_recorder` for the UI process (pass-through,
@@ -3758,6 +3863,98 @@ ack then the result (task/thinking). A single `asyncio.Lock` on
 `ElianaState` serializes cognitive turns; `ElianaState.pending_post_turn`
 carries the off-path evaluator task the next turn's barrier awaits.
 
+### Browser voice path — the durable design (2026-09-03)
+
+**There are TWO browser voice engines and they are mutually exclusive per page
+load** (`ui/app.js` `voiceEngine`, resolved once by `initVoiceEngine()` from
+`GET /api/voice/backend` + `ElianaHumeVoice.supported`):
+
+| | `hume_evi_browser` (preferred) | `browser_webspeech` (fallback) |
+|---|---|---|
+| STT | **Hume EVI server** (mic PCM → `wss://api.hume.ai`) | browser `SpeechRecognition` |
+| turn / VAD / endpointing | Hume | our transcript-stability timer (below) |
+| who calls the CLM | **Hume's servers** call the *configured* public CLM URL (dashboard `HUME_CONFIG_ID`) → in-process `/hume/chat/completions` | `ui/app.js` `sendTurn()` → in-process `POST /api/chat` |
+| TTS / output | **Hume** streams `audio_output` frames → `ui/hume-voice.js` gapless playback | browser `speechSynthesis` in `speakReply()` |
+| file | `ui/hume-voice.js` | `ui/mic-session.js` + `ui/app.js` |
+
+A Hume drop (`onError` / `onClose` code ≠ 1000) flips `voiceEngine` to
+`browser_webspeech` and sets `humeFellBack` — from then on the fallback engine
+handles turns. The flip is **visible** (pill `voice · browser (Hume dropped)`,
+`#voice-note`), never masked behind working fallback speech.
+
+**Transcript-stability endpointing (`ui/mic-session.js`, browser_webspeech path).**
+Submission is driven by *transcript stability + ~1 s silence*, NEVER by
+`SpeechRecognition.onend` / `isFinal`:
+- every SR result updates `candidate = mergeText(buffer, interim)`; when the
+  NORMALIZED candidate actually CHANGES, a `graceMs` (~1 s) silence timer is
+  (re)armed. The SAME normalized candidate again → timer untouched (identical
+  partial spam can't hold a turn open). A recognition restart / `onend` →
+  timer untouched (an engine cycle is not new speech).
+- timer fires with a non-empty candidate → finalize + `sendTurn(.,"voice")`
+  **exactly once**. Interim is promoted to final even without an `isFinal`
+  (`promoteInterim` on `onend`; `mergeText` de-dups a restart that re-hears
+  words). `utteranceGenerationId` (`gen`) voids a stale timer;
+  `submittedInActivation` absorbs trailing echo finals; a fresh
+  `recognitionStarted` after a completed submit clears the guard.
+- three separate state concepts — `micWanted` (user intent, ONLY an explicit
+  user action changes it), `recognizing`, `ttsSpeaking`. `applyState` /
+  WS / `onend` / TTS-end must NEVER flip `micWanted`.
+- **restart backoff**: 4 "hollow" starts (end/error, no result, < 400 ms) in a
+  row → 5 s cooldown; a hard `not-allowed` / `service-not-allowed` /
+  `audio-capture` → 30 s cooldown; `snap().micStalled` + a `#voice-note`
+  warning; an explicit `enableMic()` clears it; a real result resets it.
+
+**Self-echo suppression — Eliana never hears herself.** On speakers the mic
+re-hears her TTS/EVI output and it gets transcribed as USER speech.
+- **`eliana_voice._strip_self_echo` (server, AUTHORITATIVE for Hume mode).**
+  Hume's servers call the CLM directly with THEIR transcript, so a browser-only
+  filter can't stop it. In `_extract_user_turn`, if the newest `user` message
+  echoes the `assistant` message IMMEDIATELY before it (positional gap ≤ 2 —
+  Hume resends full history each call, so a deliberate later repeat has turns in
+  between and is KEPT), `chat_completions` suppresses the turn like a repeat
+  bootstrap: empty SSE, no `TurnContext`, no observer, no cognition, no canonical
+  commit. `[CLM SELF-ECHO] … -> ''` / `SELF-ECHO suppressed` in the log.
+  `self_echo_from_texts(assistant, user)` is the core test: token-sequence
+  overlap (`_echo_norm` drops apostrophes like STT does; `_tok_eq` tolerates
+  1-char typos), NEVER byte-equality. Pure echo → `""` (suppress); echo + real
+  continuation → only the novel remainder.
+- **`ElianaVoiceText.stripSelfEcho` (browser, `ui/hume-voice.js`, shared with
+  `ui/app.js`).** A SHORT-LIVED, TEMPORAL reference: `registerAssistantSpeech(text)`
+  when her audio starts (Hume `assistant_message` / browser `speakReply`),
+  `endAssistantSpeech()` when it ends. `stripSelfEcho` only matches while an
+  entry is active — audio playing OR within `tailMs` (~1.6 s) after — so a
+  deliberate repeat AFTER the window is real speech. Wired into the Hume
+  `user_message` handler (keeps the "You: …" hint clean) and the
+  `browser_webspeech` `sanitizeVoiceText` chain (keeps echo out of the buffer /
+  `sendTurn` / `/api/chat`). `eliana_ui.run_chat_turn` runs the same
+  `self_echo_from_texts` check vs. the last canonical assistant turn for the
+  `/api/chat` fallback path.
+- **The ordered pipeline** (`ElianaVoiceText.voiceClean`, both engines):
+  `raw → stripBootstrap → stripProsody → stripSelfEcho → novel user speech`.
+  `""` at any stage ⇒ drop it entirely. `eliana_voice._extract_user_turn`
+  mirrors the same order server-side.
+- Genuine BARGE-IN (materially different words) has `leadLen == 0` → passed
+  through; Hume's own `user_interruption` handling is untouched.
+
+**Output ownership — exactly one provider speaks a turn.**
+`voiceOutputMode()` (`ui/app.js`) = `"hume"` (a live Hume EVI session is
+running — it speaks via `audio_output`) | `"browser_tts"` (`ttsWanted`, no live
+Hume) | `"off"`. `speakReply()` **no-ops unless the owner is `"browser_tts"`** —
+browser `speechSynthesis` can never double-speak a turn Hume owns. `startHume()`
+calls `micSession.disableMic()`. `ui/hume-voice.js` tags each `audio_output`
+chunk with `_outputGen` (bumped on every new `user_message` / `user_interruption`)
+and drops stale-gen chunks (re-checked after the async decode) — a late chunk
+can't play over or after a newer turn; no delayed duplicate rendition.
+
+**Known open (needs the user's hardware + a public tunnel):** the whole browser
+Hume path has NEVER been run end-to-end. Section 11 physical acceptance
+(speakers + mic), the "5 consecutive Hume-spoken turns through Hume itself"
+proof, real barge-in over speakers, and the acoustic self-echo loop all need a
+live run. Most likely cause of "Hume connects (STT works) but never speaks": the
+dashboard config `HUME_CONFIG_ID`'s Custom-LM URL pointing at a stale/absent
+public tunnel to `/hume/chat/completions` (operator step — see "One-time Hume
+dashboard setup" + "Environment variables" below).
+
 ### Launching voice mode
 ```text
 python executor.py               # typed CLI, no Hume
@@ -3801,8 +3998,22 @@ diagnostics: `?vdebug` in the UI URL (browser console) + `HUME_CLM_DEBUG=1`
 - `ELIANA_UI_HUME_CLM_PORT` — optional; when set, `--ui` also mounts a companion
   CLM server at that port (root `/chat/completions`) on the shared Session for
   the browser Hume path. Clear with `Remove-Item Env:ELIANA_UI_HUME_CLM_PORT`.
-- `HUME_CLM_DEBUG` — default `1`; stdout `[CLM SHAPE]` / `[CLM TRANSCRIPT]`
-  diagnostics for the incoming Hume payload + extracted transcript.
+- `HUME_CLM_DEBUG` — default `1`; stdout `[CLM SHAPE]` / `[CLM TRANSCRIPT]` /
+  `[CLM SELF-ECHO]` diagnostics for the incoming Hume payload + extracted
+  transcript + self-echo suppression.
+
+**Config audit (2026-09-03):** `HUME_API_KEY` (48 ch), `HUME_SECRET_KEY` (64 ch),
+`HUME_CONFIG_ID` (`d0d3220b…3472fe5e`, valid 36-ch UUID) are all set and clean —
+`python-dotenv` strips the stray space in `HUME_API_KEY =` and the CRLF line
+endings, so `os.getenv()` returns clean values. `HUME_CLM_SHARED_SECRET` is
+present-but-empty (fine — no CLM auth). **There is NO tunnel / public-URL env
+var** — the public CLM URL that Hume's servers call lives ONLY inside the Hume
+dashboard config selected by `HUME_CONFIG_ID`, and cannot be inspected or
+validated from code. If the browser Hume path connects (STT works) but Eliana's
+audio never comes back, that config's Custom-LM URL is the first suspect (stale
+tunnel). The token endpoint `POST /api/voice/hume/token` (needs `HUME_API_KEY`
++ `HUME_SECRET_KEY`) mints the OAuth2 access token the browser client needs and
+is verified working offline.
 
 ### Local CLM endpoint
 ```text
@@ -3933,6 +4144,15 @@ lacks the word, it is a Hume ASR issue; if `hume_raw` has it and a later stage
 does not, that is our bug.
 
 ### Acoustic Echo Cancellation (`eliana_aec.py`)
+
+> **Scope:** `eliana_aec.py` is the **CLI `--voice` path** self-echo fix (audio
+> domain, WebRTC AEC3 between the SDK mic and Hume). The **browser voice path**
+> (`--ui`) has a SEPARATE, text-domain self-echo guard — Hume's own server-side
+> STT does the transcription there and there is no local mic stream to filter, so
+> `eliana_voice._strip_self_echo` (CLM, authoritative) + `ElianaVoiceText.
+> stripSelfEcho` (browser, temporal) drop the echoed *transcript* instead. See
+> "Browser voice path — the durable design (2026-09-03)" above. The two are
+> independent; neither replaces the other.
 
 On speakers (not headphones) the mic re-captures Eliana's TTS and Hume
 reads it as user speech (false interruptions). `run_voice_mode` routes the
