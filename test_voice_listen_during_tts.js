@@ -38,7 +38,7 @@ function harness(keepListeningDuringTts) {
   const clock = makeClock();
   const log = { starts: 0, stops: 0, submits: [] };
   const s = createMicSession({
-    graceMs: 1000, keepListeningDuringTts,
+    graceMs: 1000, keepListeningDuringTts, ttsResumeMs: 550,
     setTimer: clock.setTimer, clearTimer: clock.clearTimer, now: clock.now,
     startRecognition: () => { log.starts++; },
     stopRecognition: () => { log.stops++; },
@@ -47,26 +47,31 @@ function harness(keepListeningDuringTts) {
   return { s, clock, log };
 }
 
-// ═══════ default (false) — original behaviour preserved ═══════
+// ═══════ default (false) — strict 05a45db behaviour preserved ═══════
 {
   const { s, clock, log } = harness(false);
   s.enableMic(); s.recognitionStarted();
-  check("default: listenDuringTts is false", s.snapshot && s._internals().listenDuringTts === false);
+  check("default: listenDuringTts is false", s._internals().listenDuringTts === false);
   s.ttsStarted();
   check("default: TTS start STOPS the live recognition", log.stops === 1 && s.recognizing === false);
-  clock.advance(100);
-  check("default: recognition does NOT restart while Eliana speaks", log.starts === 1);
+  clock.advance(2000);
+  check("default: recognition NEVER restarts while Eliana speaks", log.starts === 1);
   s.ttsEnded();
-  check("default: recognition resumes after TTS (mic still wanted)", log.starts === 2);
+  check("default: recognition resumes only after TTS (mic still wanted)", log.starts === 2);
 }
 
-// ═══════ keepListeningDuringTts:true — barge-in enabled ═══════
+// ═══════ keepListeningDuringTts:true — clean handoff, then barge-in window ═══════
 {
   const { s, clock, log } = harness(true);
   s.enableMic(); s.recognitionStarted();
-  const starts0 = log.starts;
   s.ttsStarted();
-  check("eleven: TTS start does NOT stop recognition", log.stops === 0 && s.recognizing === true);
+  check("eleven: TTS start STILL stops recognition immediately (clean handoff, skip loud echo)",
+        log.stops === 1 && s.recognizing === false);
+  clock.advance(300);
+  check("eleven: recognition does NOT resume in the first ~300ms", log.starts === 1);
+  clock.advance(400);   // past ttsResumeMs=550
+  check("eleven: recognition QUIETLY resumes ~550ms in (barge-in window)", log.starts === 2);
+  s.recognitionStarted();
   // a genuine barge-in: materially different speech finalizes while she's speaking
   s.recognitionResult("", "actually wait, change the topic");
   clock.advance(1000);
@@ -74,6 +79,19 @@ function harness(keepListeningDuringTts) {
         log.submits.length === 1 && log.submits[0] === "actually wait, change the topic", log.submits);
   s.ttsEnded();
   check("eleven: ttsEnded still clears the speaking flag", s.ttsSpeaking === false);
+}
+
+// ═══════ ttsEnded before the resume timer fires — no stale restart ═══════
+{
+  const { s, clock, log } = harness(true);
+  s.enableMic(); s.recognitionStarted();
+  s.ttsStarted();
+  clock.advance(200);              // short reply — ends before ttsResumeMs
+  s.ttsEnded();
+  const startsAfterEnd = log.starts;
+  clock.advance(1000);             // the stale resume timer must NOT fire now
+  check("eleven: a resume timer scheduled before ttsEnded does not double-start",
+        log.starts === startsAfterEnd);
 }
 
 // ═══════ runtime toggle — provider switch flips it ═══════

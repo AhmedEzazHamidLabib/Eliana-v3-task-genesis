@@ -259,11 +259,34 @@
       this._noAudioWatch = 0;
       this._noAudioMs = 9000;
       this._sawAudioThisTurn = false;
+      // startup watchdog: if we don't reach `listening` within this window, the
+      // start attempt is declared failed at whatever `_stage` it reached (so it
+      // can never hang forever leaving `_starting` stuck true).
+      this._startWatch = 0;
+      this._startMs = 12000;
+      this._stage = "idle";
       this._diag = { connectedAt: 0, userMessages: 0, assistantMessages: 0,
-                     audioChunks: 0, playbackStarts: 0, degradedFired: false };
+                     audioChunks: 0, playbackStarts: 0, degradedFired: false, stage: "idle" };
     }
 
-    diagnostics() { return { ...this._diag, state: this.state, running: this.running }; }
+    diagnostics() { return { ...this._diag, stage: this._stage, state: this.state, running: this.running }; }
+
+    _mark(stage) {
+      this._stage = stage; this._diag.stage = stage;
+      try { if (VDEBUG) console.log("[hume-start]", stage); } catch (_) {}
+    }
+    _armStartWatch() {
+      this._clearStartWatch();
+      this._startWatch = setTimeout(() => {
+        this._startWatch = 0;
+        if (this._closing || this.running) return;
+        this._fail("Hume startup stalled at '" + this._stage + "' (no `listening` within "
+          + Math.round(this._startMs / 1000) + "s)");
+      }, this._startMs);
+    }
+    _clearStartWatch() {
+      if (this._startWatch) { clearTimeout(this._startWatch); this._startWatch = 0; }
+    }
 
     _diagLog(ev, extra) {
       this._diag[ev] = (this._diag[ev] || 0);
@@ -299,22 +322,21 @@
       this._starting = true;
       this.h = handlers || {};
       this._closing = false;
+      this._mark("start");
       this._setState("connecting");
-      let info;
-      try {
-        info = await fetch("/api/voice/hume/token", { method: "POST" }).then(r => r.json());
-        if (!info || !info.access_token) throw new Error(info && info.error || "no access token");
-      } catch (e) {
-        this._fail("token endpoint failed: " + (e.message || e));
-        return;
-      }
-      this.voiceName = info.voice_name || null;
+      this._armStartWatch();
 
-      // ── audio graph ──
       try {
+        // ── AudioContext FIRST, synchronously, on the caller's fresh user
+        // gesture. resume() is fire-and-forget: a suspended context still lets
+        // getUserMedia / the worklet / audio_input run; playback of audio_output
+        // is retried on the next gesture / the first frame. `await resume()` here
+        // used to HANG when the transient gesture expired during a slow token
+        // fetch — leaving `_starting` stuck true and Hume silently dead. ──
+        this._mark("audiocontext");
         const AC = global.AudioContext || global.webkitAudioContext;
         this.audioCtx = new AC();
-        if (this.audioCtx.state === "suspended") await this.audioCtx.resume();
+        this.audioCtx.resume().catch(() => {});
         this.playGain = this.audioCtx.createGain();
         this.analyser = this.audioCtx.createAnalyser();
         this.analyser.fftSize = 512;
@@ -322,70 +344,97 @@
         this.playGain.connect(this.analyser);
         this.analyser.connect(this.audioCtx.destination);
         this._playCursor = this.audioCtx.currentTime;
-      } catch (e) {
-        this._fail("audio context failed: " + (e.message || e));
-        return;
-      }
 
-      // ── mic ──
-      try {
-        this.micStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true, noiseSuppression: true,
-            autoGainControl: true, channelCount: 1,
-          },
-        });
-      } catch (e) {
-        this._fail("microphone permission denied: " + (e.message || e));
-        return;
-      }
+        // ── mic (also wants the fresh gesture) ──
+        this._mark("getusermedia");
+        try {
+          this.micStream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true,
+                     autoGainControl: true, channelCount: 1 },
+          });
+        } catch (e) {
+          this._fail("microphone " + (e && e.name === "NotAllowedError"
+            ? "permission denied — allow the mic for this site and try again"
+            : "unavailable: " + (e && e.message || e)));
+          return;
+        }
+        this._mark("mic_stream");
+        if (!this.micStream.getAudioTracks().some(t => t.readyState === "live" && t.enabled)) {
+          this._fail("microphone produced no live audio track");
+          return;
+        }
 
-      const sampleRate = this.audioCtx.sampleRate;   // sent to Hume as-is; no resample
-      try {
-        const blobUrl = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "application/javascript" }));
-        await this.audioCtx.audioWorklet.addModule(blobUrl);
-        URL.revokeObjectURL(blobUrl);
-        this.srcNode = this.audioCtx.createMediaStreamSource(this.micStream);
-        this.workletNode = new AudioWorkletNode(this.audioCtx, "eliana-mic", {
-          processorOptions: { frameSize: 2048 },
-        });
-        this.workletNode.port.onmessage = (ev) => this._onMicFrame(ev.data);
-        this.srcNode.connect(this.workletNode);
-        // worklet must be pulled by the graph; route to a muted gain so it runs
-        const sink = this.audioCtx.createGain();
-        sink.gain.value = 0;
-        this.workletNode.connect(sink);
-        sink.connect(this.audioCtx.destination);
-      } catch (e) {
-        this._fail("audio worklet failed: " + (e.message || e));
-        return;
-      }
+        // ── worklet mic pipeline ──
+        this._mark("worklet");
+        const sampleRate = this.audioCtx.sampleRate;
+        try {
+          const blobUrl = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "application/javascript" }));
+          await this.audioCtx.audioWorklet.addModule(blobUrl);
+          URL.revokeObjectURL(blobUrl);
+          this.srcNode = this.audioCtx.createMediaStreamSource(this.micStream);
+          this.workletNode = new AudioWorkletNode(this.audioCtx, "eliana-mic", {
+            processorOptions: { frameSize: 2048 },
+          });
+          this.workletNode.port.onmessage = (ev) => this._onMicFrame(ev.data);
+          this.srcNode.connect(this.workletNode);
+          const sink = this.audioCtx.createGain();
+          sink.gain.value = 0;
+          this.workletNode.connect(sink);
+          sink.connect(this.audioCtx.destination);
+        } catch (e) {
+          this._fail("audio worklet failed: " + (e && e.message || e));
+          return;
+        }
 
-      // stop() may have been called during the awaits above (token / mic /
-      // worklet) — don't then open a socket that nobody will close.
-      if (this._closing) { this._teardown(); return; }
+        if (this._closing) { this._teardown(); return; }
 
-      // ── EVI websocket ──
-      const url = EVI_URL + "?access_token=" + encodeURIComponent(info.access_token)
-        + (info.config_id ? "&config_id=" + encodeURIComponent(info.config_id) : "");
-      try {
-        this.ws = new WebSocket(url);
+        // ── access token (secret stays server-side) ──
+        this._mark("token");
+        let info;
+        try {
+          info = await fetch("/api/voice/hume/token", { method: "POST" }).then(r => r.json());
+          if (!info || !info.access_token) throw new Error(info && info.error || "no access token");
+        } catch (e) {
+          this._fail("Hume token endpoint failed: " + (e && e.message || e));
+          return;
+        }
+        this.voiceName = info.voice_name || null;
+        if (this._closing) { this._teardown(); return; }
+
+        // ── EVI websocket ──
+        this._mark("websocket");
+        const url = EVI_URL + "?access_token=" + encodeURIComponent(info.access_token)
+          + (info.config_id ? "&config_id=" + encodeURIComponent(info.config_id) : "");
+        try {
+          this.ws = new WebSocket(url);
+        } catch (e) {
+          this._fail("websocket construct failed: " + (e && e.message || e));
+          return;
+        }
+        this._wireSocket(info, Math.round(sampleRate));
       } catch (e) {
-        this._fail("websocket construct failed: " + (e.message || e));
-        return;
+        this._fail("Hume start failed at '" + this._stage + "': " + (e && e.message || e));
       }
+    }
+
+    _wireSocket(info, sampleRate) {
       this.ws.onopen = () => {
+        if (this._closing) { try { this.ws.close(); } catch (_) {} return; }
         this._starting = false;
+        this._mark("ws_open");
         // pin the wardrobe voice + declare the mic audio format
         this._send({
           type: "session_settings",
-          audio: { encoding: "linear16", sample_rate: Math.round(sampleRate), channels: 1 },
+          audio: { encoding: "linear16", sample_rate: sampleRate, channels: 1 },
           ...(info.voice_id ? { voice_id: info.voice_id } : {}),
         });
+        this._mark("session_settings_sent");
         this.running = true;
         this.micOn = true;
         this._diag.connectedAt = Date.now();
         this._diagLog("ws_connected");
+        this._clearStartWatch();
+        this._mark("listening");
         this._setState("listening");
         this._startLevelLoop();
         try { navigator.sendBeacon &&
@@ -394,10 +443,19 @@
               { type: "application/json" })); } catch (_) {}
       };
       this.ws.onmessage = (ev) => this._onEviMessage(ev);
-      this.ws.onerror = () => { if (!this._closing) this.h.onError && this.h.onError("Hume websocket error"); };
+      this.ws.onerror = () => {
+        if (this._closing) return;
+        // a ws error before `listening` is a start failure; after, a drop.
+        if (!this.running) this._fail("Hume websocket error before the session opened");
+        else this.h.onError && this.h.onError("Hume websocket error");
+      };
       this.ws.onclose = (ev) => {
         if (this._closing) return;
-        // unexpected close — surface + fall back
+        if (!this.running) {
+          this._fail("Hume websocket closed before opening"
+            + (ev && ev.code ? " (code " + ev.code + ")" : ""));
+          return;
+        }
         this._teardown();
         this.h.onClose && this.h.onClose(ev && ev.code, ev && ev.reason);
       };
@@ -608,6 +666,7 @@
       this._starting = false;
       this.micOn = false;
       this._clearNoAudioWatch();
+      this._clearStartWatch();
       cancelAnimationFrame(this._levelRaf); this._levelRaf = 0;
       this.h.onLevel && this.h.onLevel(0);
       if (this.ws) {
@@ -621,7 +680,7 @@
       if (this.micStream) { this.micStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} }); this.micStream = null; }
       if (this.audioCtx) { try { this.audioCtx.close(); } catch (_) {} this.audioCtx = null; }
       this.analyser = null; this.playGain = null; this._liveSources.clear();
-      if (this.state !== "error") this.state = "idle";
+      if (this.state !== "error") { this.state = "idle"; this._stage = "idle"; this._diag.stage = "idle"; }
     }
   }
 

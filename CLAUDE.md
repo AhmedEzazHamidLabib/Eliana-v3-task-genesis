@@ -99,6 +99,98 @@ default + crash fallback and must never be deleted. Do NOT continue avatar work
 
 ## Current Work / Status
 
+### Done — CHECKPOINT 2B.1: real-hardware voice stabilization — mic intent, Hume startup, ElevenLabs streaming (2026-09-03)
+
+**`ui/*` + `eliana_tts.py`. NO backend cognition / evaluator / affect /
+SOUL_PROTOCOL / avatar-renderer change; session consolidation + Personality
+Profile + 2A Session & Data all preserved. On `main`.**
+
+**1. Global microphone intent (`ui/voice-intent.js`, new UMD module).** ONE
+authoritative `micWantedByUser` — independent of provider/engine. `createVoiceIntent`
+holds it; `set` / `toggle` / `onProviderChange({engineChanged})`. A provider
+switch preserves the intent: ElevenLabs+mic-ON → switch Hume → **Hume
+auto-starts** (no second mic click); Hume+mic-ON → switch ElevenLabs → **browser
+SR auto-resumes**; mic OFF + any switch → **nothing starts**. off↔elevenlabs
+(both browser SR) is a no-op — a running recognition keeps going. Both mic
+controls (`#mic-btn`, `#mic-toggle`) toggle the one intent; press-hold on
+`#mic-btn` = hold-to-talk, release submits and stays armed. `inputState()`
+(`off | starting | listening | error`) is distinct from the output provider and
+from `assistantSpeaking`; the pill reads `Hume · listening` / `Hume · starting`
+/ `Hume · error` / `ElevenLabs · listening` when the mic is engaged.
+`test_mic_intent.js` (8 checks).
+
+**2. Hume startup — root cause fixed (`ui/hume-voice.js`).** `start()` used
+`await this.audioCtx.resume()` AFTER `await fetch(token)` — when the transient
+user gesture expired during a slow token fetch, `resume()` **never resolved**,
+`start()` hung, `_starting` stayed stuck true, and every later `start()` was a
+silent no-op (**"Hume mic does not properly start", no error shown**). Fix:
+`start()` reordered — **AudioContext created synchronously first** (non-blocking
+`resume().catch()`), then `getUserMedia`, worklet, token, websocket — all on the
+caller's fresh gesture. A stage tracker (`_mark`: `start → audiocontext →
+getusermedia → mic_stream → worklet → token → websocket → ws_open →
+session_settings_sent → listening`) + a **12 s `_startWatch`** that `_fail`s at
+whatever stage stalled (can never hang forever). `getUserMedia` errors are
+specific (`NotAllowedError` vs other). A ws error/close BEFORE `listening` is a
+start failure (not a drop). `ElianaHumeVoice.diagnostics()` exposes the stage +
+lifecycle counters. Live (automation browser, no mic permission): trace runs
+`start(2ms) → audiocontext(2ms) → getusermedia → fail` cleanly — the hang is
+gone; full teardown (ws / mic tracks / AudioContext all released); truthful
+`Hume · error`. **PHASE A still needs the user's hardware** (mic permission);
+only after `listening` + `user_message` is ngrok/Custom-LM the next suspect
+(`hume.clm_diagnostics.clm_requests_seen`).
+
+**3. ElevenLabs conversational streaming (`ui/tts-chunker.js` new + rewritten
+`elevenPlayer` in `ui/app.js`).** Was: wait for the WHOLE reply → one
+`/api/voice/tts` → decode the whole mp3 → one BufferSource (**~10-15 s to first
+audio**). Now: Terra's SSE deltas feed `createSpeechChunker` (breaks at a
+completed sentence, a strong clause boundary past ~90 chars, a ~220-char hard
+cap, or a forced flush — **never token-by-token**); each chunk fires its own
+`/api/voice/tts` (`turn_id = "<gen>.<idx>"`); chunks decode in parallel and play
+**ordered + gapless** on a `_playCursor` queue. Each spoken chunk registers
+against the self-echo guard as it starts. **One semantic assistant turn, one
+evaluator turn, one memory turn** — the chunks are transport only. `disposeEleven`
+/ provider switch / barge-in cancel every in-flight fetch + queued source +
+unsent text; a stale-gen chunk never plays. `eliana_tts.py` default model →
+`eleven_flash_v2_5` (~75 ms TTFB) + `optimize_streaming_latency=3`, both
+env-overridable. **Measured live (real ElevenLabs + real gpt-5.6-terra):
+first `/api/voice/tts` request 189 ms after the first text delta; first audio
+≈ 2.7 s from turn start (vs ≈ 15 s); first audio begins ≈ 3.9 s BEFORE full
+generation finishes.** `test_tts_chunker.js` (13 checks).
+
+**4. Browser input smoothness + barge-in (`ui/mic-session.js`, `ui/app.js`).**
+`keepListeningDuringTts` now: recognition STOPS the instant Eliana starts
+speaking (clean "her turn" handoff, skips the loud first-syllable echo) then
+**quietly resumes after `ttsResumeMs` ≈ 550 ms** for barge-in — the constant
+stop/start churn during playback that made 2B feel clunky is gone. `sendTurn`
+gained an `AbortController` + `cancelCurrentChat()`: a barge-in / rapid send
+**abandons the in-flight `/api/chat`** so the new turn starts immediately (2B's
+`sending` mutex silently dropped a barge-in turn while turn 1 was still
+generating). Live: mid-reply barge-in → audio + queue + in-flight TTS all
+cancelled, the new question reached Eliana, her next reply was again ElevenLabs,
+no stale audio resumed. **Known limitation:** on the `/api/chat` path the
+server's detachable pump still commits turn 1's full reply to canonical history
+even though the client abandoned it (it can land after the barge-in reply) —
+the `/api/chat` path has no `apply_force_interrupt` equivalent; deferred, it is
+cosmetic (the audio/turn behaviour is correct).
+
+**5. 81b5763 preserved** — the transcript-stability endpointing algorithm is
+untouched; only the TTS/provider lifecycle around it changed.
+`test_voicefix.js` / `.py` / `test_selfecho.js` all pass. **No hidden
+speechSynthesis fallback** — Hume/ElevenLabs failures stay explicit.
+
+**Tests** — NEW `test_tts_chunker.js`, `test_mic_intent.js`; updated
+`test_voice_listen_during_tts.js` for the resume-after-handoff behaviour.
+Regression: `test_voicefix.js/.py`, `test_selfecho.js`, `test_voice_providers.py`,
+`test_ui.py`, `test_session_integrity`, `test_consolidation`,
+`test_canonical_history`, `test_deterministic`, `test_clm_parse`, `test_affect`
+— all pass. Live Chrome (isolated temp memory): ElevenLabs streaming latency
+(above), barge-in, global mic intent (ElevenLabs→Hume auto-start, Hume→ElevenLabs
+auto-resume, mic-OFF+switch starts nothing), Hume startup trace, Off (0 TTS
+requests, text still replies), 2A Session & Data + Personality Profile intact,
+0 console errors. (The automation browser's window degenerated to 0×0 late in
+the run — the top-bar-clip re-check was not meaningful, but 2B.1 changed no
+layout CSS: only `.tb-icon.on.starting/.err` + `.bs-err` were added.)
+
 ### Done — CHECKPOINT 2B: explicit voice providers (Hume | ElevenLabs | Off) + Personality Profile (2026-09-03)
 
 **`ui/*` + `eliana_ui.py` + `eliana_memory.py` + NEW `eliana_tts.py`. NO

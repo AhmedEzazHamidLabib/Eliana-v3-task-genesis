@@ -44,11 +44,15 @@
     const graceMs = d.graceMs != null ? d.graceMs : 1000;
     const sanitize = d.sanitize || ((s) => s || "");
     const log = d.log || (() => {});
-    // When true, recognition KEEPS RUNNING while Eliana's TTS plays so the user
-    // can barge in. The self-echo guard (sanitize) drops pure echo; materially
-    // different speech finalizes as a normal turn. Default false preserves the
-    // original "never transcribe Eliana's own voice" behaviour (05a45db).
+    // When true, recognition briefly STOPS as Eliana starts speaking (clean
+    // "her turn" handoff + skip the loudest echo) then quietly RESUMES after
+    // `ttsResumeMs` so the user can barge in. The self-echo guard (sanitize)
+    // drops residual echo; materially different speech finalizes as a normal
+    // turn. Default false preserves the strict 05a45db "never transcribe
+    // Eliana's own voice" behaviour (recognition stays off for the whole reply).
     let listenDuringTts = !!d.keepListeningDuringTts;
+    const ttsResumeMs = d.ttsResumeMs != null ? d.ttsResumeMs : 550;
+    let ttsResumeTimer = null;
 
     const S = { micWanted: false, recognizing: false, ttsSpeaking: false };
     let buffer = "";              // accumulated FINAL transcript for the OPEN turn
@@ -207,6 +211,7 @@
         buffer = ""; interim = ""; candidateNorm = ""; submittedTurn = false;
         hollowStarts = 0; cooldownUntil = 0;
         if (cooldownTimer != null) { clearTimer(cooldownTimer); cooldownTimer = null; }
+        if (ttsResumeTimer != null) { clearTimer(ttsResumeTimer); ttsResumeTimer = null; }
         stopRecog();
         log("disableMic");
         change();
@@ -286,8 +291,19 @@
       // ── TTS lifecycle ──────────────────────────────────────────────────
       ttsStarted() {
         S.ttsSpeaking = true;
-        if (!listenDuringTts && S.recognizing) stopRecog();  // don't transcribe Eliana's own voice
-        else if (listenDuringTts) maybeStart();              // keep listening for a barge-in
+        // Always stop recognition the instant Eliana starts speaking — a clean
+        // "her turn" handoff, and it skips the loudest first-syllable echo.
+        if (S.recognizing) stopRecog();
+        if (ttsResumeTimer != null) { clearTimer(ttsResumeTimer); ttsResumeTimer = null; }
+        if (listenDuringTts) {
+          // ...then quietly resume a short moment later so the user CAN barge in
+          // (the self-echo guard drops residual echo of what she's saying).
+          const g = gen;
+          ttsResumeTimer = setTimer(() => {
+            ttsResumeTimer = null;
+            if (g === gen && S.ttsSpeaking && S.micWanted) maybeStart();
+          }, ttsResumeMs);
+        }
         log("tts.started", { listenDuringTts });
         change();
       },
@@ -295,13 +311,17 @@
       // away from ElevenLabs (barge-in) vs Hume / Off.
       setListenDuringTts(b) {
         listenDuringTts = !!b;
-        if (b && S.ttsSpeaking && S.micWanted) maybeStart();
-        else if (!b && S.ttsSpeaking && S.recognizing) stopRecog();
+        if (b && S.ttsSpeaking && S.micWanted && !S.recognizing) maybeStart();
+        else if (!b) {
+          if (ttsResumeTimer != null) { clearTimer(ttsResumeTimer); ttsResumeTimer = null; }
+          if (S.ttsSpeaking && S.recognizing) stopRecog();
+        }
         log("tts.listenDuringTts", { listenDuringTts });
       },
       ttsEnded() {
         S.ttsSpeaking = false;
         submittedTurn = false;               // ready for the next spoken turn
+        if (ttsResumeTimer != null) { clearTimer(ttsResumeTimer); ttsResumeTimer = null; }
         log("tts.ended");
         maybeStart();                        // resume listening ONLY if micWanted
         change();
@@ -309,7 +329,8 @@
 
       // test / debug hook
       _internals: () => ({ buffer, interim, candidateNorm, silence, submittedTurn, submits, gen, activation, lastChangeAt,
-                           hollowStarts, cooldownUntil, cooldownTimer, gotResultThisActivation, listenDuringTts }),
+                           hollowStarts, cooldownUntil, cooldownTimer, gotResultThisActivation, listenDuringTts,
+                           ttsResumeTimer }),
     };
     return api;
   }

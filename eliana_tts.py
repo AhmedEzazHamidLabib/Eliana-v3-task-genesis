@@ -30,9 +30,13 @@ import os
 from typing import AsyncIterator
 
 _API_BASE = "https://api.elevenlabs.io/v1"
-_DEFAULT_MODEL = "eleven_turbo_v2_5"
+# eleven_flash_v2_5 is the lowest-latency conversational model (~75 ms to first
+# byte); eleven_turbo_v2_5 trades a little latency for quality; multilingual_v2
+# is the highest quality / highest latency. Override with ELEVEN_LABS_MODEL.
+_DEFAULT_MODEL = "eleven_flash_v2_5"
 _DEFAULT_OUTPUT_FORMAT = "mp3_44100_128"
-_MAX_TEXT_CHARS = 5000            # a single conversational reply; guard runaway input
+_DEFAULT_LATENCY_OPT = "3"        # optimize_streaming_latency 0..4 (3 = balanced)
+_MAX_TEXT_CHARS = 5000            # one conversational chunk/reply; guard runaway input
 
 
 def _api_key() -> str:
@@ -51,6 +55,10 @@ def output_format() -> str:
     return (os.getenv("ELEVEN_LABS_OUTPUT_FORMAT") or _DEFAULT_OUTPUT_FORMAT).strip()
 
 
+def latency_opt() -> str:
+    return (os.getenv("ELEVEN_LABS_LATENCY_OPT") or _DEFAULT_LATENCY_OPT).strip()
+
+
 def configured() -> bool:
     return bool(_api_key() and _voice_id())
 
@@ -64,6 +72,7 @@ def status() -> dict:
         "have_voice_id": bool(_voice_id()),
         "model": model_id(),
         "output_format": output_format(),
+        "latency_opt": latency_opt(),
         "content_type": _content_type(),
         "reason": (
             "ElevenLabs TTS is wired: browser STT -> /api/chat -> Eliana -> "
@@ -114,6 +123,9 @@ async def synthesize_stream(text: str, *, voice_settings: dict | None = None,
 
     url = f"{_API_BASE}/text-to-speech/{vid}/stream"
     params = {"output_format": output_format()}
+    lo = latency_opt()
+    if lo and lo not in ("0", ""):
+        params["optimize_streaming_latency"] = lo
     body = {
         "text": text,
         "model_id": model_id(),

@@ -244,6 +244,8 @@ button,textarea,input{font-family:inherit;color:inherit}
 }
 .tb-icon:hover{border-color:var(--gold-dim);color:var(--text-dim)}
 .tb-icon.on{color:var(--gold-bright);border-color:var(--gold-dim);background:var(--gold-ghost)}
+.tb-icon.on.starting{border-color:var(--warn);color:var(--warn);animation:pulse 1.3s ease-in-out infinite}
+.tb-icon.on.err{border-color:var(--user-red);color:var(--user-red)}
 
 .settings-pop{
   /* anchored to the bottom edge of .top-bar (its positioned parent) so it stays
@@ -369,6 +371,7 @@ button,textarea,input{font-family:inherit;color:inherit}
 .bs-item b{font-size:10px;font-weight:400;letter-spacing:.05em;text-transform:uppercase;transition:color .3s}
 .bs-on{color:var(--gold)}
 .bs-off{color:var(--text-faint)}
+.bs-err{color:var(--user-red)}
 .bs-hint{display:none}
 
 /* ───────────────────────── RIGHT · panels ───────────────────────── */
