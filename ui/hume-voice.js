@@ -128,6 +128,12 @@
   }
   const cleanTranscript = (raw) => stripProsody(stripBootstrap(raw));
 
+  // Shared with ui/app.js (browser Web Speech path) so BOTH voice engines strip
+  // synthetic greeting-control text + trailing prosody annotations identically,
+  // before anything reaches a preview / the utterance buffer / sendTurn / a
+  // canonical USER commit. hume-voice.js loads before app.js (see index.html).
+  global.ElianaVoiceText = { cleanTranscript, stripBootstrap, stripProsody };
+
   class HumeVoice {
     constructor() {
       this.supported = supported;

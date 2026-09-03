@@ -2,7 +2,7 @@
  *
  * Loaded before ui/app.js (which wires it to the DOM + SpeechRecognition), and
  * require()-able in Node for test_voicefix.js (it has NO DOM dependency and its
- * timers are injectable).
+ * timers + clock are injectable).
  *
  * THREE explicitly separate concepts (bug #3 — "mic OFF must stay OFF"):
  *   micWanted    — the USER wants the mic armed. ONLY an explicit user action
@@ -12,11 +12,26 @@
  *   recognizing  — a SpeechRecognition session is running right now.
  *   ttsSpeaking  — Eliana's TTS audio is currently playing.
  *
- * Deterministic endpointing (bug #2 — "a short pause submits an unfinished
- * sentence"): SpeechRecognition.onend is NOT a semantic end-of-turn. Final
- * fragments accumulate in `buffer`; on `onend` we wait out `graceMs` of silence,
- * restarting recognition so resumed speech is appended to the SAME buffer. Only
- * if the silence persists is the turn submitted — exactly once (bug #7).
+ * ENDPOINTING = TRANSCRIPT STABILITY + SILENCE, never recognition lifecycle.
+ * `SpeechRecognition.onend` / `isFinal` / an engine restart are NOT semantic
+ * end-of-turn signals and MUST NOT drive submission — Chrome frequently keeps a
+ * `continuous:false` session alive delivering only INTERIM results and never
+ * fires `onend` (or fires it with no final), which is exactly the "pending
+ * transcript hangs forever" bug. Instead:
+ *
+ *   - every SpeechRecognition result updates the candidate = buffer + interim;
+ *   - whenever the NORMALIZED candidate actually CHANGES, we (re)start a
+ *     ~graceMs silence timer and remember the change time;
+ *   - the SAME normalized candidate arriving again does NOT touch the timer
+ *     (so a stream of identical partial callbacks can't hold a turn open — #10);
+ *   - a recognition restart / `onend` does NOT touch the timer either;
+ *   - when the timer fires with a non-empty candidate, we finalize it and
+ *     submit exactly once (#7), promoting interim text to final even if the
+ *     browser never sent an `isFinal` for it;
+ *   - a genuine `isFinal` is used when it comes, but is never required.
+ *
+ * `utteranceGenerationId` (gen) voids a stale silence-timer callback after a
+ * submit / disable / new utterance so a late fire can't double-submit.
  */
 (function (root) {
   "use strict";
@@ -25,33 +40,111 @@
     const d = deps || {};
     const setTimer = d.setTimer || ((fn, ms) => setTimeout(fn, ms));
     const clearTimer = d.clearTimer || ((id) => clearTimeout(id));
+    const now = d.now || (() => Date.now());
     const graceMs = d.graceMs != null ? d.graceMs : 1000;
+    const sanitize = d.sanitize || ((s) => s || "");
+    const log = d.log || (() => {});
 
     const S = { micWanted: false, recognizing: false, ttsSpeaking: false };
-    let buffer = "";           // accumulated FINAL transcript for the OPEN turn
-    let interim = "";          // latest interim text (display only)
-    let grace = null;          // pending "silence persisted -> submit" timer
-    let submittedTurn = false; // the open turn already submitted (dup guard, #7)
-    let submits = 0;           // test / telemetry counter
+    let buffer = "";              // accumulated FINAL transcript for the OPEN turn
+    let interim = "";             // latest interim tail (promoted to final on silence)
+    let candidateNorm = "";       // normalized (buffer+interim) as of the last real CHANGE
+    let lastChangeAt = 0;         // timestamp of that change
+    let silence = null;           // pending "silence persisted -> finalize" timer
+    let submittedTurn = false;    // the open turn already submitted (dup guard, #7)
+    let submits = 0;              // test / telemetry counter
+    let gen = 0;                  // utteranceGenerationId — bumped to void stale timers
+    let activation = 0;           // SpeechRecognition activation counter
+    let submittedInActivation = -1;
 
-    const clearGrace = () => { if (grace != null) { clearTimer(grace); grace = null; } };
+    const norm = (s) =>
+      (s || "").toLowerCase().replace(/\s+/g, " ").replace(/[.,!?;:…]+$/g, "").trim();
+
+    // Join two transcript pieces, collapsing any overlap. When a
+    // `continuous:false` session ends mid-utterance and restarts, the new
+    // session frequently re-hears the last word(s) — a naive append would
+    // duplicate ("...the ocean the ocean and its depth"). Merge on the longest
+    // word-suffix of `a` that is a word-prefix of `b`.
+    function mergeText(a, b) {
+      a = (a || "").trim(); b = (b || "").trim();
+      if (!a) return b;
+      if (!b) return a;
+      const na = norm(a), nb = norm(b);
+      if (na === nb || na.endsWith(nb)) return a;      // b already contained at the tail
+      if (nb.startsWith(na)) return b;                 // b is a superset from the start
+      const wa = na.split(" "), wb = nb.split(" ");
+      const max = Math.min(wa.length, wb.length);
+      for (let k = max; k > 0; k--) {
+        if (wa.slice(-k).join(" ") === wb.slice(0, k).join(" ")) {
+          const tail = b.split(/\s+/).slice(k).join(" ");
+          return tail ? a + " " + tail : a;
+        }
+      }
+      return a + " " + b;
+    }
+
+    const candidate = () => mergeText(buffer, interim);
+
+    // A SpeechRecognition session that ends (continuous:false) discards any
+    // interim it never marked final. That interim IS real recognized speech, so
+    // fold it into the buffer before the engine cycles — otherwise a
+    // mid-sentence pause silently drops the first half of the utterance.
+    function promoteInterim(why) {
+      const it = interim.trim();
+      interim = "";
+      if (!it) return;
+      const merged = mergeText(buffer, it);
+      if (merged === buffer) return;                   // nothing new
+      buffer = merged;
+      log("interim.promoted", { why, buffer });
+    }
+
+    const clearSilence = (why) => {
+      if (silence != null) { clearTimer(silence); silence = null; log("silence.clear", { why }); }
+    };
+    const armSilence = (why) => {
+      clearSilence("rearm");
+      const g = gen;
+      lastChangeAt = now();
+      silence = setTimer(() => {
+        silence = null;
+        if (g !== gen) { log("silence.fire.stale", { g, gen }); return; }
+        log("silence.fire", { candidate: candidate() });
+        finalize("silence");
+      }, graceMs);
+      log("silence.arm", { why, graceMs, candidate: candidate() });
+    };
+
     const snap = () => ({
       micWanted: S.micWanted, recognizing: S.recognizing, ttsSpeaking: S.ttsSpeaking,
-      buffering: !!buffer || grace != null, interim, buffer, submits,
+      buffering: !!candidate() || silence != null, interim, buffer, submits,
     });
     const change = () => { if (d.onChange) d.onChange(snap()); };
     const canRun = () => S.micWanted && !S.recognizing && !S.ttsSpeaking;
-    const maybeStart = () => { if (canRun() && d.startRecognition) d.startRecognition(); };
+    const maybeStart = () => { if (canRun() && d.startRecognition) { log("recog.start"); d.startRecognition(); } };
     const stopRecog = () => { S.recognizing = false; if (d.stopRecognition) d.stopRecognition(); };
 
-    function submitOpenTurn() {
-      clearGrace();
-      const text = buffer.trim();
-      buffer = ""; interim = "";
-      if (text && !submittedTurn) {
-        submittedTurn = true; submits++;
-        if (d.submitTurn) d.submitTurn(text);
-      }
+    // record buffer/interim, then (re)arm the silence timer IFF the meaningful
+    // transcript actually changed. This is the ONLY place the silence clock moves.
+    function noteTranscript(fd, it) {
+      const cand = candidate();
+      if (!cand) { log("transcript.empty"); return; }
+      const n = norm(cand);
+      if (n === candidateNorm) { log("transcript.unchanged", { candidate: cand }); return; }
+      candidateNorm = n;
+      log("transcript.changed", { fd, it, candidate: cand });
+      armSilence("transcript changed");
+    }
+
+    function finalize(reason) {
+      clearSilence("finalize");
+      const text = sanitize(candidate()).trim();
+      buffer = ""; interim = ""; candidateNorm = "";
+      if (!text) { log("finalize.blocked", { reason, why: "empty candidate" }); change(); return; }
+      if (submittedTurn) { log("finalize.blocked", { reason, why: "already submitted this turn" }); change(); return; }
+      submittedTurn = true; submittedInActivation = activation; submits++; gen++;
+      log("finalize.submit", { reason, text, submits });
+      if (d.submitTurn) d.submitTurn(text);
       change();
     }
 
@@ -63,56 +156,78 @@
 
       // ── explicit user intent ───────────────────────────────────────────
       enableMic() {
-        if (!S.micWanted) { S.micWanted = true; submittedTurn = false; }
+        if (!S.micWanted) {
+          S.micWanted = true;
+          submittedTurn = false; buffer = ""; interim = ""; candidateNorm = "";
+          log("enableMic");
+        }
         change(); maybeStart();
       },
-      // OFF means OFF: stop now, cancel every pending restart/submit, drop the
+      // OFF means OFF: stop now, void every pending restart/submit, drop the
       // half-spoken buffer, stay off until enableMic() is called again.
       disableMic() {
         S.micWanted = false;
-        clearGrace();
-        buffer = ""; interim = ""; submittedTurn = false;
+        clearSilence("disableMic"); gen++;
+        buffer = ""; interim = ""; candidateNorm = ""; submittedTurn = false;
         stopRecog();
+        log("disableMic");
         change();
       },
       toggleMic() { S.micWanted ? api.disableMic() : api.enableMic(); },
       // user explicitly ends the turn (press-hold release): submit what is
       // buffered NOW, skip the grace. keepArmed=false also disables the mic.
       endTurnNow(keepArmed) {
-        submitOpenTurn();
+        log("endTurnNow", { keepArmed: !!keepArmed });
+        finalize("user");
         if (keepArmed) maybeStart(); else api.disableMic();
       },
 
       // ── SpeechRecognition lifecycle (wired to a live recog in the app) ──
-      recognitionStarted() { S.recognizing = true; clearGrace(); change(); },
+      // A NEW activation after a completed submit is the ONLY thing that clears
+      // the dup guard — trailing echo finals on the SAME activation are ignored.
+      recognitionStarted() {
+        S.recognizing = true;
+        activation++;
+        if (submittedTurn && activation !== submittedInActivation) {
+          submittedTurn = false; buffer = ""; interim = ""; candidateNorm = "";
+          log("recog.started.newTurn", { activation });
+        } else {
+          log("recog.started", { activation });
+        }
+        // deliberately does NOT touch the silence timer — an engine restart is
+        // not new speech (mid-utterance restart must keep counting down).
+        change();
+      },
       recognitionResult(finalDelta, interimText) {
-        interim = interimText || "";
-        if (finalDelta && finalDelta.trim())
-          buffer = (buffer ? buffer + " " : "") + finalDelta.trim();
-        clearGrace();                        // still speaking — hold the turn open
+        if (!S.micWanted) { log("result.ignored", { why: "mic off" }); return; }
+        if (submittedTurn) { log("result.ignored", { why: "echo on submitted activation" }); return; }
+        const fd = sanitize((finalDelta || "").trim());
+        const it = sanitize((interimText || "").trim());
+        if (fd) buffer = mergeText(buffer, fd);   // merge (not append) — the engine may re-hear
+        interim = it;
+        noteTranscript(fd, it);
         change();
       },
       recognitionEnded() {
-        S.recognizing = false; interim = "";
-        if (!S.micWanted) { buffer = ""; clearGrace(); change(); return; }
-        if (buffer.trim()) {
-          // NOT a semantic end-of-turn — wait out the silence grace, and restart
-          // recognition so a resumed sentence lands in the SAME buffer.
-          clearGrace();
-          grace = setTimer(() => { grace = null; submitOpenTurn(); maybeStart(); }, graceMs);
-          maybeStart();
-        } else {
-          maybeStart();                      // nothing said — keep armed
-        }
+        S.recognizing = false;
+        if (!S.micWanted) { buffer = ""; interim = ""; candidateNorm = ""; clearSilence("mic off"); log("recog.ended.off"); change(); return; }
+        // The engine cycled. Keep buffer / candidateNorm / the silence timer
+        // exactly as they are (NOT a semantic event) — but fold the about-to-be-
+        // discarded interim into the buffer so a mid-sentence pause keeps the
+        // first half. Only arm a timer if we have pending text and none is
+        // running (a final delivered right at end).
+        promoteInterim("onend");
+        if (candidate() && silence == null && !submittedTurn) armSilence("onend with pending text");
+        log("recog.ended", { candidate: candidate(), silencePending: silence != null });
+        maybeStart();
         change();
       },
       recognitionError(err) {
-        S.recognizing = false; interim = "";
-        if (!S.micWanted) { buffer = ""; clearGrace(); change(); return; }
-        if (buffer.trim()) {                  // don't lose already-final words on a blip
-          clearGrace();
-          grace = setTimer(() => { grace = null; submitOpenTurn(); maybeStart(); }, graceMs);
-        }
+        S.recognizing = false;
+        if (!S.micWanted) { buffer = ""; interim = ""; candidateNorm = ""; clearSilence("mic off"); change(); return; }
+        promoteInterim("onerror");
+        if (candidate() && silence == null && !submittedTurn) armSilence("onerror with pending text");
+        log("recog.error", { err, candidate: candidate() });
         maybeStart();
         change();
       },
@@ -121,16 +236,19 @@
       ttsStarted() {
         S.ttsSpeaking = true;
         if (S.recognizing) stopRecog();      // never transcribe Eliana's own voice
+        log("tts.started");
         change();
       },
       ttsEnded() {
         S.ttsSpeaking = false;
         submittedTurn = false;               // ready for the next spoken turn
+        log("tts.ended");
         maybeStart();                        // resume listening ONLY if micWanted
         change();
       },
 
-      _internals: () => ({ buffer, interim, grace, submittedTurn, submits }),  // test hook
+      // test / debug hook
+      _internals: () => ({ buffer, interim, candidateNorm, silence, submittedTurn, submits, gen, activation, lastChangeAt }),
     };
     return api;
   }

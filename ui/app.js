@@ -323,6 +323,13 @@
   let sending = false;
   async function sendTurn(text, source) {
     text = (text || "").trim();
+    // last-line defense: a voice turn must never carry greeting-control text or
+    // a prosody annotation into /api/chat or canonical history.
+    if (source === "voice" && window.ElianaVoiceText) {
+      const cleaned = window.ElianaVoiceText.cleanTranscript(text).trim();
+      if (cleaned !== text) vlog("[mic] sendTurn cleaned:", JSON.stringify(text), "->", JSON.stringify(cleaned));
+      text = cleaned;
+    }
     if (sending || !text) return;
     sending = true; $("#send-btn").style.opacity = ".4";
     const box = $("#transcript");
@@ -558,16 +565,18 @@
 
   function postVoiceState(patch) {
     try {
-      navigator.sendBeacon
-        ? navigator.sendBeacon("/api/voice/state", new Blob([JSON.stringify(patch)], { type: "application/json" }))
-        : fetch("/api/voice/state", { method: "POST", headers: { "content-type": "application/json" },
-            body: JSON.stringify(patch), keepalive: true });
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon("/api/voice/state", new Blob([JSON.stringify(patch)], { type: "application/json" }));
+      } else {
+        fetch("/api/voice/state", { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify(patch), keepalive: true }).catch(() => {});
+      }
     } catch {}
   }
   function postPartial(text, listening) {
     try {
       fetch("/api/voice/partial", { method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text, listening }) });
+        body: JSON.stringify({ text, listening }) }).catch(() => {});
     } catch {}
   }
 
@@ -616,11 +625,21 @@
     try { r.onstart = r.onresult = r.onerror = r.onend = null; r.abort(); } catch {}
   }
 
+  // strip synthetic greeting-control text + trailing prosody annotations from
+  // ANY transcript fragment before it reaches the preview / buffer / sendTurn /
+  // canonical commit — same helpers the Hume path uses (ui/hume-voice.js).
+  const sanitizeVoiceText = (s) => {
+    try { return (window.ElianaVoiceText && window.ElianaVoiceText.cleanTranscript(s)) ?? (s || ""); }
+    catch (_) { return s || ""; }
+  };
+
   micSession = createMicSession({
     graceMs: 1000,                    // silence grace before a spoken turn submits — tune here
     startRecognition: _startRecognition,
     stopRecognition: _stopRecognition,
-    submitTurn: (text) => sendTurn(text, "voice"),
+    submitTurn: (text) => { vlog("[mic] SUBMIT ->", JSON.stringify(text)); sendTurn(text, "voice"); },
+    sanitize: sanitizeVoiceText,
+    log: (ev, data) => vlog("[mic]", ev, data === undefined ? "" : data),
     onChange: (s) => {
       const show = ((s.buffer ? s.buffer + " " : "") + (s.interim || "")).trim();
       if (s.recognizing || s.buffering) {

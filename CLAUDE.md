@@ -78,6 +78,59 @@ crash fallback and must never be deleted. See "Avatar Animation Phase" below.
 
 ## Current Work / Status
 
+### Done — browser-voice endpointing rewrite: transcript stability, not onend (2026-09-03)
+
+**`ui/mic-session.js` + small `ui/app.js` / `ui/hume-voice.js` wiring only. NO
+backend / cognition / evaluator / avatar / prompt change. On `main`.**
+
+Live-reproduced bug: with the browser Web Speech fallback, a recognized
+utterance ("Hello, how are you today?") showed as a pending preview and **never
+committed** — no `Youvoice` bubble, `/api/chat` never fired, Eliana never heard
+it. Root cause: the silence/endpoint timer was created only in
+`recognitionEnded()` / `recognitionError()` and cancelled on every
+`recognitionResult()`. So finalization was gated on `SpeechRecognition.onend` +
+`isFinal`. Chrome (`continuous:false`) routinely keeps a session alive
+delivering INTERIM results only and either never fires `onend` or fires it with
+no final — so `buffer` stayed empty, no grace timer was ever armed, and the
+preview sat forever. Repeated identical interim callbacks also each cancelled
+the (never-armed) timer.
+
+Fix — endpointing is now **transcript stability + silence**, computed on every
+result, never from recognition lifecycle:
+- `candidate = mergeText(buffer, interim)`; when the NORMALIZED candidate
+  actually CHANGES, (re)arm a `graceMs` (~1 s) silence timer + record the change
+  time. The SAME normalized candidate again → do NOT touch the timer (#10).
+- a recognition restart / `onend` does NOT reset the silence clock (an engine
+  cycle is not new speech).
+- timer fires with a non-empty candidate → finalize + `sendTurn(..,"voice")`
+  exactly once (`utteranceGenerationId` voids a stale fire; a per-activation dup
+  guard absorbs trailing echo finals; a fresh activation after a completed
+  submit clears it so the next sentence submits with the mic untouched).
+- `onend` folds about-to-be-discarded interim into the buffer (`promoteInterim`)
+  so a mid-sentence pause keeps the first half; a restart that re-hears words is
+  overlap-merged (`mergeText`), never duplicated.
+- `isFinal` is used when it arrives but is never required.
+- greeting-control text + trailing `{prosody}` annotations are stripped
+  (`window.ElianaVoiceText.cleanTranscript` — the same helpers `ui/hume-voice.js`
+  uses, now exported) before preview / buffer / `sendTurn` / canonical commit;
+  `sendTurn` re-strips voice turns as a last line of defense.
+- `mic OFF` still means OFF: `recognitionResult` bails while `!micWanted`;
+  `disableMic` bumps `gen`, kills timers, drops the buffer.
+- `postPartial` / `postVoiceState` fetches `.catch(()=>{})` (kill unload-race
+  unhandled rejections).
+
+**Tests:** `test_voicefix.js` rewritten around transcript-stability (A
+interim-only-no-onend submits; B repeated partials can't hang; C/C2/C3
+mid-pause + interim promotion + overlap-merge dedup = one turn; D mic-off;
+E TTS independence; F no dup / new turn after reply; G hold-release; H
+bootstrap+prosody strip). **Live browser (Chrome, `?vdebug`):** interim-only
+"Hello, how are you today?" + 6 identical repeats → 1 `/api/chat` after ~1 s,
+Eliana replied, mic stayed listening; a 2nd sentence with a 0.6 s mid-pause
+submitted as ONE clean turn; mic-OFF stayed OFF; 0 console errors.
+`test_voicefix.py` / `test_clm_parse` / `test_ui` / `test_session_integrity` /
+`test_deterministic` / `test_canonical_history` / `test_evaluator_reasoning` /
+`test_consolidation` all still pass.
+
 ### Done — conversational evaluator upgrade: evidence hierarchy (2026-09-02)
 
 **`eliana_evaluator.py` only. The JSON output schema, all six memory-maintenance
@@ -3172,17 +3225,29 @@ Things future sessions should not casually change without a real reason:
   commit. Extraction failure on a non-bootstrap request must still raise
   `ClmParseError` → HTTP 422, never silently greet. See "Realtime turn
   integrity" + the 2026-09-02 voicefix entry.
-- **Browser voice: mic intent is user-owned and endpointing is deterministic.**
-  `ui/mic-session.js` (`createMicSession`) is the ONE place browser-speech mic
-  state lives — three SEPARATE concepts: `micWanted` (user intent, changed ONLY
-  by an explicit user action), `recognizing` (an SR session is live),
-  `ttsSpeaking` (Eliana's TTS is playing). WS/server state, `SpeechRecognition.
-  onend`, and TTS completion must NEVER flip `micWanted`; recognition (re)starts
-  ONLY while `micWanted`. `onend` is NOT a semantic end-of-turn — a ~1 s silence
-  grace (`graceMs`, no LLM) buffers final fragments and only submits (exactly
-  once) if the silence persists; resumed speech continues the same turn.
-  `applyState` must not adopt `voice_mic_on` / `voice_tts_on` into local intent.
-  Spoken Replies (`ttsWanted`) stays independent of the mic.
+- **Browser voice: mic intent is user-owned; endpointing = transcript stability
+  + silence, NEVER recognition lifecycle.** `ui/mic-session.js`
+  (`createMicSession`) is the ONE place browser-speech mic state lives — three
+  SEPARATE concepts: `micWanted` (user intent, changed ONLY by an explicit user
+  action), `recognizing` (an SR session is live), `ttsSpeaking` (Eliana's TTS is
+  playing). WS/server state, `SpeechRecognition.onend`, and TTS completion must
+  NEVER flip `micWanted`; recognition (re)starts ONLY while `micWanted`.
+  **Submission must NOT require the mic to stop, `onend`, `isFinal`, TTS state,
+  or the avatar phase.** Every SR result updates `candidate = buffer + interim`;
+  when the NORMALIZED candidate actually CHANGES, a ~`graceMs` silence timer is
+  (re)armed; the SAME normalized candidate arriving again does NOT touch it (a
+  stream of identical partials can't hold a turn open); a recognition restart /
+  `onend` does NOT touch it either (an engine cycle is not new speech). When the
+  timer fires with a non-empty candidate the turn is finalized and submitted
+  exactly once — interim text is promoted to final even if the browser never
+  sent an `isFinal`. An `onend` that would discard un-finalized interim folds it
+  into the buffer first (`promoteInterim`); a restart that re-hears words is
+  overlap-merged (`mergeText`), never duplicated. `utteranceGenerationId` voids
+  a stale timer after submit/disable. `applyState` must not adopt
+  `voice_mic_on` / `voice_tts_on` into local intent. Spoken Replies (`ttsWanted`)
+  stays independent of the mic. Greeting-control text + trailing `{prosody}`
+  annotations are stripped (`window.ElianaVoiceText.cleanTranscript`, shared with
+  `ui/hume-voice.js`) before any preview / buffer / `sendTurn` / canonical commit.
 - **Prosody annotations are transport metadata — never user-visible, never
   canonical.** Hume's structured prosody (`models.prosody.scores`) is kept as a
   weak side-channel; a `{…}`/`[…]` affect annotation appended to the transcript
