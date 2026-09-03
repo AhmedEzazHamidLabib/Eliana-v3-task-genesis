@@ -99,6 +99,126 @@ default + crash fallback and must never be deleted. Do NOT continue avatar work
 
 ## Current Work / Status
 
+### Done — CHECKPOINT 2B: explicit voice providers (Hume | ElevenLabs | Off) + Personality Profile (2026-09-03)
+
+**`ui/*` + `eliana_ui.py` + `eliana_memory.py` + NEW `eliana_tts.py`. NO
+evaluator / affect / SOUL_PROTOCOL / cognition / routing / avatar-renderer
+change (those are CHECKPOINT 3). On `main`.**
+
+**One semantic Eliana, one user-chosen VOICE OUTPUT PROVIDER.** `ui/app.js`
+`voiceProvider` ∈ `hume | elevenlabs | off`, persisted in
+`localStorage.eliana_voice_provider` (NOT memory), survives session rotation,
+default `off`. A compact `Hume | ElevenLabs | Off` segmented control lives in the
+Settings popover; the top-bar voice pill always shows the REAL active provider.
+`voiceEngine` is now DERIVED from the provider (Hume owns input under `hume`;
+browser `SpeechRecognition` under `elevenlabs` / `off`).
+
+- **`voiceOutputMode()`** → `"hume"` (a LIVE Hume EVI session speaks) |
+  `"elevenlabs"` (`POST /api/voice/tts`) | `"off"`. **There is NO `browser_tts`
+  production mode** — `speechSynthesis` is gone from every path (a dev-only
+  `window.__devBrowserSpeak` helper remains, wired to nothing). §12.
+- **`setVoiceProvider(next)`** disposes the OUTGOING provider FULLY before
+  activating the incoming one: Hume → `stopHume()` + `ElianaHumeVoice.stop()`
+  (ws close, mic tracks stopped, AudioContext closed, watchdog cleared);
+  ElevenLabs → `disposeEleven()` (AbortController.abort, BufferSource.stop, RAF
+  cancel, `endAssistantSpeech`, AudioContext closed when leaving the provider).
+  Verified live across `hume→elevenlabs→hume→off→elevenlabs`: no leaked ws, no
+  stale playback, no stale provider events, 0 console errors.
+- **`eliana_tts.py`** (new non-core leaf) — ElevenLabs REST TTS over `httpx`, no
+  SDK. `synthesize_stream(text)` streams `mp3_44100_128` from
+  `/v1/text-to-speech/{voice_id}/stream` using the **Mia** voice
+  (`ELEVEN_LABS_VOICE_ID_1_MIA`). Model + output format are env-configurable
+  (`ELEVEN_LABS_MODEL`, default `eleven_turbo_v2_5`; `ELEVEN_LABS_OUTPUT_FORMAT`).
+  **`ELEVEN_LABS_API_KEY` is server-side only** — it is only ever the
+  `xi-api-key` request header, never returned in a body/header/log/inspector.
+  `status()` reports presence/config, never values.
+- **`POST /api/voice/tts`** (`eliana_ui.py`) — takes Eliana's *already-generated*
+  reply text + `turn_id`, streams the audio back (`X-Eliana-Turn` echoed,
+  `X-Eliana-TTS: elevenlabs`). A config/API/network failure is a clean
+  `502 {error}` (never a 500); empty text → 400. Browser (`playElevenLabs`):
+  one WebAudio graph, `replyGen` generation guard + `AbortController`; stale
+  audio never plays after a newer turn; a provider switch / barge-in aborts it;
+  `onended` → `endAssistantSpeech` + phase settle. The analyser RMS feeds the
+  SAME `setAudioLevel` the avatar uses.
+- **Barge-in during ElevenLabs** — `mic-session.js` gained an ADDITIVE
+  `keepListeningDuringTts` option (+ `setListenDuringTts()`); default **false**
+  preserves the 05a45db "never transcribe Eliana's own voice" behaviour and all
+  its tests. The ElevenLabs provider sets it **true**: recognition keeps running
+  during playback, the self-echo guard (05a45db, unchanged) drops pure echo, and
+  materially different speech finalizes as a turn → `submitTurn` sees
+  `elevenSpeaking` and `disposeEleven("barge-in")` before `sendTurn`. Verified
+  live: mid-reply barge-in stopped the old audio, the new question reached
+  Eliana, her next reply was again ElevenLabs.
+- **Hume failure = explicit, never a silent switch.** `onError` / `onClose`
+  (code≠1000) set spoken output OFF and show the failure (pill `Hume ✕`,
+  `#voice-note`). NEW **`onDegraded`** watchdog in `ui/hume-voice.js`: a
+  finalized `user_message` with no `audio_output` within ~9 s fires a
+  "connected but no audio came back — the Custom-LM URL / tunnel is the likely
+  cause" state (pill `Hume ⚠`). `hume-voice.js` also tracks a `_diag`
+  lifecycle counter (`ws_connected` / `user_message` / `assistant_message` /
+  `audio_output` / `playback_started` / `assistant_end` / `hume_error`), exposed
+  via `ElianaHumeVoice.diagnostics()`. Server side: `/api/voice/backend` gains
+  `hume.clm_diagnostics` (`clm_requests_seen` from `eliana_voice.clm_stats()`) —
+  **if the browser Hume socket connects + sends `user_message` but
+  `clm_requests_seen` never moves, Hume's servers are not reaching our
+  in-process CLM: a stale dashboard tunnel, not a browser bug.** No auto-reconnect.
+- **Greeting** — `POST /api/voice/greeting` runs EXACTLY ONE greeting per
+  conversational session through the real bootstrap route (`run_chat_turn(...,
+  bootstrap=True)` → `executor._run_greeting`), latching
+  `state.greeting_emitted` BEFORE dispatch. `ui/app.js maybeSpeakGreeting()`
+  calls it once per session id (Hume greets via its own EVI bootstrap instead);
+  a provider switch / reconnect / mic toggle can NEVER produce another (server
+  latch is authoritative — returns `{skipped:true}`). The greeting is spoken by
+  the active provider iff spoken replies are on.
+- **Personality Profile** — a READ-ONLY side-nav view ("Profile", between Memory
+  and Evaluator) + `GET /api/personality-profile` (`eliana_memory.
+  personality_profile()`). Groups the ACTIVE rows of the EXISTING stores
+  (`user_model` / `relationship` / `self_model` / `memories` + open threads +
+  narrative) — **NO new store, NO LLM call, NO embeddings** (retrieval vectors
+  stripped; `source_turn_ids` reduced to a count). Each row carries a
+  plain-language `strength` (`hypothesis` / `supported` / `established`) plus
+  confidence / stability / observation & contradiction counts. Retired /
+  superseded rows are filtered (retirement is a hard delete anyway). Viewing
+  mutates nothing; the panel refreshes after evaluator / consolidation / session
+  changes. §13.
+- **Shared speaking state** — the top-bar pill, `#bs-*` strip, `#voice-note`,
+  and the avatar all read the real active provider + `elevenSpeaking` /
+  `humeDegraded` / `humeFellBack`; `reflectVoiceUI` / `refreshVoicePill` are the
+  single update points. Hume `onPhase` and the WS `applyPhase` still both write
+  `app.dataset.phase` (a pre-existing minor entanglement, left for a later pass).
+
+**2A preserved:** Session & Data reachable, End Session consolidates once, Wipe
+Current Session skips consolidation, provider preference survives session
+rotation, exactly one greeting per new session (re-verified in
+`test_voice_providers.py` + live).
+
+**Tests** — NEW `test_voice_providers.py` (real uvicorn; generation / evaluator
+/ consolidation / the ElevenLabs HTTP call mocked): provider status shape, the
+Hume CLM diagnostic, `/api/voice/tts` (audio out, 502-not-500 on error, 400 on
+empty, key never in the response), `/api/voice/greeting` exactly-once + provider
+switch can't re-open it, `/api/personality-profile` (no vectors, retired rows
+filtered, viewing mutates nothing), + the 2A Session/Data regression. NEW
+`test_voice_listen_during_tts.js` (mic-session `keepListeningDuringTts` default
+vs ElevenLabs vs runtime toggle vs mic-OFF-wins). Regression — `test_voicefix.js`
+/ `test_voicefix.py` / `test_selfecho.js` / `test_ui.py` / `test_session_integrity`
+/ `test_consolidation` / `test_canonical_history` / `test_deterministic` /
+`test_clm_parse` / `test_affect` / `test_turn_taking` / `test_thinking_escalation`
+— all pass. **Live Chrome** (isolated temp memory, real ElevenLabs + real
+gpt-5.6-terra): provider selector visible; ElevenLabs → 0 Hume sessions, 5
+consecutive voice turns each with exactly 1 `/api/voice/tts` synthesis, no
+duplicate audio, no self-echo turns, mic usable across turns, barge-in stopped
+old audio and reached Eliana; Hume → `getUserMedia` denied in the automation
+sandbox → explicit `Hume ✕` failure, NO silent fallback, no leaked socket; Off →
+0 TTS requests, text cognition still replies; Personality Profile populated from
+the live stores, no vectors, no mutation; 0 console errors throughout.
+
+**Live Hume CLM/tunnel: still EXTERNAL-BLOCKED** — the automation browser has no
+microphone permission for `127.0.0.1:8770`, so a real EVI session can't be
+opened here, and `clm_requests_seen` stayed 0. The "Hume connects, CLM request
+reaches `/hume/chat/completions`, `audio_output` arrives" proof still needs the
+user's hardware + a live public tunnel in the Hume dashboard config. The new
+watchdog + `clm_diagnostics` make that boundary obvious when it is exercised.
+
 ### Done — CHECKPOINT 2A: top-bar layout fix so Session & Data is reachable (2026-09-03)
 
 **`ui/index.html` + `ui/styles.css` + a 2-line `ui/app.js` tweak. NO backend /

@@ -722,6 +722,119 @@ def strip_embeddings(entries: list[dict]) -> list[dict]:
 
 
 # ─────────────────────────────────────────────────────────────────────────
+# Personality Profile — a READ-ONLY, LLM-free view over the existing stores.
+#
+# The historical "personality fragments" concept is already implemented across
+# user_model / relationship / self_model / memories: each row is a compact,
+# provenance-bearing, confidence-aware observation. This function groups the
+# ACTIVE ones for inspection. It creates NOTHING, mutates NOTHING, makes no
+# model call, and never returns an embedding vector.
+#
+# Retirement in this codebase is a HARD DELETE (retire_memory / action="remove"
+# pop the row), so there are normally no superseded rows to hide — but a row
+# defensively marked retired/superseded is still filtered out here.
+# ─────────────────────────────────────────────────────────────────────────
+_PROFILE_FIELDS = ("id", "text", "kind", "domains", "tags", "confidence",
+                   "stability", "importance", "observation_count",
+                   "contradiction_count", "created_at", "last_confirmed",
+                   "last_observed", "status")
+
+
+def _is_retired(e: dict) -> bool:
+    if e.get("retired") is True or e.get("superseded") is True:
+        return True
+    return str(e.get("status") or "").lower() in ("retired", "superseded", "obsolete")
+
+
+def _profile_row(e: dict) -> dict:
+    row = {k: e.get(k) for k in _PROFILE_FIELDS if k in e}
+    obs = int(e.get("observation_count", 1) or 1)
+    conf = float(e.get("confidence", 0.0) or 0.0)
+    stab = str(e.get("stability") or "").lower()
+    # "established" vs "hypothesis" — a plain-language strength label the UI shows
+    # so inferred/tentative rows are visibly distinct from stronger observations.
+    row["strength"] = (
+        "established" if (stab == "stable" and obs >= STABLE_OBS_COUNT and conf >= STABLE_CONFIDENCE)
+        else "supported" if (conf >= STABLE_CONFIDENCE or obs >= 2)
+        else "hypothesis"
+    )
+    row["source_turn_count"] = len(e.get("source_turn_ids") or [])
+    return row
+
+
+def _profile_group(loader, *, min_conf: float, limit: int, order_key=None) -> list[dict]:
+    try:
+        entries = [e for e in loader() if isinstance(e, dict) and not _is_retired(e)]
+    except Exception:
+        return []
+    entries = [e for e in entries if float(e.get("confidence", 0.0) or 0.0) >= min_conf
+               and (e.get("text") or "").strip()]
+    key = order_key or (lambda e: (float(e.get("confidence", 0) or 0)
+                                   + 0.06 * int(e.get("observation_count", 1) or 1)))
+    entries.sort(key=key, reverse=True)
+    return [_profile_row(e) for e in entries[:limit]]
+
+
+def personality_profile(*, min_conf: float = 0.35, limit_per_group: int = 24) -> dict:
+    """Grouped, active, embedding-free view of what Eliana currently holds about
+    the user, the relationship, and herself — plus the most-established atomic
+    memories. Read-only; no LLM call; no persistence touched."""
+    threads = []
+    try:
+        for t in load_pending_threads():
+            if str(t.get("status") or "active").lower() in ("active", "waiting") and (t.get("topic") or "").strip():
+                threads.append({
+                    "id": t.get("id"), "topic": t.get("topic"),
+                    "status": t.get("status") or "active",
+                    "importance": round(float(t.get("importance", 0) or 0), 2),
+                    "source_turn_count": len(t.get("source_turn_ids") or []),
+                })
+        threads.sort(key=lambda t: t["importance"], reverse=True)
+    except Exception:
+        threads = []
+    narrative = ""
+    try:
+        narrative = load_narrative()
+    except Exception:
+        pass
+    return {
+        "generated_at": _now_iso(),
+        "read_only": True,
+        "note": ("Grouped from the live user_model / relationship / self_model / "
+                 "memories stores. 'hypothesis' = inferred or tentative; "
+                 "'supported' / 'established' = stronger, repeated or explicit. "
+                 "Retrieval vectors are never included."),
+        "user": _profile_group(load_user_model, min_conf=min_conf, limit=limit_per_group),
+        "relationship": _profile_group(load_relationship, min_conf=min_conf, limit=limit_per_group),
+        "eliana_self": _profile_group(load_self_model, min_conf=min_conf, limit=limit_per_group),
+        "relevant_memories": _profile_group(
+            load_memories, min_conf=STABLE_CONFIDENCE, limit=16,
+            order_key=lambda e: (float(e.get("importance", 0) or 0)
+                                 + float(e.get("confidence", 0) or 0))),
+        "open_threads": threads[:12],
+        "narrative": narrative,
+        "counts": {
+            "user_model": _safe_len(load_user_model),
+            "relationship": _safe_len(load_relationship),
+            "self_model": _safe_len(load_self_model),
+            "memories": _safe_len(load_memories),
+            "pending_threads": _safe_len(load_pending_threads),
+        },
+        "thresholds": {"min_confidence": min_conf,
+                       "established_needs": {"stability": "stable",
+                                             "observation_count": STABLE_OBS_COUNT,
+                                             "confidence": STABLE_CONFIDENCE}},
+    }
+
+
+def _safe_len(loader) -> int:
+    try:
+        return len(loader())
+    except Exception:
+        return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────
 # Structured affect / emotion state — canonical machine representation of
 # USER_17D_STATE / ELIANA_17D_STATE / USER_EMOTIONS / ELIANA_EMOTIONS + the
 # six cognitive sensitivities. This module only reads/writes the blob; all

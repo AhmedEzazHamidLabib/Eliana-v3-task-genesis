@@ -44,6 +44,11 @@
     const graceMs = d.graceMs != null ? d.graceMs : 1000;
     const sanitize = d.sanitize || ((s) => s || "");
     const log = d.log || (() => {});
+    // When true, recognition KEEPS RUNNING while Eliana's TTS plays so the user
+    // can barge in. The self-echo guard (sanitize) drops pure echo; materially
+    // different speech finalizes as a normal turn. Default false preserves the
+    // original "never transcribe Eliana's own voice" behaviour (05a45db).
+    let listenDuringTts = !!d.keepListeningDuringTts;
 
     const S = { micWanted: false, recognizing: false, ttsSpeaking: false };
     let buffer = "";              // accumulated FINAL transcript for the OPEN turn
@@ -131,7 +136,8 @@
       micStalled: now() < cooldownUntil,
     });
     const change = () => { if (d.onChange) d.onChange(snap()); };
-    const canRun = () => S.micWanted && !S.recognizing && !S.ttsSpeaking && now() >= cooldownUntil;
+    const canRun = () => S.micWanted && !S.recognizing
+      && (listenDuringTts || !S.ttsSpeaking) && now() >= cooldownUntil;
     const maybeStart = () => { if (canRun() && d.startRecognition) { log("recog.start"); d.startRecognition(); } };
     const stopRecog = () => { S.recognizing = false; if (d.stopRecognition) d.stopRecognition(); };
 
@@ -280,9 +286,18 @@
       // ── TTS lifecycle ──────────────────────────────────────────────────
       ttsStarted() {
         S.ttsSpeaking = true;
-        if (S.recognizing) stopRecog();      // never transcribe Eliana's own voice
-        log("tts.started");
+        if (!listenDuringTts && S.recognizing) stopRecog();  // don't transcribe Eliana's own voice
+        else if (listenDuringTts) maybeStart();              // keep listening for a barge-in
+        log("tts.started", { listenDuringTts });
         change();
+      },
+      // runtime toggle — the provider selector flips this when switching to /
+      // away from ElevenLabs (barge-in) vs Hume / Off.
+      setListenDuringTts(b) {
+        listenDuringTts = !!b;
+        if (b && S.ttsSpeaking && S.micWanted) maybeStart();
+        else if (!b && S.ttsSpeaking && S.recognizing) stopRecog();
+        log("tts.listenDuringTts", { listenDuringTts });
       },
       ttsEnded() {
         S.ttsSpeaking = false;
@@ -294,7 +309,7 @@
 
       // test / debug hook
       _internals: () => ({ buffer, interim, candidateNorm, silence, submittedTurn, submits, gen, activation, lastChangeAt,
-                           hollowStarts, cooldownUntil, cooldownTimer, gotResultThisActivation }),
+                           hollowStarts, cooldownUntil, cooldownTimer, gotResultThisActivation, listenDuringTts }),
     };
     return api;
   }

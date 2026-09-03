@@ -372,7 +372,7 @@ button,textarea,input{font-family:inherit;color:inherit}
 .bs-hint{display:none}
 
 /* ───────────────────────── RIGHT · panels ───────────────────────── */
-#right-live,#right-inspector{display:flex;flex-direction:column}
+#right-live,#right-inspector,#right-profile{display:flex;flex-direction:column}
 .panel{
   margin:7px 13px;padding:13px 15px 14px;
   background:var(--surface-2);border:1px solid var(--line-hair);border-radius:var(--radius);
@@ -483,9 +483,50 @@ pre.code{
 .pill.ok{color:var(--ok);border-color:rgba(123,191,143,.3)}
 .pill.stale{color:var(--user-red);border-color:rgba(197,107,92,.35)}
 
-/* inspector mode swap in the right column */
-#app[data-inspect="1"] #right-live{display:none}
+/* inspector / profile mode swap in the right column */
+#app[data-inspect="1"] #right-live,
+#app[data-view="profile"] #right-live{display:none}
 #app:not([data-inspect="1"]) #right-inspector{display:none}
+#right-profile{display:none}
+#app[data-view="profile"] #right-profile{display:flex}
+#app[data-view="profile"] #right-inspector{display:none}
+
+/* ── voice provider segmented control (settings popover) ── */
+.sp-field{margin-bottom:12px}
+.sp-field-label{font-size:9.5px;letter-spacing:.18em;text-transform:uppercase;color:var(--text-faint);margin-bottom:6px}
+.seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg-btn{
+  flex:1 1 auto;background:transparent;border:0;border-right:1px solid var(--line);
+  color:var(--text-dim);font-family:var(--serif);font-size:11.5px;padding:6px 8px;cursor:pointer;
+  transition:background .2s,color .2s;white-space:nowrap;
+}
+.seg-btn:last-child{border-right:0}
+.seg-btn:hover:not(:disabled){background:var(--gold-ghost);color:var(--text)}
+.seg-btn.active{background:var(--gold-ghost);color:var(--gold-bright)}
+.seg-btn:disabled{opacity:.35;cursor:default}
+.sp-field-note{font-size:10px;color:var(--text-faint);line-height:1.4;margin-top:6px}
+
+/* voice pill extra states (ElevenLabs / off / degraded) */
+.voice-pill.eleven-live{color:var(--gold-bright);border-color:var(--gold-dim)}
+.voice-pill.eleven-live::before{content:"";width:5px;height:5px;border-radius:50%;
+  background:var(--gold-bright);box-shadow:0 0 6px var(--gold-bright);display:inline-block;margin-right:2px}
+.voice-pill.prov-off{color:var(--text-faint)}
+.voice-pill.prov-degraded{color:var(--warn);border-color:rgba(217,164,65,.4)}
+
+/* ── Personality Profile ── */
+#right-profile .insp-head{align-items:flex-start}
+.prof-count{font-size:9px;color:var(--text-faint);letter-spacing:.08em;
+  border:1px solid var(--line);border-radius:9px;padding:1px 6px;margin-left:6px}
+.prof-row{border-left:2px solid var(--line);padding:6px 0 6px 10px;margin:6px 0}
+.prof-row .prof-text{font-size:12.5px;color:var(--text-dim);line-height:1.5}
+.prof-row .prof-meta{font-size:9.5px;color:var(--text-faint);letter-spacing:.03em;margin-top:3px;
+  display:flex;flex-wrap:wrap;gap:0 5px}
+.prof-strength{text-transform:uppercase;letter-spacing:.08em;font-size:8.5px;padding:0 4px;border-radius:4px;border:1px solid var(--line)}
+.prof-strength.established{color:var(--ok);border-color:rgba(123,191,143,.35)}
+.prof-strength.supported{color:var(--gold-dim);border-color:var(--gold-dim)}
+.prof-strength.hypothesis{color:var(--text-faint)}
+.prof-empty{font-size:11px;color:var(--text-faint);font-style:italic;padding:4px 0}
+.prof-narr{font-size:12px;color:var(--text-dim);line-height:1.6;font-style:italic}
 
 /* mode transition flash */
 .mode-flash{animation:mode-flash .5s var(--ease)}

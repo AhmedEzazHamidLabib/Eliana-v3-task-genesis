@@ -254,10 +254,42 @@
       this.chatId = null;
       this.micOn = false;
       this.voiceName = null;
+      // diagnostics: a finalized user_message with no audio_output within this
+      // window means Hume's servers could not reach our Custom-LM URL / tunnel.
+      this._noAudioWatch = 0;
+      this._noAudioMs = 9000;
+      this._sawAudioThisTurn = false;
+      this._diag = { connectedAt: 0, userMessages: 0, assistantMessages: 0,
+                     audioChunks: 0, playbackStarts: 0, degradedFired: false };
+    }
+
+    diagnostics() { return { ...this._diag, state: this.state, running: this.running }; }
+
+    _diagLog(ev, extra) {
+      this._diag[ev] = (this._diag[ev] || 0);
+      try { if (VDEBUG) console.log("[hume-diag]", ev, extra === undefined ? "" : extra); } catch (_) {}
+    }
+
+    _armNoAudioWatch() {
+      this._clearNoAudioWatch();
+      this._sawAudioThisTurn = false;
+      this._noAudioWatch = setTimeout(() => {
+        this._noAudioWatch = 0;
+        if (this._closing || this._sawAudioThisTurn) return;
+        this._diag.degradedFired = true;
+        this._diagLog("degraded", "no audio_output " + this._noAudioMs + "ms after user_message");
+        this.h.onDegraded && this.h.onDegraded(
+          "Hume connected and heard you, but no audio came back within "
+          + Math.round(this._noAudioMs / 1000) + "s — the Custom-LM URL / public tunnel "
+          + "to /hume/chat/completions is the likely cause.");
+      }, this._noAudioMs);
+    }
+    _clearNoAudioWatch() {
+      if (this._noAudioWatch) { clearTimeout(this._noAudioWatch); this._noAudioWatch = 0; }
     }
 
     // handlers: { onPhase(p), onPartial(text), onUser(text), onAssistant(text),
-    //             onLevel(rms 0..1), onError(msg), onClose(), onMeta(info) }
+    //             onLevel(rms 0..1), onError(msg), onDegraded(msg), onClose(), onMeta(info) }
     async start(handlers) {
       // ONE session. A second start() while a session is running OR still
       // connecting (ws not yet open) is a no-op — otherwise a fast double-tap
@@ -352,6 +384,8 @@
         });
         this.running = true;
         this.micOn = true;
+        this._diag.connectedAt = Date.now();
+        this._diagLog("ws_connected");
         this._setState("listening");
         this._startLevelLoop();
         try { navigator.sendBeacon &&
@@ -414,6 +448,8 @@
           if (m.interim) { this.h.onPartial && this.h.onPartial(content); break; }
           this.h.onPartial && this.h.onPartial("");
           this.h.onUser && this.h.onUser(content);
+          this._diag.userMessages++;
+          this._diagLog("user_message", content.slice(0, 60));
           // a genuine new user turn — any audio still queued from the PREVIOUS
           // assistant turn is now stale; drop it so a late chunk can't play over
           // (or after) the new exchange.
@@ -421,11 +457,15 @@
           this._flushPlayback();
           this._assistantEnded = false;
           this._setState("generating");
+          // start the "connected but silent" watchdog — cleared by audio_output
+          this._armNoAudioWatch();
           break;
         }
         case "assistant_message": {
           const content = (m.message && m.message.content) || "";
           if (content) {
+            this._diag.assistantMessages++;
+            this._diagLog("assistant_message", "(CLM reply reached Hume)");
             // register what Hume is ABOUT to speak, for the self-echo guard
             try { registerAssistantSpeech(content); } catch (_) {}
             this.h.onAssistant && this.h.onAssistant(content);
@@ -433,22 +473,30 @@
           break;
         }
         case "audio_output":
-          if (this.state !== "speaking") this._setState("speaking");
+          this._sawAudioThisTurn = true;
+          this._clearNoAudioWatch();
+          this._diag.audioChunks++;
+          if (this.state !== "speaking") { this._setState("speaking"); this._diag.playbackStarts++; this._diagLog("playback_started"); }
           this._enqueueAudio(m.data, this._outputGen || 0);
           break;
         case "assistant_end":
           this._assistantEnded = true;
+          this._clearNoAudioWatch();
+          this._diagLog("assistant_end");
           try { endAssistantSpeech(); } catch (_) {}
           this._maybeFinishSpeaking();
           break;
         case "user_interruption":
           this._outputGen = (this._outputGen || 0) + 1;
+          this._clearNoAudioWatch();
           this._flushPlayback();
           try { endAssistantSpeech(); } catch (_) {}
           this._setState("listening");
           try { fetch("/api/voice/interruption", { method: "POST" }); } catch (_) {}
           break;
         case "error":
+          this._clearNoAudioWatch();
+          this._diagLog("hume_error", (m.message || m.code || "unknown"));
           this.h.onError && this.h.onError("Hume: " + (m.message || m.code || "unknown error"));
           break;
         default:
@@ -559,6 +607,7 @@
       this.running = false;
       this._starting = false;
       this.micOn = false;
+      this._clearNoAudioWatch();
       cancelAnimationFrame(this._levelRaf); this._levelRaf = 0;
       this.h.onLevel && this.h.onLevel(0);
       if (this.ws) {

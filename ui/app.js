@@ -74,6 +74,8 @@
   })();
 
   let LIVE_STATE = null;
+  let knownSessionId = null;      // last session id we've seen (greeting trigger)
+  let profileSig = null;          // change-signature for the open Personality Profile
   let inspecting = false;         // true while the right column shows a past turn
   let selectedTurn = null;
   const rendered = new Set();     // canonical ids already in the transcript
@@ -162,7 +164,20 @@
     // session. WS state (another client, or a stale server _LIVE) is ADVISORY
     // and must NEVER flip them — an explicit user mic-off has to stay off
     // (bug #3). No `micWanted = it.voice_mic_on` here, deliberately.
-    reflectVoiceUI();
+    reflectVoiceUI(); refreshVoicePill();
+
+    // a NEW conversational session (End Session & Start New / Clear All) -> one
+    // fresh spoken greeting from the active provider, if spoken replies are on.
+    const sid = s.session && s.session.id;
+    if (sid && sid !== knownSessionId) {
+      knownSessionId = sid;
+      maybeSpeakGreeting();
+    }
+    // keep an open Personality Profile fresh after evaluator / consolidation /
+    // session changes (turn count or eval version moved).
+    const evv = s.evaluation && s.evaluation.last && s.evaluation.last.committed_turn_version;
+    const psig = `${sid}|${(s.session && s.session.canonical_turns) || 0}|${evv}`;
+    if (app.dataset.view === "profile" && psig !== profileSig) { profileSig = psig; openProfile(); }
 
     pushAvatar(micSpeaking() ? "speaking" : null);
 
@@ -391,6 +406,7 @@
     if (source === "voice") speakReply(acc);
     return acc;
   }
+  window.__sendTurn = sendTurn;   // debug / acceptance harness (same path as the composer / mic)
 
   // input
   const input = $("#input");
@@ -408,26 +424,47 @@
   }
 
   // ══════════════════════════ VOICE ══════════════════════════
-  // Two engines, one conversation. Both send audio/transcript into the SAME
-  // executor.process_user_turn production path on the ONE shared Session +
-  // ElianaState; only the modality tag ("voice") differs.
-  //   • "hume_evi_browser"  — real Hume EVI (STT / VAD / prosody / wardrobe
-  //     voice). Mic → Hume → the CLM mounted in THIS process (/hume) → Terra →
-  //     Hume voice → browser playback. Driven by ui/hume-voice.js.
-  //   • "browser_webspeech" — fallback: SpeechRecognition + speechSynthesis,
-  //     one mic activation = one finalized utterance = one canonical turn,
-  //     routed through /api/chat {source:"voice"}.
+  // ONE semantic Eliana. The user picks a VOICE OUTPUT PROVIDER; input and
+  // output follow from that choice. No hidden provider switching, no silent
+  // browser-speechSynthesis fallback.
+  //
+  //   voiceProvider = "hume"       Hume EVI owns mic + STT + VAD + prosody +
+  //                                interruption + Hume TTS. Turns run through
+  //                                the in-process CLM (/hume). ui/hume-voice.js.
+  //                 = "elevenlabs" browser SpeechRecognition -> mic-session.js
+  //                                endpointing -> /api/chat -> Eliana ->
+  //                                POST /api/voice/tts (Mia) -> WebAudio playback.
+  //                 = "off"        no spoken output. Text works; the mic is
+  //                                still available for browser STT if enabled.
+  //
+  // The two never run at once. Switching disposes the previous provider's
+  // sockets / mic / AudioContext / pending audio BEFORE activating the next.
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const micBtn = $("#mic-btn"), micToggle = $("#mic-toggle"), ttsToggle = $("#tts-toggle");
   const partial = $("#partial-transcript");
 
   // spoken-replies (TTS) is INDEPENDENT of the mic — Eliana speaks whenever
-  // this is on, whether or not the mic is armed (bug #3). Client-owned; the
-  // server never flips it.
+  // this is on AND a spoken provider is selected. Client-owned.
   let ttsWanted = true;
 
-  let voiceEngine = "browser_webspeech";   // resolved by initVoiceEngine()
-  let humeFellBack = false;                 // a live Hume session dropped -> browser fallback is now speaking
+  const PROVIDERS = ["hume", "elevenlabs", "off"];
+  function loadProvider() {
+    try {
+      const v = localStorage.getItem("eliana_voice_provider");
+      if (PROVIDERS.includes(v)) return v;
+    } catch (_) {}
+    return "off";
+  }
+  let voiceProvider = loadProvider();      // user choice — survives session rotation
+  let humeAvailable = false;               // from /api/voice/backend
+  let elevenAvailable = false;             // from /api/voice/backend
+
+  // voiceEngine is DERIVED from the provider: Hume owns input under "hume",
+  // browser SpeechRecognition under "elevenlabs" / "off".
+  let voiceEngine = voiceProvider === "hume" ? "hume_evi_browser" : "browser_webspeech";
+  let humeFellBack = false;                 // a live Hume session dropped (output now OFF, not a silent fallback)
+  let humeDegraded = false, humeDegradedMsg = "";   // connected but no audio came back (tunnel suspect)
+  let greetedSession = null;                // session id we've already requested a greeting for
 
   // MicSession — the ONE place browser-speech mic state lives (three separate
   // concepts: micWanted / recognizing / ttsSpeaking) + deterministic silence-
@@ -439,49 +476,160 @@
   async function initVoiceEngine() {
     let b = null;
     try { b = await fetch("/api/voice/backend").then(r => r.json()); } catch {}
-    const humeAvail = !!(b && b.hume && b.hume.available);
-    voiceEngine = (humeOK && humeAvail) ? "hume_evi_browser" : "browser_webspeech";
-    if (voiceEngine === "browser_webspeech" && !SR) {
-      micBtn.disabled = true; micToggle.disabled = true;
-      micBtn.title = micToggle.title = "No voice engine available in this browser";
-      $("#voice-note").textContent = humeAvail
-        ? "Hume voice needs a Chromium browser with Web Audio + microphone permission."
-        : "Voice input needs Chrome/Edge. Text works everywhere.";
-    } else if (voiceEngine === "hume_evi_browser") {
-      $("#voice-note").textContent =
-        "Voice: real Hume EVI (STT, prosody, wardrobe voice). Tap the mic to start a session.";
-    } else {
-      $("#voice-note").textContent = humeAvail
-        ? "Voice: browser speech (Hume EVI available but not started — tap mic)."
-        : "Voice: browser speech engine (fallback — Hume not configured).";
-    }
-    refreshVoicePill();
+    humeAvailable = !!(b && b.providers && b.providers.hume && b.providers.hume.available) || !!(b && b.hume && b.hume.available);
+    elevenAvailable = !!(b && b.providers && b.providers.elevenlabs && b.providers.elevenlabs.available);
+    // a provider the user chose earlier but that is no longer configured -> Off
+    if (voiceProvider === "hume" && !(humeOK && humeAvailable)) voiceProvider = "off";
+    if (voiceProvider === "elevenlabs" && !elevenAvailable) voiceProvider = "off";
+    renderProviderSelector();
+    applyProviderState({ userInitiated: false });
   }
 
+  function renderProviderSelector() {
+    const seg = $("#voice-provider-seg"); if (!seg) return;
+    seg.querySelectorAll(".seg-btn").forEach(b => {
+      const p = b.dataset.prov;
+      b.classList.toggle("active", p === voiceProvider);
+      const unavail = (p === "hume" && !(humeOK && humeAvailable)) ||
+                      (p === "elevenlabs" && !elevenAvailable);
+      b.disabled = unavail;
+      b.title = unavail
+        ? (p === "hume" ? "Hume EVI not configured / not supported in this browser"
+                        : "ElevenLabs not configured (server keys missing)")
+        : "";
+    });
+    const note = $("#voice-provider-note");
+    if (note) note.textContent = {
+      hume: "Hume EVI owns mic, STT, prosody and voice. Tap the mic to open the session.",
+      elevenlabs: "Browser mic → Eliana → ElevenLabs (Mia). Key stays server-side.",
+      off: "No spoken replies. Text and browser voice input still work.",
+    }[voiceProvider] || "";
+  }
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest && e.target.closest("#voice-provider-seg .seg-btn");
+    if (b && !b.disabled) setVoiceProvider(b.dataset.prov);
+  });
+
+  // One spoken greeting per conversational SESSION, by the active provider, iff
+  // spoken replies are on. The SERVER latch (state.greeting_emitted) is
+  // authoritative — /api/voice/greeting returns {skipped:true} otherwise — so a
+  // provider switch / reconnect / mic toggle can never produce an extra one.
+  let greetingInFlight = false;
+  async function maybeSpeakGreeting() {
+    const sid = LIVE_STATE && LIVE_STATE.session && LIVE_STATE.session.id;
+    if (!sid || greetingInFlight) return;
+    if (greetedSession === sid) return;
+    if (voiceProvider === "off" || !ttsWanted) return;
+    if (voiceProvider === "hume") return;   // Hume greets via its own EVI bootstrap
+    if (voiceProvider === "elevenlabs" && !elevenAvailable) return;
+    if (LIVE_STATE.session.greeting_emitted) { greetedSession = sid; return; }
+    greetedSession = sid; greetingInFlight = true;
+    let acc = "";
+    try {
+      const resp = await fetch("/api/voice/greeting", { method: "POST" });
+      const reader = resp.body.getReader(); const dec = new TextDecoder(); let buf = "";
+      while (true) {
+        const { value, done } = await reader.read(); if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split("\n\n"); buf = parts.pop();
+        for (const p of parts) {
+          const line = p.split("\n").find(l => l.startsWith("data: "));
+          if (!line) continue;
+          const d = line.slice(6); if (d === "[DONE]") continue;
+          let o; try { o = JSON.parse(d); } catch { continue; }
+          if (o.skipped) { return; }
+          if (o.delta) acc += o.delta;
+          if (o.done && o.text) acc = o.text;
+        }
+      }
+    } catch (e) { vlog("[greeting] failed:", e && e.message || e); return; }
+    finally { greetingInFlight = false; }
+    if (acc.trim() && voiceOutputMode() === "elevenlabs") playElevenLabs(acc, ++replyGen);
+  }
+  window.__maybeSpeakGreeting = maybeSpeakGreeting;
+
+  // Apply the CURRENT voiceProvider: set the derived engine, tell the server,
+  // update every visible surface. Disposal of the OLD provider is done by
+  // setVoiceProvider before this runs.
+  function applyProviderState({ userInitiated }) {
+    voiceEngine = voiceProvider === "hume" ? "hume_evi_browser" : "browser_webspeech";
+    micSession && micSession.setListenDuringTts(voiceProvider === "elevenlabs");
+    const noSR = !SR;
+    if (voiceProvider === "off") {
+      $("#voice-note").textContent = noSR
+        ? "Spoken replies off. Voice input needs Chrome/Edge; text works everywhere."
+        : "Spoken replies off. Text works normally; tap the mic for voice input (no spoken reply).";
+    } else if (voiceProvider === "elevenlabs") {
+      $("#voice-note").textContent = noSR
+        ? "ElevenLabs (Mia) will speak replies, but voice INPUT needs Chrome/Edge."
+        : "Voice: browser mic in, ElevenLabs (Mia) out. Tap the mic and talk.";
+    } else { // hume
+      $("#voice-note").textContent = noSR
+        ? "Hume EVI needs a Chromium browser with Web Audio + microphone permission."
+        : "Voice: Hume EVI (real STT / prosody / wardrobe voice). Tap the mic to open a session.";
+    }
+    micBtn.disabled = micToggle.disabled = (noSR && voiceProvider !== "hume") || (voiceProvider === "hume" && !humeOK);
+    reflectVoiceUI(); refreshVoicePill();
+    postVoiceState({ provider: voiceProvider, tts_on: ttsWanted,
+                     engine: voiceEngine });
+  }
+
+  // THE provider switch. Disposes the outgoing provider fully, then activates
+  // the incoming one. Never leaves a Hume socket / ElevenLabs playback alive
+  // for a provider that is no longer selected.
+  async function setVoiceProvider(next, { userInitiated = true } = {}) {
+    if (!PROVIDERS.includes(next)) return;
+    const prev = voiceProvider;
+    if (next === prev) { renderProviderSelector(); return; }
+
+    // 1. dispose the OUTGOING provider
+    if (prev === "hume") {
+      humeFellBack = false;
+      try { stopHume(); } catch (_) {}
+      try { window.ElianaHumeVoice && window.ElianaHumeVoice.stop(); } catch (_) {}
+    } else if (prev === "elevenlabs") {
+      disposeEleven("provider switch");
+    }
+    // any half-spoken browser-STT buffer from the old mode is stale
+    if (micSession && micSession.micWanted && next !== "elevenlabs" && next !== "off") {
+      // keep the mic intent for elevenlabs/off; for hume the Hume session owns it
+    }
+
+    // 2. adopt the new provider. Deliberately does NOT reset the per-session
+    //    greeting guard — a provider switch must never generate an extra
+    //    greeting (only a real New Session does, via session-id change).
+    voiceProvider = next;
+    try { localStorage.setItem("eliana_voice_provider", next); } catch (_) {}
+    applyProviderState({ userInitiated });
+    renderProviderSelector();
+  }
+  window.__setVoiceProvider = setVoiceProvider;   // debug / tests
+
+  // The pill ALWAYS shows the real active provider — no masquerading.
   function refreshVoicePill() {
     const txt = $("#voice-pill-text"), pill = $("#voice-pill");
     if (!txt) return;
-    // short label (the pill is self-evidently the voice engine; the full story
-    // is in the tooltip). Keeps the top-bar control cluster narrow enough to
-    // never crowd the session / settings icons out.
-    const running = humeOK && window.ElianaHumeVoice.isRunning();
-    if (running) {
-      humeFellBack = false;
-      txt.textContent = "Hume EVI"; pill.classList.add("hume-live"); pill.classList.remove("hume-cfg");
-    } else if (humeFellBack) {
-      txt.textContent = "browser · Hume ↓"; pill.classList.add("hume-cfg"); pill.classList.remove("hume-live");
-    } else if (voiceEngine === "hume_evi_browser") {
-      txt.textContent = "Hume · idle"; pill.classList.add("hume-cfg"); pill.classList.remove("hume-live");
+    pill.classList.remove("hume-live", "hume-cfg", "eleven-live", "prov-off", "prov-degraded");
+    const humeRunning = humeOK && window.ElianaHumeVoice.isRunning();
+    let label, title, cls = "";
+    if (voiceProvider === "hume") {
+      if (humeRunning) { label = "Hume EVI"; cls = "hume-live";
+        title = "Live Hume EVI session — real STT / VAD / prosody / wardrobe voice; turns run through the in-process CLM."; }
+      else if (humeDegraded) { label = "Hume ⚠"; cls = "prov-degraded";
+        title = humeDegradedMsg || "Hume connected but no audio came back — the Custom-LM tunnel is likely unreachable."; }
+      else if (humeFellBack) { label = "Hume ✕"; cls = "prov-degraded";
+        title = "Hume EVI dropped. Spoken output is OFF until you reconnect (tap the mic) or pick ElevenLabs."; }
+      else { label = "Hume · idle"; cls = "hume-cfg";
+        title = "Hume EVI selected. Tap the mic to open the voice session."; }
+    } else if (voiceProvider === "elevenlabs") {
+      label = elevenSpeaking ? "ElevenLabs ▶" : "ElevenLabs";
+      cls = elevenSpeaking ? "eleven-live" : "hume-cfg";
+      title = "Browser mic in, ElevenLabs (Mia) out. API key stays server-side.";
     } else {
-      txt.textContent = "browser"; pill.classList.remove("hume-live", "hume-cfg");
+      label = "voice off"; cls = "prov-off";
+      title = "Spoken replies off. Text + (optional) browser voice input still work.";
     }
-    pill.title = running
-      ? "Live Hume EVI session — real STT / VAD / prosody / wardrobe voice; turns run through the in-process CLM on the shared Eliana session."
-      : humeFellBack
-        ? "Hume EVI dropped mid-session — voice output is browser speech now. Tap the mic to reconnect Hume."
-      : voiceEngine === "hume_evi_browser"
-        ? "Hume EVI is configured and wired. Tap the mic to open a voice session."
-        : "Browser speech engine (fallback). The CLI Hume path (executor.py --voice) is separate.";
+    txt.textContent = label; if (cls) pill.classList.add(cls); pill.title = title;
   }
 
   // ── Hume voice transcript ownership ──
@@ -537,26 +685,32 @@
     // self-echo guard; no text bubble here — the canonical WS push renders it.
     onAssistant(text) { try { window.ElianaVoiceText && window.ElianaVoiceText.registerAssistantSpeech(text); } catch (_) {} },
     onLevel(rms) { setAudioLevel(rms); },
-    // Hume dropped mid-session. Make the fallback VISIBLE — never let a broken
-    // Hume connection hide behind browser speech while the UI still says Hume.
+    // Hume connected + heard the user but no audio_output arrived within the
+    // watchdog window -> the Custom-LM tunnel is the suspect, not the browser.
+    onDegraded(msg) {
+      humeDegraded = true; humeDegradedMsg = msg;
+      $("#voice-note").textContent = "⚠ " + msg
+        + " Nothing is being spoken. Check the Hume dashboard config's Custom-LM URL / tunnel, "
+        + "or switch to ElevenLabs in Settings.";
+      refreshVoicePill(); clearVoiceHint(); setAudioLevel(0);
+      app.dataset.phase = "idle"; setTextFlash($("#tb-status"), "Ready");
+    },
+    // Hume errored/dropped. NO silent fallback to another spoken provider —
+    // spoken output goes OFF and the failure is shown.
     onError(msg) {
-      humeFellBack = true;
+      humeFellBack = true; humeDegraded = false;
       $("#voice-note").textContent = "⚠ Hume EVI error — " + msg
-        + (SR ? ". Voice output has fallen back to browser speech (tap the mic to retry Hume)."
-              : ". No browser fallback in this browser.");
-      voiceEngine = SR ? "browser_webspeech" : "hume_evi_browser";
+        + ". Spoken output is OFF. Tap the mic to retry Hume, or pick ElevenLabs / Off in Settings.";
       reflectVoiceUI(); refreshVoicePill(); clearVoiceHint();
       try { window.ElianaVoiceText && window.ElianaVoiceText.endAssistantSpeech(); } catch (_) {}
-      postVoiceState({ engine: voiceEngine === "browser_webspeech" ? "browser_webspeech" : null, mic_on: false });
+      postVoiceState({ engine: null, mic_on: false });
     },
     onClose(code, reason) {
-      const unexpected = code && code !== 1000;
-      if (unexpected) {
-        humeFellBack = true;
+      if (code && code !== 1000) {
+        humeFellBack = true; humeDegraded = false;
         $("#voice-note").textContent = "⚠ Hume EVI disconnected (" + code
-          + (reason ? " " + reason : "") + "). "
-          + (SR ? "Voice output is now browser speech — tap the mic to reconnect Hume." : "");
-        voiceEngine = SR ? "browser_webspeech" : "hume_evi_browser";
+          + (reason ? " " + reason : "") + "). Spoken output is OFF — tap the mic to reconnect, "
+          + "or choose ElevenLabs / Off in Settings.";
       }
       clearVoiceHint();
       reflectVoiceUI(); refreshVoicePill(); setAudioLevel(0);
@@ -574,12 +728,15 @@
   // the top-bar mic toggle, or leaving the page. ──
   let humeBusy = false;   // re-entrancy guard around start()/stop()
   async function startHume() {
+    if (voiceProvider !== "hume") return;   // only Hume-provider opens a Hume session
     if (humeBusy || window.ElianaHumeVoice.isRunning()) return;
     humeBusy = true;
+    humeFellBack = false; humeDegraded = false; humeDegradedMsg = "";
     // Hume owns BOTH mic and output for this session — make sure the browser
-    // Web-Speech mic session is fully stood down so it can't also capture the
-    // mic, submit to /api/chat, or run speechSynthesis alongside Hume.
+    // mic session is fully stood down so it can't also capture the mic or
+    // submit to /api/chat alongside Hume. ElevenLabs playback is disposed too.
     if (micSession && micSession.micWanted) micSession.disableMic();
+    disposeEleven("hume start");
     voiceEngine = "hume_evi_browser";
     reflectVoiceUI();
     $("#voice-note").textContent = "Connecting to Hume EVI…";
@@ -621,16 +778,22 @@
   }
 
   function reflectVoiceUI() {
-    const hume = voiceEngine === "hume_evi_browser";
+    const hume = voiceProvider === "hume";
     const micOn = hume
       ? !!(humeOK && (window.ElianaHumeVoice.isRunning() || window.ElianaHumeVoice.state === "connecting"))
       : !!(micSession && micSession.micWanted);
+    const spokenOn = ttsWanted && voiceProvider !== "off";
     micToggle.classList.toggle("on", micOn);
-    ttsToggle.classList.toggle("on", ttsWanted);
+    ttsToggle.classList.toggle("on", spokenOn);
+    ttsToggle.title = voiceProvider === "off"
+      ? "Spoken replies (choose a provider in Settings)" : "Spoken replies (TTS)";
     $("#bs-voice").textContent = micOn ? "On" : "Off";
     $("#bs-voice").className = micOn ? "bs-on" : "bs-off";
-    $("#bs-tts").textContent = ttsWanted ? "On" : "Off";
-    $("#bs-tts").className = ttsWanted ? "bs-on" : "bs-off";
+    $("#bs-tts").textContent = spokenOn ? "On" : "Off";
+    $("#bs-tts").className = spokenOn ? "bs-on" : "bs-off";
+    const tv = $("#bs-tts-voice");
+    if (tv) { tv.textContent = { hume: "Hume", elevenlabs: "Mia", off: "—" }[voiceProvider];
+      tv.className = voiceProvider === "off" ? "bs-off" : "bs-on"; }
     if (!hume) micBtn.classList.toggle("recording", !!(micSession && micSession.recognizing));
   }
 
@@ -681,9 +844,16 @@
 
   micSession = createMicSession({
     graceMs: 1000,                    // silence grace before a spoken turn submits — tune here
+    keepListeningDuringTts: voiceProvider === "elevenlabs",  // barge-in during Mia playback
     startRecognition: _startRecognition,
     stopRecognition: _stopRecognition,
-    submitTurn: (text) => { vlog("[mic] SUBMIT ->", JSON.stringify(text)); sendTurn(text, "voice"); },
+    submitTurn: (text) => {
+      // a turn finalized while Eliana is still speaking (ElevenLabs) is a
+      // genuine BARGE-IN — the self-echo guard already dropped pure echo, so
+      // this is materially different speech: stop the old audio, submit it.
+      if (elevenSpeaking) { vlog("[mic] barge-in during ElevenLabs playback"); disposeEleven("barge-in"); }
+      vlog("[mic] SUBMIT ->", JSON.stringify(text)); sendTurn(text, "voice");
+    },
     sanitize: sanitizeVoiceText,
     log: (ev, data) => vlog("[mic]", ev, data === undefined ? "" : data),
     onChange: (s) => {
@@ -695,7 +865,7 @@
         partial.hidden = true; partial.textContent = "";
         postPartial("", false);
       }
-      if (s.micStalled && voiceEngine === "browser_webspeech") {
+      if (s.micStalled && voiceProvider !== "hume") {
         $("#voice-note").textContent = "⚠ Microphone unavailable (permission denied or no device). "
           + "Grant mic access and tap the mic again.";
       }
@@ -713,7 +883,7 @@
   // its own VAD). Web Speech mode: press-and-hold to talk, or tap to toggle armed.
   let holdTimer = null, wasHold = false;
   micBtn.addEventListener("pointerdown", (e) => {
-    if (voiceEngine === "hume_evi_browser") return;
+    if (voiceProvider === "hume") return;
     e.preventDefault(); wasHold = false;
     holdTimer = setTimeout(() => { wasHold = true; micSession.enableMic(); }, 180);
   });
@@ -722,13 +892,13 @@
     if (wasHold) { wasHold = false; micSession.endTurnNow(false); }  // release = send now + mic off
   });
   micBtn.addEventListener("click", () => {
-    if (voiceEngine === "hume_evi_browser") { micButtonHume(); return; }
+    if (voiceProvider === "hume") { micButtonHume(); return; }
     if (wasHold) { wasHold = false; return; }
     micSession.toggleMic();          // tap = toggle armed; OFF discards a half-spoken buffer
   });
   micToggle.addEventListener("click", () => {
-    if (voiceEngine === "hume_evi_browser") {
-      // the top-bar mic icon is the explicit session on/off switch
+    if (voiceProvider === "hume") {
+      // the top-bar mic icon is the explicit Hume session on/off switch
       if (window.ElianaHumeVoice.isRunning() || window.ElianaHumeVoice.state === "connecting") stopHume();
       else startHume();
       return;
@@ -736,87 +906,168 @@
     micSession.toggleMic();
   });
   ttsToggle.addEventListener("click", () => {
-    ttsWanted = !ttsWanted; reflectVoiceUI(); postVoiceState({ tts_on: ttsWanted });
-    if (!ttsWanted && "speechSynthesis" in window) speechSynthesis.cancel();
+    ttsWanted = !ttsWanted;
+    if (!ttsWanted) { disposeEleven("tts off"); try { window.speechSynthesis && speechSynthesis.cancel(); } catch (_) {} }
+    reflectVoiceUI(); refreshVoicePill(); postVoiceState({ tts_on: ttsWanted });
   });
 
-  // TTS — frontend OWNS the SPEAKING -> listening/idle transition (only it knows
-  // when the audio actually finished). Backend phase is advisory. Spoken replies
-  // are INDEPENDENT of the mic: this runs whenever `ttsWanted`, and only the
-  // FINAL `micSession.ttsEnded()` decides whether to resume listening — which it
-  // does iff the user still wants the mic on (bug #3). Web-Speech voice turns
-  // only.
-  // ── voice OUTPUT ownership ─────────────────────────────────────────────────
-  // Exactly ONE provider speaks a given assistant turn. If a healthy Hume EVI
-  // session is live it owns output (it speaks via audio_output frames); the
-  // browser speechSynthesis fallback then MUST stay silent for that turn.
+  // ══════════════ voice OUTPUT ownership — exactly one rendition ══════════════
+  // "hume"       a LIVE Hume EVI session speaks the turn (audio_output frames).
+  // "elevenlabs" POST /api/voice/tts streams Mia's audio, played via WebAudio.
+  // "off"        nothing is spoken.
+  // There is NO "browser_tts" production mode — browser speechSynthesis is never
+  // a silent fallback (a dev-only helper is kept at the bottom of this file).
   function voiceOutputMode() {
-    if (voiceEngine === "hume_evi_browser" && humeOK && window.ElianaHumeVoice.isRunning())
-      return "hume";
-    return ttsWanted ? "browser_tts" : "off";
+    if (voiceProvider === "hume")
+      return (humeOK && window.ElianaHumeVoice.isRunning()) ? "hume" : "off";
+    if (voiceProvider === "elevenlabs")
+      return (ttsWanted && elevenAvailable) ? "elevenlabs" : "off";
+    return "off";
   }
-  window.__voiceOutputMode = voiceOutputMode;   // debug
+  window.__voiceOutputMode = voiceOutputMode;   // debug / tests
 
-  function speakReply(text) {
+  // ── ElevenLabs playback: one WebAudio graph, one generation guard ──────────
+  let elevenAudioCtx = null, elevenAnalyser = null, elevenBuf = null;
+  let elevenSource = null, elevenController = null, elevenRaf = 0;
+  let elevenSpeaking = false;
+  let replyGen = 0;                     // bumped for every assistant rendition
+  window.__elevenState = () => ({ speaking: elevenSpeaking, gen: replyGen,
+    ctx: !!elevenAudioCtx, src: !!elevenSource, controller: !!elevenController });
+
+  function elevenCtx() {
+    if (!elevenAudioCtx || elevenAudioCtx.state === "closed") {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      elevenAudioCtx = new AC();
+      elevenAnalyser = elevenAudioCtx.createAnalyser();
+      elevenAnalyser.fftSize = 512;
+      elevenBuf = new Float32Array(elevenAnalyser.fftSize);
+      elevenAnalyser.connect(elevenAudioCtx.destination);
+    }
+    if (elevenAudioCtx.state === "suspended") elevenAudioCtx.resume().catch(() => {});
+    return elevenAudioCtx;
+  }
+
+  // Fully stop any ElevenLabs synthesis + playback. Safe to call repeatedly.
+  function disposeEleven(why) {
+    if (elevenController) { try { elevenController.abort(); } catch (_) {} elevenController = null; }
+    if (elevenSource) { try { elevenSource.onended = null; elevenSource.stop(); } catch (_) {} elevenSource = null; }
+    if (elevenRaf) { cancelAnimationFrame(elevenRaf); elevenRaf = 0; }
+    if (elevenSpeaking) { elevenSpeaking = false;
+      try { window.ElianaVoiceText && window.ElianaVoiceText.endAssistantSpeech(); } catch (_) {} }
+    setAudioLevel(0);
+    if (why) vlog("[eleven] disposed:", why);
+    // release the AudioContext when we're not the active provider
+    if (voiceProvider !== "elevenlabs" && elevenAudioCtx && elevenAudioCtx.state !== "closed") {
+      try { elevenAudioCtx.close(); } catch (_) {}
+      elevenAudioCtx = null; elevenAnalyser = null;
+    }
+  }
+  window.__disposeEleven = disposeEleven;
+
+  async function playElevenLabs(text, gen) {
     text = (text || "").trim();
-    const mode = voiceOutputMode();
-    if (mode !== "browser_tts") {
-      // Hume owns this turn (or Spoken Replies is off). Do NOT run browser TTS —
-      // that is the "another/fallback voice speaks instead" bug. Just settle the
-      // phase so the UI doesn't stick on "Speaking".
-      vlog("[voice] speakReply -> no browser TTS; output owner =", mode);
-      micSession.ttsEnded();
-      const next = micSession.micWanted ? "listening" : "idle";
-      app.dataset.phase = mode === "hume" ? app.dataset.phase : next;
-      if (mode !== "hume") { $("#tb-status").textContent = next === "listening" ? "Listening" : "Ready"; pushAvatar(); }
-      return;
-    }
-    // browser TTS owns it — register what she is about to say for the self-echo
-    // guard (mic re-hearing speechSynthesis output).
+    if (!text) { settleAfterSpeak(); return; }
+    disposeEleven("new rendition");            // cancel any prior in-flight
+    replyGen = gen;
+    // register ACTUAL playback text for the self-echo guard; endAssistantSpeech
+    // fires when the audio really ends (or is aborted).
     try { window.ElianaVoiceText && window.ElianaVoiceText.registerAssistantSpeech(text); } catch (_) {}
-    // mark TTS active up front so no recognition restart races the audio.
-    micSession.ttsStarted();
-    let resolved = false, raf = 0;
-    const done = () => {
-      if (resolved) return;
-      resolved = true;
-      cancelAnimationFrame(raf); setAudioLevel(0);
-      try { window.ElianaVoiceText && window.ElianaVoiceText.endAssistantSpeech(); } catch (_) {}
-      micSession.ttsEnded();      // clears ttsSpeaking; resumes listening IFF micWanted
-      const next = micSession.micWanted ? "listening" : "idle";
-      app.dataset.phase = next;
-      $("#tb-status").textContent = next === "listening" ? "Listening" : "Ready";
-      pushAvatar();
-    };
-    // ALWAYS resolve the SPEAKING phase after a bounded window, even if the
-    // speech engine drops onstart/onend/onerror (or has no installed voices).
-    const cap = Math.min(60000, 2000 + text.length * 60);
-    setTimeout(done, cap);
+    micSession.ttsStarted();                   // pause our own recognition briefly
+    elevenSpeaking = true; refreshVoicePill();
+    app.dataset.phase = "speaking"; $("#tb-status").textContent = "Speaking"; pushAvatar("speaking");
 
-    if (!ttsWanted || !("speechSynthesis" in window) || !text || !speechSynthesis.getVoices().length) {
-      // no usable TTS — hold "speaking" briefly so the transition reads, then resolve
-      app.dataset.phase = "speaking"; $("#tb-status").textContent = "Speaking";
-      pushAvatar("speaking");
-      setTimeout(done, Math.min(6000, 900 + text.length * 22));
-      return;
+    const ctrl = new AbortController(); elevenController = ctrl;
+    let resp;
+    try {
+      resp = await fetch("/api/voice/tts", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text, turn_id: gen }), signal: ctrl.signal,
+      });
+    } catch (e) {
+      if (e && e.name === "AbortError") return;      // superseded / switched
+      return onElevenError("request failed: " + (e && e.message || e));
     }
-    try { speechSynthesis.cancel(); } catch {}
-    const u = new SpeechSynthesisUtterance(text);
-    u.rate = 1.03; u.pitch = 1.0;
-    let env = 0.2;
-    const pump = () => {
-      if (resolved) { setAudioLevel(0); return; }
-      env = Math.max(0.14, env * 0.8 + (Math.random() - 0.5) * 0.08);
-      setAudioLevel(env);
-      raf = requestAnimationFrame(pump);
+    if (gen !== replyGen) return;                    // a newer turn took over
+    if (!resp.ok) {
+      let msg = "HTTP " + resp.status;
+      try { const j = await resp.json(); if (j && j.error) msg = j.error; } catch (_) {}
+      return onElevenError(msg);
+    }
+    let audioBuf;
+    try {
+      const arr = await resp.arrayBuffer();
+      if (gen !== replyGen) return;
+      audioBuf = await elevenCtx().decodeAudioData(arr.slice(0));
+    } catch (e) {
+      if (ctrl.signal.aborted || gen !== replyGen) return;
+      return onElevenError("decode failed: " + (e && e.message || e));
+    }
+    if (gen !== replyGen || ctrl.signal.aborted) return;
+
+    const src = elevenCtx().createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(elevenAnalyser);
+    elevenSource = src;
+    // feed the shared avatar audio-level from the real playback
+    const tick = () => {
+      if (elevenSource !== src) return;
+      elevenAnalyser.getFloatTimeDomainData(elevenBuf);
+      let s = 0; for (let i = 0; i < elevenBuf.length; i++) s += elevenBuf[i] * elevenBuf[i];
+      setAudioLevel(Math.min(1, Math.sqrt(s / elevenBuf.length) * 2.4));
+      elevenRaf = requestAnimationFrame(tick);
     };
-    u.onstart = () => { app.dataset.phase = "speaking";
-      $("#tb-status").textContent = "Speaking"; pushAvatar("speaking"); pump(); };
-    u.onboundary = () => { env = 0.95; };
-    u.onerror = done;
-    u.onend = done;
-    speechSynthesis.speak(u);
+    src.onended = () => {
+      if (elevenSource !== src) return;             // already superseded
+      elevenSource = null; elevenController = null;
+      if (elevenRaf) { cancelAnimationFrame(elevenRaf); elevenRaf = 0; }
+      elevenSpeaking = false; setAudioLevel(0);
+      try { window.ElianaVoiceText && window.ElianaVoiceText.endAssistantSpeech(); } catch (_) {}
+      refreshVoicePill();
+      settleAfterSpeak();
+    };
+    try { src.start(); tick(); } catch (e) { onElevenError("playback failed: " + (e && e.message || e)); }
   }
+
+  function onElevenError(msg) {
+    vlog("[eleven] error:", msg);
+    $("#voice-note").textContent = "⚠ ElevenLabs voice error — " + msg
+      + ". Spoken reply skipped; text is unaffected. Pick another provider in Settings if this persists.";
+    disposeEleven("error");
+    elevenSpeaking = false; refreshVoicePill();
+    settleAfterSpeak();
+  }
+
+  // resolve the SPEAKING -> listening/idle phase after any spoken rendition
+  function settleAfterSpeak() {
+    micSession.ttsEnded();                  // clears ttsSpeaking; resumes listening iff micWanted
+    const next = micSession.micWanted ? "listening" : "idle";
+    app.dataset.phase = next;
+    $("#tb-status").textContent = next === "listening" ? "Listening" : "Ready";
+    pushAvatar();
+  }
+
+  // Called by sendTurn() after a voice turn's /api/chat completes (browser-STT
+  // path only — Hume drives its own output). Routes to the selected provider;
+  // NEVER browser speechSynthesis.
+  function speakReply(text) {
+    const mode = voiceOutputMode();
+    if (mode === "elevenlabs") { playElevenLabs(text, ++replyGen); return; }
+    // "hume" here would be unusual (a browser-STT turn while Hume is the provider)
+    // and "off" -> nothing. Either way, just settle the phase.
+    vlog("[voice] speakReply -> no local TTS; output owner =", mode);
+    settleAfterSpeak();
+  }
+  window.__speakReply = speakReply;
+
+  // DEV-ONLY: browser speechSynthesis. NOT wired into any production path
+  // (see CHECKPOINT 2B — no silent browser-TTS fallback). Kept for local
+  // debugging via window.__devBrowserSpeak("...").
+  window.__devBrowserSpeak = function (text) {
+    if (!("speechSynthesis" in window)) return;
+    try { speechSynthesis.cancel(); } catch (_) {}
+    speechSynthesis.speak(new SpeechSynthesisUtterance((text || "").trim()));
+  };
+
   reflectVoiceUI();
 
   // ─────────────────────────── inspector (INLINE, right column) ───────────────────────────
@@ -825,6 +1076,7 @@
   async function openInspector(turnId, tab) {
     selectedTurn = turnId;
     inspecting = true;
+    delete app.dataset.view;
     app.dataset.inspect = "1";
     $$(".msg.selected").forEach(n => n.classList.remove("selected"));
     const node = $(`#transcript .msg[data-id="${turnId}"]`);
@@ -841,6 +1093,7 @@
   function returnToLive() {
     inspecting = false;
     delete app.dataset.inspect;
+    delete app.dataset.view;
     selectedTurn = null;
     $$(".msg.selected").forEach(n => n.classList.remove("selected"));
     setSideNav("live");
@@ -928,12 +1181,64 @@
   $$(".sn-btn").forEach(b => b.addEventListener("click", () => {
     const nav = b.dataset.nav;
     if (nav === "live") { returnToLive(); return; }
+    if (nav === "profile") { openProfile(); return; }
     const last = [...$$("#transcript .msg.assistant.inspectable")].pop();
     if (last) openInspector(last.dataset.id, nav);
-    else { setSideNav(nav); app.dataset.inspect = "1"; inspecting = true;
+    else { setSideNav(nav); delete app.dataset.view; app.dataset.inspect = "1"; inspecting = true;
       $("#insp-body").innerHTML = `<div class="insp-empty">no inspectable Eliana turn yet — say something first.</div>`;
       $("#insp-sub").textContent = "—"; }
   }));
+
+  // ── Personality Profile — read-only view over the live memory stores ──
+  const PROF_GROUPS = [
+    ["user", "User", "What Eliana currently believes about you — traits, preferences, communication tendencies."],
+    ["relationship", "Relationship", "Norms, running jokes, unresolved disagreements, trust, shared events."],
+    ["eliana_self", "Eliana · self", "Eliana's own judgments, preferences, boundaries, commitments, changes of mind."],
+    ["relevant_memories", "Relevant memories", "The most established / important atomic memories feeding the profile."],
+  ];
+  function profRow(e) {
+    const meta = [];
+    if (e.strength) meta.push(`<span class="prof-strength ${esc(e.strength)}">${esc(e.strength)}</span>`);
+    if (e.stability && e.stability !== e.strength) meta.push(esc(e.stability));
+    if (e.kind) meta.push(esc(e.kind));
+    if (e.confidence != null) meta.push(`conf ${fmt(e.confidence)}`);
+    if (e.observation_count) meta.push(`×${e.observation_count} obs`);
+    if (e.contradiction_count) meta.push(`${e.contradiction_count} contra`);
+    if (e.source_turn_count) meta.push(`${e.source_turn_count} src`);
+    if (e.importance != null && e.observation_count == null) meta.push(`imp ${fmt(e.importance)}`);
+    return `<div class="prof-row"><div class="prof-text">${esc(e.text || "")}</div>
+      <div class="prof-meta">${meta.join(" · ")}</div></div>`;
+  }
+  async function openProfile() {
+    inspecting = true; app.dataset.view = "profile"; delete app.dataset.inspect;
+    setSideNav("profile");
+    $("#prof-body").innerHTML = `<div class="insp-empty">loading profile…</div>`;
+    let p; try { p = await (await fetch("/api/personality-profile")).json(); }
+    catch { p = { error: "failed to load" }; }
+    if (!p || p.error) { $("#prof-body").innerHTML = `<div class="insp-empty">${esc((p && p.error) || "no data")}</div>`; return; }
+    const c = p.counts || {};
+    $("#prof-sub").textContent =
+      `read-only · ${c.user_model || 0} user · ${c.relationship || 0} rel · ${c.self_model || 0} self · ${c.memories || 0} mem`;
+    let html = `<div class="insp-note">${esc(p.note || "")}</div>`;
+    for (const [key, title, blurb] of PROF_GROUPS) {
+      const rows = p[key] || [];
+      html += `<div class="insp-section"><h4>${esc(title)} <span class="prof-count">${rows.length}</span></h4>
+        <div class="insp-note">${esc(blurb)}</div>`;
+      html += rows.length ? rows.map(profRow).join("")
+        : `<div class="prof-empty">nothing active in this group yet</div>`;
+      html += `</div>`;
+    }
+    if ((p.open_threads || []).length) {
+      html += `<div class="insp-section"><h4>Open threads <span class="prof-count">${p.open_threads.length}</span></h4>`
+        + p.open_threads.map(t => `<div class="prof-row"><div class="prof-text">${esc(t.topic)}</div>
+          <div class="prof-meta">${esc(t.status)} · imp ${fmt(t.importance)}${t.source_turn_count ? " · " + t.source_turn_count + " src" : ""}</div></div>`).join("")
+        + `</div>`;
+    }
+    if ((p.narrative || "").trim())
+      html += `<div class="insp-section"><h4>Narrative</h4><div class="prof-narr">${esc(p.narrative)}</div></div>`;
+    $("#prof-body").innerHTML = html;
+  }
+  $("#prof-return-live").addEventListener("click", returnToLive);
 
   // settings popover (reduce motion + renderer readout)
   const settingsToggle = $("#settings-toggle"), settingsPop = $("#settings-pop");

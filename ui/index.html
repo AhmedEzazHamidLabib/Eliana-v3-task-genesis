@@ -32,6 +32,7 @@
         <button class="sn-btn active" data-nav="live"><span class="sn-ico">❝</span>Conversation</button>
         <button class="sn-btn" data-nav="STATE"><span class="sn-ico">◷</span>State</button>
         <button class="sn-btn" data-nav="CONTEXT"><span class="sn-ico">❖</span>Memory</button>
+        <button class="sn-btn" data-nav="profile"><span class="sn-ico">☉</span>Profile</button>
         <button class="sn-btn" data-nav="EVALUATOR"><span class="sn-ico">⚖</span>Evaluator</button>
         <button class="sn-btn" data-nav="PROMPT"><span class="sn-ico">✎</span>Prompt</button>
         <button class="sn-btn" data-nav="RUNTIME"><span class="sn-ico">⧗</span>Runtime</button>
@@ -88,6 +89,15 @@
       <!-- popovers live INSIDE the top-bar (its positioned box) so they anchor
            to its bottom edge regardless of whether the bar wraps to two rows -->
       <div class="settings-pop" id="settings-pop" hidden>
+        <div class="sp-field">
+          <div class="sp-field-label">Voice output</div>
+          <div class="seg" id="voice-provider-seg" role="group" aria-label="Voice output provider">
+            <button class="seg-btn" data-prov="hume">Hume</button>
+            <button class="seg-btn" data-prov="elevenlabs">ElevenLabs</button>
+            <button class="seg-btn" data-prov="off">Off</button>
+          </div>
+          <div class="sp-field-note" id="voice-provider-note"></div>
+        </div>
         <label><input type="checkbox" id="reduced-motion-toggle" /> Reduce avatar motion</label>
         <div class="settings-note">Renderer: <b id="settings-renderer">…</b></div>
       </div>
@@ -204,6 +214,18 @@
         <button class="insp-tab" data-tab="RUNTIME">Runtime</button>
       </nav>
       <div class="insp-body" id="insp-body"></div>
+    </div>
+
+    <!-- ── PERSONALITY PROFILE (read-only; grouped from the live stores) ── -->
+    <div id="right-profile" hidden>
+      <div class="insp-head">
+        <div>
+          <div class="insp-title">Personality Profile</div>
+          <div class="insp-sub" id="prof-sub">read-only · no LLM call · no embeddings</div>
+        </div>
+        <button id="prof-return-live" class="return-live">&#8592; Live</button>
+      </div>
+      <div class="insp-body" id="prof-body"></div>
     </div>
 
   </aside>

@@ -290,8 +290,15 @@ _LIVE = {
     # which voice engine the browser currently has active:
     #   None                 — no mic session
     #   "hume_evi_browser"    — real Hume EVI (mic->Hume->mounted CLM->Terra->Hume voice)
-    #   "browser_webspeech"   — the SpeechRecognition/speechSynthesis fallback
+    #   "browser_webspeech"   — browser SpeechRecognition for STT (used with the
+    #                           ElevenLabs and Off providers)
     "voice_engine": None,
+    # the user-chosen VOICE OUTPUT provider (persisted in the browser's
+    # localStorage; the server just mirrors what the browser POSTs):
+    #   "hume"       — Hume EVI owns input + output
+    #   "elevenlabs" — browser STT in, ElevenLabs (Mia) out
+    #   "off"        — no spoken output (text + optional browser STT still work)
+    "voice_provider": "off",
 }
 
 _STATUS_LABEL = {
@@ -452,10 +459,18 @@ def _runtime_view() -> dict:
             }
         except Exception:
             pass
-    voice = None
+    voice = {"selected_provider": _LIVE.get("voice_provider", "off"),
+             "engine": _LIVE.get("voice_engine"),
+             "mic_on": _LIVE.get("voice_mic_on"), "tts_on": _LIVE.get("voice_tts_on")}
     try:
         import eliana_voice
-        voice = {"clm": eliana_voice.clm_stats(), "current_facet": eliana_voice.get_current_voice()}
+        voice["clm"] = eliana_voice.clm_stats()
+        voice["current_facet"] = eliana_voice.get_current_voice()
+    except Exception:
+        pass
+    try:
+        import eliana_tts
+        voice["elevenlabs"] = eliana_tts.status()
     except Exception:
         pass
     return {
@@ -469,15 +484,32 @@ def _runtime_view() -> dict:
     }
 
 
+def _hume_clm_diag() -> dict:
+    """Whether Hume's servers are actually reaching our in-process CLM. If the
+    browser Hume socket is connected and sending user_message but this counter
+    never moves, the dashboard config's Custom-LM URL / public tunnel is the
+    problem — not the browser pipeline. No secrets."""
+    try:
+        import eliana_voice
+        s = eliana_voice.clm_stats()
+        return {
+            "clm_requests_seen": int(s.get("seq", 0) or 0),
+            "clm_requests_active": int(s.get("active", 0) or 0),
+            "last_clm_completed_at": s.get("last_completed"),
+            "clm_mount": "/hume/chat/completions (this process, shared session)",
+        }
+    except Exception:
+        return {"clm_requests_seen": None}
+
+
 def _voice_backend_status() -> dict:
-    """Ground truth about voice engines.
+    """Ground truth about voice engines and the selected OUTPUT provider.
 
     `active` reflects what the browser client is CURRENTLY running
-    (`_LIVE["voice_engine"]`, which the browser POSTs to /api/voice/state):
-    "hume_evi_browser" once a real Hume EVI session is open, "browser_webspeech"
-    for the SpeechRecognition/speechSynthesis fallback, or null when idle.
-    `hume.available` says whether the real Hume path CAN be used from this UI.
-    The CLI/Hume path (`python executor.py --voice`) is separate and untouched."""
+    (`_LIVE["voice_engine"]`): "hume_evi_browser" once a real Hume EVI session is
+    open, "browser_webspeech" for the browser SpeechRecognition path, or null.
+    `selected_provider` is the user's Hume|ElevenLabs|Off choice. The CLI Hume
+    path (`python executor.py --voice`) is separate and untouched."""
     have_key = bool(os.getenv("HUME_API_KEY"))
     have_secret = bool(os.getenv("HUME_SECRET_KEY"))
     have_config = bool(os.getenv("HUME_CONFIG_ID"))
@@ -488,14 +520,27 @@ def _voice_backend_status() -> dict:
     # point at a public tunnel to /hume/chat/completions; that is an operator
     # step, so we report capability, not reachability.
     hume_available = have_key and have_secret and have_config
+    try:
+        import eliana_tts
+        eleven = eliana_tts.status()
+    except Exception as e:  # pragma: no cover
+        eleven = {"provider": "elevenlabs", "configured": False,
+                  "reason": f"eliana_tts unavailable: {type(e).__name__}: {e}"}
+    selected = _LIVE.get("voice_provider", "off")
     return {
         "active": engine,
+        "selected_provider": selected,
         "active_label": {
             "hume_evi_browser": "Hume EVI (browser) — real STT / VAD / prosody / wardrobe voice; "
                                 "turns run through the in-process CLM on the shared Eliana session.",
-            "browser_webspeech": "Browser Web Speech (SpeechRecognition + speechSynthesis) — fallback stand-in, not Hume.",
+            "browser_webspeech": "Browser SpeechRecognition for STT (used with the ElevenLabs and Off providers).",
         }.get(engine, "idle — no voice session"),
-        "preferred": "hume_evi_browser" if hume_available else "browser_webspeech",
+        "preferred": "hume" if hume_available else ("elevenlabs" if eleven.get("configured") else "off"),
+        "providers": {
+            "hume": {"available": hume_available},
+            "elevenlabs": {"available": bool(eleven.get("configured"))},
+            "off": {"available": True},
+        },
         "hume": {
             "available": hume_available,
             "configured": have_key and have_secret,
@@ -504,13 +549,14 @@ def _voice_backend_status() -> dict:
             "token_endpoint_available": have_key and have_secret,
             "browser_client_wired": True,
             "clm_mount": "/hume/chat/completions (in this process, shared Session + ElianaState)",
+            "clm_diagnostics": _hume_clm_diag(),
             "reason": ("Hume EVI browser voice is wired: token via POST /api/voice/hume/token, "
                        "browser client ui/hume-voice.js, CLM mounted in-process. Hume's config "
                        "CLM URL must still point at a public tunnel to /hume/chat/completions."
                        if hume_available else
-                       "HUME_API_KEY / HUME_SECRET_KEY / HUME_CONFIG_ID not all set — "
-                       "falls back to browser Web Speech."),
+                       "HUME_API_KEY / HUME_SECRET_KEY / HUME_CONFIG_ID not all set."),
         },
+        "elevenlabs": eleven,
         "cli_hume_voice_path": "unaffected — python executor.py --voice still uses the real "
                                "Hume EVI + CLM adapter (eliana_voice.py) with its own entrypoint.",
     }
@@ -610,6 +656,8 @@ def build_ui_state(*, include_conversation: bool = True) -> dict:
             "last_turn_id": _LIVE["last_turn_id"],
             "voice_mic_on": _LIVE["voice_mic_on"],
             "voice_tts_on": _LIVE["voice_tts_on"],
+            "voice_provider": _LIVE["voice_provider"],
+            "voice_engine": _LIVE["voice_engine"],
         },
         "cognition": {
             "mode": _LIVE["route"] or "CONVERSATIONAL",
@@ -806,6 +854,7 @@ async def _state_poller():
                 bool(pp is not None and not pp.done()),
                 _LIVE["phase"], _LIVE["route"], _LIVE["streaming"],
                 _LIVE["voice_mic_on"], _LIVE["voice_tts_on"],
+                _LIVE["voice_provider"], _LIVE["voice_engine"],
                 (len(st.history.turns) if st else 0),
             )
             if sig != last_sig:
@@ -837,10 +886,13 @@ def _broadcast_soon(kind: str, payload):
         asyncio.get_running_loop().create_task(HUB.broadcast(kind, payload))
 
 
-async def run_chat_turn(text: str, source: str):
+async def run_chat_turn(text: str, source: str, *, bootstrap: bool = False):
     """Async generator of text deltas — THE production path. Yields exactly the
     deltas `executor.process_user_turn` produces; emits WS phase events around
-    it; NEVER awaits the evaluator, the pump, or the WS on the token path."""
+    it; NEVER awaits the evaluator, the pump, or the WS on the token path.
+
+    `bootstrap=True` runs the one-shot GREETING route (executor `_run_greeting`);
+    the caller is responsible for the `state.greeting_emitted` latch."""
     st = _STATE_REF.get("eliana")
     sess = _STATE_REF.get("session")
     if st is None or sess is None:
@@ -848,14 +900,14 @@ async def run_chat_turn(text: str, source: str):
         return
 
     text = (text or "").strip()
-    if not text:
+    if not text and not bootstrap:
         yield ""
         return
 
     # ── self-echo backstop for the browser Web Speech FALLBACK path ──
     # (The browser already strips echo before sendTurn; this is defense in depth
     # for a voice turn whose text still matches the reply Eliana just gave.)
-    if source == "voice":
+    if source == "voice" and not bootstrap:
         try:
             import eliana_voice as _ev
             last_assistant = next(
@@ -880,7 +932,7 @@ async def run_chat_turn(text: str, source: str):
     except Exception:
         pre_route = None
 
-    turn = executor.TurnContext(text, source=source)
+    turn = executor.TurnContext(text, source=source, is_bootstrap=bootstrap)
     _TURN_SOURCE[turn.request_id] = "voice" if source == "voice" else "text"
     win = _TurnWindow(turn, RECORDER._seq)
 
@@ -944,7 +996,8 @@ async def _finalize_turn_view(turn, win: "_TurnWindow", st: "executor.ElianaStat
     with contextlib.suppress(Exception):
         await HUB.broadcast("state", build_ui_state())
 
-    pe = turn.pending_eval or st.pending_post_turn
+    # a GREETING has no evaluator of its own — don't attach to a previous turn's
+    pe = None if getattr(turn, "route", None) == "GREETING" else (turn.pending_eval or st.pending_post_turn)
     if pe is not None:
         try:
             await asyncio.wait_for(asyncio.shield(pe), timeout=240)
@@ -1085,6 +1138,15 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
     async def api_inspect(request: Request):
         return JSONResponse(inspect_turn(request.path_params["turn_id"]))
 
+    async def api_personality_profile(request: Request):
+        """Read-only, LLM-free, embedding-free grouped view over the live
+        user_model / relationship / self_model / memories stores. Viewing it
+        mutates nothing."""
+        try:
+            return JSONResponse(memory.personality_profile())
+        except Exception as e:  # pragma: no cover
+            return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+
     async def api_chat(request: Request):
         try:
             body = await request.json()
@@ -1142,6 +1204,9 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
             eng = body["engine"]
             _LIVE["voice_engine"] = eng if eng in (
                 "hume_evi_browser", "browser_webspeech") else None
+        if "provider" in body:
+            prov = body["provider"]
+            _LIVE["voice_provider"] = prov if prov in ("hume", "elevenlabs", "off") else "off"
         ph = body.get("phase")
         if ph in ("idle", "listening", "speaking") and not _LIVE["streaming"]:
             _set_phase(ph, source=("voice" if _LIVE["voice_mic_on"] or ph != "idle" else None))
@@ -1210,6 +1275,94 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
             executor.note_hume_interruption(state)
         _set_phase("listening", source="voice", interrupted=True)
         return JSONResponse({"ok": True})
+
+    async def api_voice_tts(request: Request):
+        """ElevenLabs TTS for the ElevenLabs provider. Takes Eliana's ALREADY-
+        GENERATED reply text and streams Mia's audio straight back. The API key
+        never leaves the server (it is only an xi-api-key request header inside
+        eliana_tts). `turn_id` is echoed in a response header so the browser can
+        drop a stale rendition. NO cognition, NO memory, NO model call here."""
+        try:
+            import eliana_tts
+        except Exception as e:
+            return JSONResponse({"error": f"eliana_tts unavailable: {e}"}, status_code=501)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        text = ((body or {}).get("text") or "").strip()
+        turn_id = str((body or {}).get("turn_id") or "")
+        if not text:
+            return JSONResponse({"error": "no text"}, status_code=400)
+        if not eliana_tts.configured():
+            return JSONResponse(
+                {"error": "ElevenLabs not configured (ELEVEN_LABS_API_KEY / "
+                          "ELEVEN_LABS_VOICE_ID_1_MIA)"}, status_code=501)
+
+        from starlette.responses import StreamingResponse
+
+        agen = eliana_tts.synthesize_stream(text)
+        # pull the first chunk here so a config/API/network failure becomes a
+        # clean JSON error rather than a broken audio stream or a 500.
+        try:
+            first = await agen.__anext__()
+        except eliana_tts.ElevenTTSError as e:
+            print(f"[TTS] ElevenLabs error: {e}", flush=True)
+            return JSONResponse({"error": str(e)}, status_code=502)
+        except StopAsyncIteration:
+            return JSONResponse({"error": "ElevenLabs returned no audio"}, status_code=502)
+        except Exception as e:  # network / DNS / TLS — never a 500
+            print(f"[TTS] ElevenLabs unreachable: {type(e).__name__}: {e}", flush=True)
+            return JSONResponse(
+                {"error": f"ElevenLabs unreachable ({type(e).__name__}). "
+                          f"Check outbound network / the ElevenLabs service."},
+                status_code=502)
+
+        async def stream():
+            yield first
+            try:
+                async for chunk in agen:
+                    yield chunk
+            except Exception as e:  # pragma: no cover
+                print(f"[TTS] ElevenLabs stream ended early: {type(e).__name__}: {e}", flush=True)
+
+        print(f"[TTS] ElevenLabs synth turn={turn_id or '?'} "
+              f"model={eliana_tts.model_id()} chars={len(text)}", flush=True)
+        return StreamingResponse(
+            stream(), media_type=eliana_tts._content_type(),
+            headers={"X-Eliana-Turn": turn_id, "X-Eliana-TTS": "elevenlabs",
+                     "Cache-Control": "no-store"})
+
+    async def api_voice_greeting(request: Request):
+        """Produce EXACTLY ONE greeting for this session through the real
+        production path (reusing the bootstrap route in executor), latching
+        `state.greeting_emitted` so provider switches / reconnects / mic toggles
+        can never generate another. The browser speaks the returned text with
+        whichever provider is active. If already greeted -> {skipped:true}."""
+        already = getattr(state, "greeting_emitted", False)
+        if not already:
+            # latch BEFORE dispatch (race-proof — same rule as the Hume CLM adapter)
+            state.greeting_emitted = True
+
+        async def stream():
+            if already:
+                yield {"data": json.dumps({"skipped": True,
+                                           "reason": "already greeted this session"})}
+                yield {"data": "[DONE]"}
+                return
+            acc = []
+            try:
+                async for delta in run_chat_turn("", "voice", bootstrap=True):
+                    if delta:
+                        acc.append(delta)
+                        yield {"data": json.dumps({"delta": delta})}
+            except Exception as e:  # pragma: no cover
+                print(f"[UI] greeting turn error: {type(e).__name__}: {e}", flush=True)
+            yield {"data": json.dumps({"done": True, "text": "".join(acc),
+                                       "turn_id": _LIVE["last_turn_id"]})}
+            yield {"data": "[DONE]"}
+
+        return EventSourceResponse(stream(), sep="\n")
 
     # ═══════════════ Session / Data controls ═══════════════
     # All operate on the ONE in-process Session + ElianaState — the backend is
@@ -1306,6 +1459,9 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         Route("/api/voice/backend", api_voice_backend),
         Route("/api/voice/hume/token", api_voice_hume_token, methods=["POST"]),
         Route("/api/voice/interruption", api_voice_interruption, methods=["POST"]),
+        Route("/api/voice/tts", api_voice_tts, methods=["POST"]),
+        Route("/api/voice/greeting", api_voice_greeting, methods=["POST"]),
+        Route("/api/personality-profile", api_personality_profile),
         Route("/api/session/new", api_session_new, methods=["POST"]),
         Route("/api/session/clear", api_session_clear, methods=["POST"]),
         Route("/api/data/clear-memories", api_data_clear_memories, methods=["POST"]),
