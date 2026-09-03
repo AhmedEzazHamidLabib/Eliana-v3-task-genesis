@@ -128,11 +128,108 @@
   }
   const cleanTranscript = (raw) => stripProsody(stripBootstrap(raw));
 
+  // ── SELF-ECHO GUARD (temporal, conservative) ───────────────────────────────
+  // Speakers + mic: the mic re-hears Eliana's own TTS/EVI output (browser AEC and
+  // Hume server-side VAD are imperfect) and it gets transcribed as USER speech.
+  // We keep a SHORT-LIVED reference to what Eliana ACTUALLY spoke and drop a
+  // recognized fragment that matches it — but ONLY while her audio is playing and
+  // for a brief tail after. Outside that window a deliberate repeat of her words
+  // is accepted as genuine USER speech. Never permanent, never byte-equality.
+  const ECHO = { entries: [], tailMs: 1600, minTokens: 2, maxEntries: 4, _nowOverride: null };
+  const _now = () => (ECHO._nowOverride != null ? ECHO._nowOverride : Date.now());
+  const _normEcho = (s) => (s || "").toLowerCase()
+    .replace(/[‘’ʼ']/g, "")          // it's -> its (STT drops apostrophes)
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ").trim();
+  const _tok = (s) => _normEcho(s).split(" ").filter(Boolean);
+  function _lev1(a, b) {                            // token edit distance <= 1 ?
+    if (a === b) return true;
+    const la = a.length, lb = b.length;
+    if (Math.abs(la - lb) > 1) return false;
+    let i = 0, j = 0, edits = 0;
+    while (i < la && j < lb) {
+      if (a[i] === b[j]) { i++; j++; continue; }
+      if (++edits > 1) return false;
+      if (la > lb) i++; else if (lb > la) j++; else { i++; j++; }
+    }
+    return edits + (la - i) + (lb - j) <= 1;
+  }
+  const _tokEq = (a, b) => a === b || (a.length > 3 && b.length > 3 && _lev1(a, b));
+  function _echoLeadLen(aTok, uTok) {   // leading uTok that echo a contiguous run of aTok
+    let best = 0;
+    for (let s = 0; s < aTok.length; s++) {
+      let k = 0;
+      while (s + k < aTok.length && k < uTok.length && _tokEq(aTok[s + k], uTok[k])) k++;
+      if (k > best) best = k;
+    }
+    return best;
+  }
+  function registerAssistantSpeech(text) {
+    const t = (text || "").trim();
+    const tok = _tok(t);
+    if (!tok.length) return;
+    const last = ECHO.entries[ECHO.entries.length - 1];
+    if (last && !last.endedAt) {
+      const nt = _normEcho(t), nl = _normEcho(last.text);
+      if (nt === nl || nt.startsWith(nl)) { last.text = t; last.tok = tok; return; }
+    }
+    ECHO.entries.push({ text: t, tok, startedAt: _now(), endedAt: null });
+    while (ECHO.entries.length > ECHO.maxEntries) ECHO.entries.shift();
+    vlog("[echo] register assistant speech:", JSON.stringify(t.slice(0, 80)));
+  }
+  function endAssistantSpeech() {
+    for (const e of ECHO.entries) if (!e.endedAt) e.endedAt = _now();
+  }
+  function _activeEntries() {
+    const n = _now();
+    return ECHO.entries.filter(e => e.endedAt == null || (n - e.endedAt) < ECHO.tailMs);
+  }
+  function echoWindowActive() { return _activeEntries().length > 0; }
+  // "" for a pure echo; the novel remainder for echo + real continuation;
+  // the text unchanged when it is genuine USER speech (incl. a real barge-in).
+  function stripSelfEcho(text) {
+    const raw = (text || "").trim();
+    if (!raw) return raw;
+    const active = _activeEntries();
+    if (!active.length) return raw;
+    const uTok = _tok(raw);
+    if (!uTok.length) return raw;
+    let bestLead = 0, bestAlen = 0, bestPlaying = false;
+    for (const e of active) {
+      const lead = _echoLeadLen(e.tok, uTok);
+      if (lead > bestLead) { bestLead = lead; bestAlen = e.tok.length; bestPlaying = e.endedAt == null; }
+    }
+    const fullEcho = bestLead === uTok.length
+      && (bestLead >= ECHO.minTokens || (bestLead >= 1 && bestPlaying));
+    const echoThenMore = bestLead >= ECHO.minTokens && bestLead >= Math.min(bestAlen, 4);
+    if (!fullEcho && !echoThenMore) return raw;
+    if (bestLead >= uTok.length) { vlog("[echo] dropped pure self-echo:", JSON.stringify(raw)); return ""; }
+    // drop the first `bestLead` REAL words (skip pure-punctuation words so the
+    // raw slice stays aligned with the normalized token count)
+    const words = raw.split(/\s+/);
+    let kept = 0, remainder = "";
+    for (let i = 0; i < words.length; i++) {
+      if (_normEcho(words[i])) {
+        if (++kept === bestLead) { remainder = words.slice(i + 1).join(" "); break; }
+      }
+    }
+    remainder = remainder.replace(/^[\s,.;:!?–-]+/, "").trim();
+    vlog("[echo] stripped self-echo prefix:", JSON.stringify(raw), "->", JSON.stringify(remainder));
+    return remainder;
+  }
+
   // Shared with ui/app.js (browser Web Speech path) so BOTH voice engines strip
   // synthetic greeting-control text + trailing prosody annotations identically,
   // before anything reaches a preview / the utterance buffer / sendTurn / a
   // canonical USER commit. hume-voice.js loads before app.js (see index.html).
-  global.ElianaVoiceText = { cleanTranscript, stripBootstrap, stripProsody };
+  // `voiceClean(raw)` runs the full ordered pipeline: bootstrap -> prosody ->
+  // self-echo. `""` means "not novel USER speech — drop it".
+  const voiceClean = (raw) => stripSelfEcho(cleanTranscript(raw));
+  global.ElianaVoiceText = {
+    cleanTranscript, stripBootstrap, stripProsody, voiceClean,
+    stripSelfEcho, registerAssistantSpeech, endAssistantSpeech, echoWindowActive,
+    _echoConfig: ECHO,
+  };
 
   class HumeVoice {
     constructor() {
@@ -306,31 +403,48 @@
           // handling. `interim:true` = a partial (stage 1); final = stage 2.
           vlog(m.interim ? "hume user_message PARTIAL (raw):" : "hume user_message FINAL (raw):",
                JSON.stringify(raw));
-          const content = cleanTranscript(raw);   // strip bootstrap + trailing prosody
-          if (content !== raw.trim()) vlog("  -> after clean (bootstrap/prosody):", JSON.stringify(content));
-          if (!content) break;   // pure bootstrap/control/annotation — not user speech
+          // bootstrap -> prosody -> self-echo. The self-echo strip here is
+          // DISPLAY ONLY — Hume's servers call our CLM directly with their own
+          // transcript, so the authoritative echo suppression is server-side in
+          // eliana_voice._extract_user_turn. This just keeps the "You: …" hint clean.
+          const cleaned = cleanTranscript(raw);
+          const content = stripSelfEcho(cleaned);
+          if (content !== raw.trim()) vlog("  -> after clean (bootstrap/prosody/echo):", JSON.stringify(content));
+          if (!content) break;   // bootstrap / prosody / self-echo — not novel user speech
           if (m.interim) { this.h.onPartial && this.h.onPartial(content); break; }
           this.h.onPartial && this.h.onPartial("");
           this.h.onUser && this.h.onUser(content);
+          // a genuine new user turn — any audio still queued from the PREVIOUS
+          // assistant turn is now stale; drop it so a late chunk can't play over
+          // (or after) the new exchange.
+          this._outputGen = (this._outputGen || 0) + 1;
+          this._flushPlayback();
           this._assistantEnded = false;
           this._setState("generating");
           break;
         }
         case "assistant_message": {
           const content = (m.message && m.message.content) || "";
-          if (content) this.h.onAssistant && this.h.onAssistant(content);
+          if (content) {
+            // register what Hume is ABOUT to speak, for the self-echo guard
+            try { registerAssistantSpeech(content); } catch (_) {}
+            this.h.onAssistant && this.h.onAssistant(content);
+          }
           break;
         }
         case "audio_output":
           if (this.state !== "speaking") this._setState("speaking");
-          this._enqueueAudio(m.data);
+          this._enqueueAudio(m.data, this._outputGen || 0);
           break;
         case "assistant_end":
           this._assistantEnded = true;
+          try { endAssistantSpeech(); } catch (_) {}
           this._maybeFinishSpeaking();
           break;
         case "user_interruption":
+          this._outputGen = (this._outputGen || 0) + 1;
           this._flushPlayback();
+          try { endAssistantSpeech(); } catch (_) {}
           this._setState("listening");
           try { fetch("/api/voice/interruption", { method: "POST" }); } catch (_) {}
           break;
@@ -342,8 +456,14 @@
       }
     }
 
-    async _enqueueAudio(b64) {
+    async _enqueueAudio(b64, gen) {
       if (!b64 || !this.audioCtx) return;
+      // stale: this chunk belongs to a turn that has since been superseded
+      // (the user spoke again / interrupted). Never play it.
+      if (gen != null && gen !== (this._outputGen || 0)) {
+        vlog("[hume] dropped stale audio chunk gen", gen, "!=", this._outputGen);
+        return;
+      }
       let buf;
       try {
         const bytes = base64ToBytes(b64);
@@ -357,8 +477,11 @@
           for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 0x8000;
         } catch (e2) { return; }
       }
+      // re-check after the async decode — an interruption may have bumped the gen
+      if (gen != null && gen !== (this._outputGen || 0)) return;
       const src = this.audioCtx.createBufferSource();
       src.buffer = buf;
+      src._gen = gen;
       src.connect(this.playGain);
       const now = this.audioCtx.currentTime;
       const startAt = Math.max(now, this._playCursor);
@@ -443,6 +566,7 @@
         this.ws = null;
       }
       this._flushPlayback && this._flushPlayback();
+      try { endAssistantSpeech(); } catch (_) {}
       if (this.workletNode) { try { this.workletNode.port.onmessage = null; this.workletNode.disconnect(); } catch (_) {} this.workletNode = null; }
       if (this.srcNode) { try { this.srcNode.disconnect(); } catch (_) {} this.srcNode = null; }
       if (this.micStream) { this.micStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} }); this.micStream = null; }
@@ -452,5 +576,11 @@
     }
   }
 
-  global.ElianaHumeVoice = new HumeVoice();
-})(window);
+  if (supported || typeof window !== "undefined") global.ElianaHumeVoice = new HumeVoice();
+
+  // Node: expose the pure voice-text helpers (bootstrap / prosody / self-echo)
+  // for test_selfecho.js. The browser path uses `global.ElianaVoiceText`.
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = global.ElianaVoiceText;
+  }
+})(typeof window !== "undefined" ? window : globalThis);

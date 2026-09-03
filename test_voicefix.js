@@ -232,6 +232,42 @@ function harness(opts = {}) {
   check("H: pure control text alone never submits", h2.log.submits.length === 0, h2.log.submits);
 }
 
+// ═══════ I. restart backoff — a mic that can't start must not spin forever ═══════
+{
+  const { s, clock, log } = harness();
+  s.enableMic();
+  // simulate SpeechRecognition that ends immediately with no result, 6 times
+  for (let i = 0; i < 6; i++) { s.recognitionStarted(); s.recognitionEnded(); }
+  const startsBefore = log.starts;
+  check("I: after ~4 hollow starts the engine stops being hammered",
+        s._internals().cooldownUntil > clock.now(), s._internals());
+  clock.advance(200);
+  s.recognitionEnded();                       // stray late event during cooldown
+  check("I: no restart during the cooldown", log.starts === startsBefore, { before: startsBefore, after: log.starts });
+  clock.advance(5000);                        // cooldown elapses -> one retry
+  check("I: exactly one retry after the cooldown", log.starts === startsBefore + 1);
+
+  // a hard permission error backs off HARD and an explicit enableMic clears it
+  s.recognitionStarted(); s.recognitionError("not-allowed");
+  check("I: 'not-allowed' -> long cooldown, no immediate restart",
+        s._internals().cooldownUntil > clock.now() + 10000);
+  s.disableMic(); s.enableMic();
+  check("I: explicit re-enable clears the backoff and starts again",
+        s._internals().cooldownUntil === 0 && log.starts >= startsBefore + 2);
+}
+
+// ═══════ J. a real result resets the hollow-start counter ═══════
+{
+  const { s, clock, log } = harness();
+  s.enableMic();
+  s.recognitionStarted(); s.recognitionEnded();   // hollow 1
+  s.recognitionStarted(); s.recognitionEnded();   // hollow 2
+  s.recognitionStarted(); s.recognitionResult("", "actual speech"); clock.advance(50); s.recognitionEnded();
+  s.recognitionStarted(); s.recognitionEnded();   // hollow 1 again (counter was reset)
+  check("J: a real result resets the hollow counter (no premature cooldown)",
+        s._internals().cooldownUntil <= clock.now(), s._internals());
+}
+
 console.log();
 console.log(fails ? fails + " FAILURE(S)" : "ALL PASS");
 process.exit(fails ? 1 : 0);

@@ -323,10 +323,11 @@
   let sending = false;
   async function sendTurn(text, source) {
     text = (text || "").trim();
-    // last-line defense: a voice turn must never carry greeting-control text or
-    // a prosody annotation into /api/chat or canonical history.
+    // last-line defense: a voice turn must never carry greeting-control text, a
+    // prosody annotation, or Eliana's own speaker echo into /api/chat / canonical.
     if (source === "voice" && window.ElianaVoiceText) {
-      const cleaned = window.ElianaVoiceText.cleanTranscript(text).trim();
+      const V = window.ElianaVoiceText;
+      const cleaned = ((V.voiceClean ? V.voiceClean(text) : V.cleanTranscript(text)) || "").trim();
       if (cleaned !== text) vlog("[mic] sendTurn cleaned:", JSON.stringify(text), "->", JSON.stringify(cleaned));
       text = cleaned;
     }
@@ -381,6 +382,9 @@
       }, 8000);
     }
 
+    // A voice turn that reached /api/chat means the browser-STT path is the input
+    // (Hume drives its own turns and never comes through here). speakReply() picks
+    // the OUTPUT owner and no-ops if Hume owns it — so it can never double-speak.
     if (source === "voice") speakReply(acc);
     return acc;
   }
@@ -420,6 +424,7 @@
   let ttsWanted = true;
 
   let voiceEngine = "browser_webspeech";   // resolved by initVoiceEngine()
+  let humeFellBack = false;                 // a live Hume session dropped -> browser fallback is now speaking
 
   // MicSession — the ONE place browser-speech mic state lives (three separate
   // concepts: micWanted / recognizing / ttsSpeaking) + deterministic silence-
@@ -454,11 +459,20 @@
     const txt = $("#voice-pill-text"), pill = $("#voice-pill");
     if (!txt) return;
     const running = humeOK && window.ElianaHumeVoice.isRunning();
-    if (running) { txt.textContent = "voice · Hume EVI"; pill.classList.add("hume-live"); pill.classList.remove("hume-cfg"); }
-    else if (voiceEngine === "hume_evi_browser") { txt.textContent = "voice · Hume (idle)"; pill.classList.add("hume-cfg"); pill.classList.remove("hume-live"); }
-    else { txt.textContent = "voice · browser"; pill.classList.remove("hume-live", "hume-cfg"); }
+    if (running) {
+      humeFellBack = false;
+      txt.textContent = "voice · Hume EVI"; pill.classList.add("hume-live"); pill.classList.remove("hume-cfg");
+    } else if (humeFellBack) {
+      txt.textContent = "voice · browser (Hume dropped)"; pill.classList.add("hume-cfg"); pill.classList.remove("hume-live");
+    } else if (voiceEngine === "hume_evi_browser") {
+      txt.textContent = "voice · Hume (idle)"; pill.classList.add("hume-cfg"); pill.classList.remove("hume-live");
+    } else {
+      txt.textContent = "voice · browser"; pill.classList.remove("hume-live", "hume-cfg");
+    }
     pill.title = running
       ? "Live Hume EVI session — real STT / VAD / prosody / wardrobe voice; turns run through the in-process CLM on the shared Eliana session."
+      : humeFellBack
+        ? "Hume EVI dropped mid-session — voice output is browser speech now. Tap the mic to reconnect Hume."
       : voiceEngine === "hume_evi_browser"
         ? "Hume EVI is configured and wired. Tap the mic to open a voice session."
         : "Browser speech engine (fallback). The CLI Hume path (executor.py --voice) is separate.";
@@ -513,19 +527,34 @@
       if (voiceHintTimer) clearTimeout(voiceHintTimer);
       voiceHintTimer = setTimeout(clearVoiceHint, 12000);
     },
-    // Eliana's reply streams as audio; no text bubble until the canonical turn
-    onAssistant() {},
+    // Eliana's reply is spoken by Hume (audio_output). Register the text for the
+    // self-echo guard; no text bubble here — the canonical WS push renders it.
+    onAssistant(text) { try { window.ElianaVoiceText && window.ElianaVoiceText.registerAssistantSpeech(text); } catch (_) {} },
     onLevel(rms) { setAudioLevel(rms); },
+    // Hume dropped mid-session. Make the fallback VISIBLE — never let a broken
+    // Hume connection hide behind browser speech while the UI still says Hume.
     onError(msg) {
-      $("#voice-note").textContent = "Hume voice error — " + msg
-        + (SR ? ". Falling back to browser speech." : ".");
+      humeFellBack = true;
+      $("#voice-note").textContent = "⚠ Hume EVI error — " + msg
+        + (SR ? ". Voice output has fallen back to browser speech (tap the mic to retry Hume)."
+              : ". No browser fallback in this browser.");
       voiceEngine = SR ? "browser_webspeech" : "hume_evi_browser";
       reflectVoiceUI(); refreshVoicePill(); clearVoiceHint();
+      try { window.ElianaVoiceText && window.ElianaVoiceText.endAssistantSpeech(); } catch (_) {}
       postVoiceState({ engine: voiceEngine === "browser_webspeech" ? "browser_webspeech" : null, mic_on: false });
     },
-    onClose() {
+    onClose(code, reason) {
+      const unexpected = code && code !== 1000;
+      if (unexpected) {
+        humeFellBack = true;
+        $("#voice-note").textContent = "⚠ Hume EVI disconnected (" + code
+          + (reason ? " " + reason : "") + "). "
+          + (SR ? "Voice output is now browser speech — tap the mic to reconnect Hume." : "");
+        voiceEngine = SR ? "browser_webspeech" : "hume_evi_browser";
+      }
       clearVoiceHint();
       reflectVoiceUI(); refreshVoicePill(); setAudioLevel(0);
+      try { window.ElianaVoiceText && window.ElianaVoiceText.endAssistantSpeech(); } catch (_) {}
       app.dataset.phase = "idle"; $("#phase-label").textContent = "idle";
       setTextFlash($("#tb-status"), "Ready");
       postVoiceState({ engine: null, mic_on: false, phase: "idle" });
@@ -541,6 +570,11 @@
   async function startHume() {
     if (humeBusy || window.ElianaHumeVoice.isRunning()) return;
     humeBusy = true;
+    // Hume owns BOTH mic and output for this session — make sure the browser
+    // Web-Speech mic session is fully stood down so it can't also capture the
+    // mic, submit to /api/chat, or run speechSynthesis alongside Hume.
+    if (micSession && micSession.micWanted) micSession.disableMic();
+    voiceEngine = "hume_evi_browser";
     reflectVoiceUI();
     $("#voice-note").textContent = "Connecting to Hume EVI…";
     try { await window.ElianaHumeVoice.start(HUME_HANDLERS); }
@@ -625,12 +659,18 @@
     try { r.onstart = r.onresult = r.onerror = r.onend = null; r.abort(); } catch {}
   }
 
-  // strip synthetic greeting-control text + trailing prosody annotations from
-  // ANY transcript fragment before it reaches the preview / buffer / sendTurn /
-  // canonical commit — same helpers the Hume path uses (ui/hume-voice.js).
+  // The ordered voice-text pipeline, applied to EVERY recognized fragment before
+  // it reaches the preview / utterance buffer / sendTurn / a canonical commit:
+  //   raw  ->  strip greeting-control text  ->  strip prosody annotation
+  //        ->  strip Eliana's own speaker echo (temporal, only while/just after
+  //            she is speaking)  ->  keep meaningful NOVEL user speech
+  // Shared with the Hume path (ui/hume-voice.js `voiceClean`). "" => drop it.
   const sanitizeVoiceText = (s) => {
-    try { return (window.ElianaVoiceText && window.ElianaVoiceText.cleanTranscript(s)) ?? (s || ""); }
-    catch (_) { return s || ""; }
+    try {
+      const V = window.ElianaVoiceText;
+      if (!V) return s || "";
+      return (V.voiceClean ? V.voiceClean(s) : V.cleanTranscript(s)) ?? (s || "");
+    } catch (_) { return s || ""; }
   };
 
   micSession = createMicSession({
@@ -648,6 +688,10 @@
       } else {
         partial.hidden = true; partial.textContent = "";
         postPartial("", false);
+      }
+      if (s.micStalled && voiceEngine === "browser_webspeech") {
+        $("#voice-note").textContent = "⚠ Microphone unavailable (permission denied or no device). "
+          + "Grant mic access and tap the mic again.";
       }
       reflectVoiceUI();
       postVoiceState({
@@ -696,8 +740,34 @@
   // FINAL `micSession.ttsEnded()` decides whether to resume listening — which it
   // does iff the user still wants the mic on (bug #3). Web-Speech voice turns
   // only.
+  // ── voice OUTPUT ownership ─────────────────────────────────────────────────
+  // Exactly ONE provider speaks a given assistant turn. If a healthy Hume EVI
+  // session is live it owns output (it speaks via audio_output frames); the
+  // browser speechSynthesis fallback then MUST stay silent for that turn.
+  function voiceOutputMode() {
+    if (voiceEngine === "hume_evi_browser" && humeOK && window.ElianaHumeVoice.isRunning())
+      return "hume";
+    return ttsWanted ? "browser_tts" : "off";
+  }
+  window.__voiceOutputMode = voiceOutputMode;   // debug
+
   function speakReply(text) {
     text = (text || "").trim();
+    const mode = voiceOutputMode();
+    if (mode !== "browser_tts") {
+      // Hume owns this turn (or Spoken Replies is off). Do NOT run browser TTS —
+      // that is the "another/fallback voice speaks instead" bug. Just settle the
+      // phase so the UI doesn't stick on "Speaking".
+      vlog("[voice] speakReply -> no browser TTS; output owner =", mode);
+      micSession.ttsEnded();
+      const next = micSession.micWanted ? "listening" : "idle";
+      app.dataset.phase = mode === "hume" ? app.dataset.phase : next;
+      if (mode !== "hume") { $("#tb-status").textContent = next === "listening" ? "Listening" : "Ready"; pushAvatar(); }
+      return;
+    }
+    // browser TTS owns it — register what she is about to say for the self-echo
+    // guard (mic re-hearing speechSynthesis output).
+    try { window.ElianaVoiceText && window.ElianaVoiceText.registerAssistantSpeech(text); } catch (_) {}
     // mark TTS active up front so no recognition restart races the audio.
     micSession.ttsStarted();
     let resolved = false, raf = 0;
@@ -705,6 +775,7 @@
       if (resolved) return;
       resolved = true;
       cancelAnimationFrame(raf); setAudioLevel(0);
+      try { window.ElianaVoiceText && window.ElianaVoiceText.endAssistantSpeech(); } catch (_) {}
       micSession.ttsEnded();      // clears ttsSpeaking; resumes listening IFF micWanted
       const next = micSession.micWanted ? "listening" : "idle";
       app.dataset.phase = next;

@@ -56,6 +56,16 @@
     let gen = 0;                  // utteranceGenerationId — bumped to void stale timers
     let activation = 0;           // SpeechRecognition activation counter
     let submittedInActivation = -1;
+    // restart backoff — a SpeechRecognition that ends/errors immediately with no
+    // result (mic permission denied / no device / a flaky engine) would otherwise
+    // spin: start -> onerror -> maybeStart -> start ... After a few hollow starts
+    // we cool down instead of hammering the engine.
+    const HOLLOW_MS = 400, MAX_HOLLOW = 4, COOLDOWN_MS = 5000;
+    let startedAt = 0;
+    let gotResultThisActivation = false;
+    let hollowStarts = 0;
+    let cooldownUntil = 0;
+    let cooldownTimer = null;
 
     const norm = (s) =>
       (s || "").toLowerCase().replace(/\s+/g, " ").replace(/[.,!?;:…]+$/g, "").trim();
@@ -118,11 +128,29 @@
     const snap = () => ({
       micWanted: S.micWanted, recognizing: S.recognizing, ttsSpeaking: S.ttsSpeaking,
       buffering: !!candidate() || silence != null, interim, buffer, submits,
+      micStalled: now() < cooldownUntil,
     });
     const change = () => { if (d.onChange) d.onChange(snap()); };
-    const canRun = () => S.micWanted && !S.recognizing && !S.ttsSpeaking;
+    const canRun = () => S.micWanted && !S.recognizing && !S.ttsSpeaking && now() >= cooldownUntil;
     const maybeStart = () => { if (canRun() && d.startRecognition) { log("recog.start"); d.startRecognition(); } };
     const stopRecog = () => { S.recognizing = false; if (d.stopRecognition) d.stopRecognition(); };
+
+    // Called when a recognition activation ends. If it produced no result and
+    // barely lasted, it was hollow (mic unavailable / flaky). Too many in a row
+    // -> cool down instead of hammering start(); a timer retries after the cooldown.
+    function accountForCycle() {
+      const dur = now() - startedAt;
+      if (gotResultThisActivation || dur >= HOLLOW_MS) { hollowStarts = 0; return; }
+      hollowStarts++;
+      if (hollowStarts >= MAX_HOLLOW) {
+        hollowStarts = 0;
+        cooldownUntil = now() + COOLDOWN_MS;
+        log("recog.backoff", { cooldownMs: COOLDOWN_MS, why: "repeated hollow starts — mic unavailable?" });
+        if (cooldownTimer != null) clearTimer(cooldownTimer);
+        cooldownTimer = setTimer(() => { cooldownTimer = null; if (S.micWanted && !S.recognizing) { change(); maybeStart(); } }, COOLDOWN_MS);
+        change();
+      }
+    }
 
     // record buffer/interim, then (re)arm the silence timer IFF the meaningful
     // transcript actually changed. This is the ONLY place the silence clock moves.
@@ -159,6 +187,8 @@
         if (!S.micWanted) {
           S.micWanted = true;
           submittedTurn = false; buffer = ""; interim = ""; candidateNorm = "";
+          hollowStarts = 0; cooldownUntil = 0;   // explicit user intent clears any backoff
+          if (cooldownTimer != null) { clearTimer(cooldownTimer); cooldownTimer = null; }
           log("enableMic");
         }
         change(); maybeStart();
@@ -169,6 +199,8 @@
         S.micWanted = false;
         clearSilence("disableMic"); gen++;
         buffer = ""; interim = ""; candidateNorm = ""; submittedTurn = false;
+        hollowStarts = 0; cooldownUntil = 0;
+        if (cooldownTimer != null) { clearTimer(cooldownTimer); cooldownTimer = null; }
         stopRecog();
         log("disableMic");
         change();
@@ -188,6 +220,8 @@
       recognitionStarted() {
         S.recognizing = true;
         activation++;
+        startedAt = now();
+        gotResultThisActivation = false;
         if (submittedTurn && activation !== submittedInActivation) {
           submittedTurn = false; buffer = ""; interim = ""; candidateNorm = "";
           log("recog.started.newTurn", { activation });
@@ -203,6 +237,8 @@
         if (submittedTurn) { log("result.ignored", { why: "echo on submitted activation" }); return; }
         const fd = sanitize((finalDelta || "").trim());
         const it = sanitize((interimText || "").trim());
+        // a genuine result — even one filtered to "" — means the engine is alive
+        if (finalDelta || interimText) { gotResultThisActivation = true; hollowStarts = 0; }
         if (fd) buffer = mergeText(buffer, fd);   // merge (not append) — the engine may re-hear
         interim = it;
         noteTranscript(fd, it);
@@ -219,6 +255,7 @@
         promoteInterim("onend");
         if (candidate() && silence == null && !submittedTurn) armSilence("onend with pending text");
         log("recog.ended", { candidate: candidate(), silencePending: silence != null });
+        accountForCycle();
         maybeStart();
         change();
       },
@@ -228,6 +265,14 @@
         promoteInterim("onerror");
         if (candidate() && silence == null && !submittedTurn) armSilence("onerror with pending text");
         log("recog.error", { err, candidate: candidate() });
+        // a hard permission/no-device error is definitive — don't retry-spin
+        if (err === "not-allowed" || err === "service-not-allowed" || err === "audio-capture") {
+          cooldownUntil = now() + COOLDOWN_MS * 6;
+          hollowStarts = 0;
+          log("recog.error.fatal", { err, cooldownMs: COOLDOWN_MS * 6 });
+        } else {
+          accountForCycle();
+        }
         maybeStart();
         change();
       },
@@ -248,7 +293,8 @@
       },
 
       // test / debug hook
-      _internals: () => ({ buffer, interim, candidateNorm, silence, submittedTurn, submits, gen, activation, lastChangeAt }),
+      _internals: () => ({ buffer, interim, candidateNorm, silence, submittedTurn, submits, gen, activation, lastChangeAt,
+                           hollowStarts, cooldownUntil, cooldownTimer, gotResultThisActivation }),
     };
     return api;
   }

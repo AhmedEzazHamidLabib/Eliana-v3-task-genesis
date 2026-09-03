@@ -91,6 +91,44 @@ t, _p, b = v._extract_user_turn(P_LATER)
 check("later real turn after a greeting -> unaffected", b is False and t == "okay open mafia")
 
 
+# ═══════════════════════ 1b. unit — self-echo (Eliana's TTS re-transcribed) ═══════════════════════
+print("\n### self-echo: _strip_self_echo / self_echo_from_texts")
+
+r, e = v.self_echo_from_texts("It's accidental deadpan comedy.", "Its accidental deadpan comedy")
+check("pure echo (STT dropped the apostrophe) -> ('', True)", r == "" and e is True, (r, e))
+r, e = v.self_echo_from_texts("It's accidental deadpan comedy.",
+                              "Its accidental deadpan comedy no thats not what I meant")
+check("echo + real continuation -> only the novel remainder",
+      r == "no thats not what I meant" and e is True, (r, e))
+r, e = v.self_echo_from_texts("It's accidental deadpan comedy and I stand by it.",
+                              "stop that is not what I asked")
+check("genuine barge-in (different words) -> (text, False)", e is False, (r, e))
+r, e = v.self_echo_from_texts("Keep going.", "keep going")
+check("short exact echo -> ('', True)", r == "" and e is True, (r, e))
+r, e = v.self_echo_from_texts("", "hello there")
+check("no assistant text -> not echo", e is False)
+
+# positional: an echo of the IMMEDIATELY-preceding assistant turn is caught;
+# deliberately repeating a much older line (turns in between) is NOT.
+P_ECHO = {"messages": [
+    {"role": "user", "content": "tell me a fact"},
+    {"role": "assistant", "content": "It's accidental deadpan comedy."},
+    {"role": "user", "content": "Its accidental deadpan comedy"},          # <- echo
+]}
+t, _p, b = v._extract_user_turn(P_ECHO)
+check("_extract_user_turn: echo of the last assistant turn -> '' (suppress)", t == "" and b is False, t)
+
+P_LATE_REPEAT = {"messages": [
+    {"role": "assistant", "content": "It's accidental deadpan comedy."},
+    {"role": "user", "content": "haha why"},
+    {"role": "assistant", "content": "No idea, it just happens."},
+    {"role": "user", "content": "its accidental deadpan comedy"},          # deliberate later repeat
+]}
+t, _p, b = v._extract_user_turn(P_LATE_REPEAT)
+check("_extract_user_turn: repeating an OLD line (turns in between) -> kept as real speech",
+      t == "its accidental deadpan comedy", t)
+
+
 # ═══════════════════════ 2. app — greet exactly once per backend session ═══════════════════════
 print("\n### CLM app: greet once, suppress every reconnect")
 
@@ -186,6 +224,43 @@ async def _run():
         check("observer never received bootstrap text as a turn",
               not any("greeting to the user" in (x or "").lower() for x in
                       [getattr(t, "raw_text", "") for t in []] + RECEIVED))
+
+        # ── SELF-ECHO through the CLM: Eliana's own reply re-transcribed as the
+        #    newest user message must be suppressed like a repeat bootstrap ──
+        RECEIVED.clear()
+        n_user_before = len([t for t in state.history.turns if t.role == "user"])
+        n_asst_before = len([t for t in state.history.turns if t.role == "assistant"])
+        last_reply = next((t.text for t in reversed(state.history.turns)
+                           if t.role == "assistant"), "Hey — good to hear your voice.")
+        echo_payload = {"messages": [
+            {"role": "system", "content": SYS},
+            {"role": "user", "content": "hey, can you hear me now?"},
+            {"role": "assistant", "content": last_reply},
+            {"role": "user", "content": last_reply.replace("'", "")},   # STT of her own audio
+        ]}
+        er = await c.post("/chat/completions", json=echo_payload)
+        echo_body = _sse_content(er.text)
+        await asyncio.sleep(0.15)
+        check("self-echo turn -> empty completion (no generation)",
+              er.status_code == 200 and echo_body.strip() == "", echo_body)
+        check("self-echo turn -> NO new canonical USER turn",
+              len([t for t in state.history.turns if t.role == "user"]) == n_user_before)
+        check("self-echo turn -> NO new canonical assistant turn",
+              len([t for t in state.history.turns if t.role == "assistant"]) == n_asst_before)
+        check("self-echo turn -> observer never saw it as 'received'", RECEIVED == [], RECEIVED)
+
+        # ── echo + real continuation: only the novel words become the turn ──
+        RECEIVED.clear()
+        cont_payload = {"messages": [
+            {"role": "system", "content": SYS},
+            {"role": "assistant", "content": last_reply},
+            {"role": "user", "content": last_reply.replace("'", "") + " wait no open mafia"},
+        ]}
+        cr = await c.post("/chat/completions", json=cont_payload)
+        _ = _sse_content(cr.text)
+        await asyncio.sleep(0.2)
+        check("echo + continuation -> only the novel remainder reaches dispatch",
+              RECEIVED == ["wait no open mafia"], RECEIVED)
 
 
 try:

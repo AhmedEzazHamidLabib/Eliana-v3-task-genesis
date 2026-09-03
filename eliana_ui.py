@@ -852,6 +852,27 @@ async def run_chat_turn(text: str, source: str):
         yield ""
         return
 
+    # ── self-echo backstop for the browser Web Speech FALLBACK path ──
+    # (The browser already strips echo before sendTurn; this is defense in depth
+    # for a voice turn whose text still matches the reply Eliana just gave.)
+    if source == "voice":
+        try:
+            import eliana_voice as _ev
+            last_assistant = next(
+                (t.text for t in reversed(getattr(st.history, "turns", []))
+                 if getattr(t, "role", None) == "assistant"), "")
+            if last_assistant:
+                rem, was_echo = _ev.self_echo_from_texts(last_assistant, text)
+                if was_echo:
+                    print(f"[UI] self-echo suppressed on /api/chat voice turn: "
+                          f"{text!r} -> {rem!r}", flush=True)
+                    text = rem.strip()
+                    if not text:
+                        yield ""
+                        return
+        except Exception:
+            pass
+
     # deterministic, local, no-network pre-classification — the SAME call the
     # executor makes — lets the avatar transition to THINKING before generation.
     try:

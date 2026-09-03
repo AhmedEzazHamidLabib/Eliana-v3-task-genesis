@@ -98,6 +98,113 @@ def _strip_bootstrap(text: str) -> tuple[str, bool]:
     return t, False
 
 
+_ECHO_MIN_TOKENS = 2
+
+
+def _echo_norm(s: str) -> list[str]:
+    """Tokenize for echo comparison: lowercase, apostrophes dropped ("it's" ->
+    "its", which is how most STT renders it), punctuation flattened."""
+    s = (s or "").lower()
+    s = re.sub(r"[‘’ʼ']", "", s)
+    s = re.sub(r"[^a-z0-9\s]", " ", s)
+    return [w for w in s.split() if w]
+
+
+def _tok_eq(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if len(a) <= 3 or len(b) <= 3 or abs(len(a) - len(b)) > 1:
+        return False
+    # edit distance <= 1
+    i = j = edits = 0
+    while i < len(a) and j < len(b):
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+            continue
+        edits += 1
+        if edits > 1:
+            return False
+        if len(a) > len(b):
+            i += 1
+        elif len(b) > len(a):
+            j += 1
+        else:
+            i += 1
+            j += 1
+    return edits + (len(a) - i) + (len(b) - j) <= 1
+
+
+def _echo_lead_len(a_tok: list[str], u_tok: list[str]) -> int:
+    """How many LEADING tokens of `u_tok` echo a contiguous run of `a_tok`."""
+    best = 0
+    for start in range(len(a_tok)):
+        k = 0
+        while (start + k < len(a_tok) and k < len(u_tok)
+               and _tok_eq(a_tok[start + k], u_tok[k])):
+            k += 1
+        best = max(best, k)
+    return best
+
+
+def self_echo_from_texts(assistant_text: str, user_text: str) -> tuple[str, bool]:
+    """Core echo test on a text pair. Returns (remainder, was_echo):
+      - ("",  True)  pure echo — suppress the turn entirely
+      - (rem, True)  echo + a real user continuation — keep only `rem`
+      - (user_text, False)  genuine user speech (incl. a real barge-in)
+    Conservative: the user must echo a contiguous run that STARTS the utterance
+    and covers the whole utterance, or >= the first ~4 words of what Eliana said.
+    """
+    a_tok = _echo_norm(assistant_text)
+    u_tok = _echo_norm(user_text)
+    if not a_tok or not u_tok:
+        return user_text, False
+    lead = _echo_lead_len(a_tok, u_tok)
+    full_echo = lead == len(u_tok) and lead >= 1 and (
+        lead >= _ECHO_MIN_TOKENS or lead == len(a_tok))
+    echo_then_more = lead >= _ECHO_MIN_TOKENS and lead >= min(len(a_tok), 4)
+    if not full_echo and not echo_then_more:
+        return user_text, False
+    if lead >= len(u_tok):
+        return "", True
+    # drop the first `lead` REAL words (skip words that normalise to nothing —
+    # a lone dash / punctuation — so the raw slice stays aligned with u_tok)
+    words = user_text.split()
+    kept = 0
+    remainder = ""
+    for i, w in enumerate(words):
+        if _echo_norm(w):
+            kept += 1
+            if kept == lead:
+                remainder = " ".join(words[i + 1:])
+                break
+    return remainder.lstrip(" ,.;:!?-–").strip(), True
+
+
+def _strip_self_echo(messages: list, transcript: str) -> tuple[str, bool]:
+    """Hume runs server-side VAD/STT on the raw mic and, on speakers, transcribes
+    Eliana's own TTS output as a USER message — then calls THIS CLM with it as the
+    newest user turn. Detect that: the newest user message echoes the assistant
+    message IMMEDIATELY before it (positional, not timestamp — Hume resends the
+    whole history each call, so an echo of a much older line the user deliberately
+    repeats later has other turns in between and is NOT flagged)."""
+    if not transcript.strip() or not isinstance(messages, list):
+        return transcript, False
+    last_user_idx = last_asst_idx = -1
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "user":
+            last_user_idx = i
+        elif m.get("role") == "assistant":
+            last_asst_idx = i
+    # the assistant turn must sit just before this user turn (allow one gap for a
+    # tool / system message Hume may interleave)
+    if last_asst_idx < 0 or not (0 <= last_user_idx - last_asst_idx <= 2):
+        return transcript, False
+    return self_echo_from_texts(_message_text(messages[last_asst_idx]), transcript)
+
+
 def _parse_prosody_string(block: str) -> dict:
     """Rough structured prosody from the stripped '{...}' description.
     Numeric 'Name: 0.19' pairs are used verbatim; word descriptions like
@@ -392,6 +499,16 @@ def _extract_user_turn(payload: dict) -> tuple[str, dict, bool]:
     if not transcript.strip():
         transcript = raw.strip()  # whole utterance was an affect block — recover
 
+    # ── self-echo: Hume transcribed Eliana's own speaker output as user speech ──
+    # Done LAST, on the otherwise-clean utterance. A pure echo -> "" (the caller
+    # suppresses the turn); an echo followed by real user words -> only those.
+    echo_remainder, was_echo = _strip_self_echo(messages, transcript)
+    if was_echo:
+        if _CLM_SHAPE_DEBUG:
+            print(f"[CLM SELF-ECHO] Hume heard Eliana's own output as user speech: "
+                  f"{transcript!r} -> {echo_remainder!r}", flush=True)
+        transcript = echo_remainder
+
     scores = ((newest_user.get("models") or {}).get("prosody") or {}).get("scores")
     if isinstance(scores, dict) and scores:
         try:
@@ -586,6 +703,19 @@ def clm_routes(session: "executor.Session", state: "executor.ElianaState",
                 traceback.print_exc()
                 return JSONResponse(
                     {"error": f"clm parse error: {e}"}, status_code=422)
+
+            # ── self-echo: the newest "user" message was Eliana's own TTS output
+            # that Hume re-transcribed. `_extract_user_turn` returned "" (pure
+            # echo). Suppress the turn completely — no TurnContext, no observer,
+            # no cognition, no canonical commit — exactly like a repeat bootstrap.
+            if not is_bootstrap and not user_text.strip():
+                _clog(rid, "SELF-ECHO suppressed — Hume transcribed Eliana's own "
+                           "speaker output as user speech (no cognition, no commit)")
+                trace.mark("clm.self_echo_suppressed")
+                trace.end_turn(outcome="self_echo_suppressed")
+                # `turn` is still None here — the outer `finally` does the
+                # _clm["active"]-- / last_completed bookkeeping (don't double it).
+                return EventSourceResponse(_empty_stream(), sep="\n")
 
             # ── greet EXACTLY ONCE per backend session ──
             # Every fresh EVI websocket (first connect, page refresh, mic toggle,

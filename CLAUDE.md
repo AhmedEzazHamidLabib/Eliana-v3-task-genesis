@@ -78,6 +78,90 @@ crash fallback and must never be deleted. See "Avatar Animation Phase" below.
 
 ## Current Work / Status
 
+### Done — voice stability checkpoint: self-echo, output ownership, restart backoff (2026-09-03)
+
+**On `main`. `ui/mic-session.js` + `ui/app.js` + `ui/hume-voice.js` +
+`eliana_voice.py` + `eliana_ui.py`. NO cognition / evaluator / avatar / prompt /
+memory-schema change. The `81b5763` transcript-stability endpoint fix is
+preserved (re-verified live + `test_voicefix.js`).**
+
+**1. Eliana hearing her own output.** On speakers the mic re-captured Eliana's
+TTS/EVI audio → it was transcribed → submitted as a `Youvoice` turn
+(`"It's accidental deadpan comedy."` → `"Youvoice: Its accidental deadpan
+comedy."`). **Exact source, traced:** in Hume mode Hume's own server-side VAD/STT
+transcribes the residual echo (browser `echoCancellation:true` is imperfect at
+speaker volume) and calls OUR CLM directly with it as the newest user message —
+so a browser-side filter alone can't stop it.
+- **Server-side (authoritative for Hume):** `eliana_voice._strip_self_echo` in
+  `_extract_user_turn` — if the newest user message echoes the assistant message
+  IMMEDIATELY before it (positional; a deliberate later repeat has turns in
+  between and is kept), `chat_completions` suppresses the turn like a repeat
+  bootstrap — empty stream, no `TurnContext`, no observer, no cognition, no
+  canonical commit. Token-sequence overlap (apostrophe/typo tolerant), never
+  byte-equality. Pure echo → suppressed; echo + real continuation → only the
+  novel remainder becomes the turn.
+- **Browser (display + fallback path):** `ElianaVoiceText.stripSelfEcho` +
+  `registerAssistantSpeech`/`endAssistantSpeech` (a short-lived, TEMPORAL
+  reference to what Eliana actually spoke — active only WHILE her audio plays +
+  a ~1.6 s tail; a deliberate repeat AFTER the window is accepted). Wired into
+  the Hume `user_message` handler (keeps the "You: …" hint clean) and into the
+  browser Web-Speech `sanitize` chain (keeps echo out of the buffer / `sendTurn`
+  / `/api/chat`). `eliana_ui.run_chat_turn` has the same server check for the
+  `/api/chat` fallback path.
+- Genuine BARGE-IN (materially different words while she speaks) is unaffected.
+
+**2. Hume output ownership / "another voice speaks instead".** The two engines
+were mutually exclusive by design but a Hume drop silently flipped to
+`browser_webspeech` and browser `speechSynthesis` then spoke — with the UI still
+implying Hume.
+- `voiceOutputMode()` — exactly one owner per assistant turn: `"hume"` (live EVI
+  session speaks via `audio_output`) | `"browser_tts"` | `"off"`. `speakReply()`
+  **no-ops unless the owner is `browser_tts`** → browser TTS can never
+  double-speak a Hume-owned turn.
+- `startHume()` calls `micSession.disableMic()` (Hume owns mic AND output — the
+  Web-Speech session can't also capture / submit / speak).
+- A Hume drop is now VISIBLE: `humeFellBack` → pill `voice · browser (Hume
+  dropped)`, `#voice-note` explains it, tap-to-reconnect. A broken Hume
+  connection is never masked by working fallback speech.
+- `ui/hume-voice.js` tags each `audio_output` chunk with `_outputGen` (bumped on
+  every new `user_message` / `user_interruption`) and drops stale-gen chunks —
+  a late chunk can't play over/after a newer turn; re-checked after the async
+  decode.
+
+**3. Restart backoff.** A SpeechRecognition that ends/errors immediately with no
+result (mic permission denied / no device) spun: `start → onerror → maybeStart →
+start …` (6600+ log lines / CPU spin). Now: 4 "hollow" starts in a row, or a hard
+`not-allowed`/`audio-capture`, → `cooldownUntil` (5 s / 30 s); `snap().micStalled`
++ a `#voice-note` warning; an explicit `enableMic()` clears it; a real result
+resets the counter.
+
+**Hume/tunnel config (§8):** `HUME_API_KEY` / `HUME_SECRET_KEY` / `HUME_CONFIG_ID`
+(`d0d3220b…`) all set and clean (python-dotenv strips the CRLF/space); token
+endpoint `POST /api/voice/hume/token` is wired. **There is NO tunnel-URL env
+var** — the public CLM URL lives ONLY in the Hume dashboard config
+(`HUME_CONFIG_ID`). If the browser Hume path connects but Eliana never speaks,
+the most likely cause is that config's CLM URL pointing at a stale/absent public
+tunnel to `/hume/chat/completions` (an operator step — still never done live;
+CLAUDE.md "Hume Voice Integration"). Not a browser-pipeline bug.
+
+**Tests:** `test_selfecho.js` (new — 18 checks: G–M + window semantics),
+`test_voicefix.py` (+12 self-echo checks incl. CLM integration: echo turn →
+empty completion / no canonical turn / observer never sees it; echo+continuation
+→ only the remainder), `test_voicefix.js` (+backoff: hollow-start cooldown, hard
+error, real-result reset). Regression: `test_clm_parse`, `test_deterministic`,
+`test_canonical_history`, `test_session_integrity`, `test_consolidation`,
+`test_evaluator_reasoning`, `test_affect`, `test_thinking_escalation`,
+`test_turn_taking`, `test_aec*`, `test_ui` — all pass.
+**Live browser (Chrome, `?vdebug`):** self-echo dropped end-to-end (0 `/api/chat`,
+timer never armed); CLM self-echo suppressed (`[CLM SELF-ECHO] … -> ''` → empty
+SSE); `voiceOutputMode()` correct; `speakReply` skips browser TTS when Hume owns
+(0 `speechSynthesis.speak`); backoff stops the spin (6600 → 3 console lines);
+endpointing regression intact (interim-only + repeats → one turn); Session &
+Data + avatar cp4 present; 0 console errors.
+**Requires the user's hardware (cannot run here — no mic / speakers / tunnel):**
+§11 physical acceptance and the 5-consecutive-Hume-turns test — Hume EVI needs a
+public tunnel to the in-process CLM.
+
 ### Done — browser-voice endpointing rewrite: transcript stability, not onend (2026-09-03)
 
 **`ui/mic-session.js` + small `ui/app.js` / `ui/hume-voice.js` wiring only. NO
@@ -3245,9 +3329,45 @@ Things future sessions should not casually change without a real reason:
   overlap-merged (`mergeText`), never duplicated. `utteranceGenerationId` voids
   a stale timer after submit/disable. `applyState` must not adopt
   `voice_mic_on` / `voice_tts_on` into local intent. Spoken Replies (`ttsWanted`)
-  stays independent of the mic. Greeting-control text + trailing `{prosody}`
-  annotations are stripped (`window.ElianaVoiceText.cleanTranscript`, shared with
-  `ui/hume-voice.js`) before any preview / buffer / `sendTurn` / canonical commit.
+  stays independent of the mic. A SpeechRecognition that ends/errors with no
+  result and barely lasts is "hollow" — after `MAX_HOLLOW` (4) in a row, or a
+  hard `not-allowed`/`audio-capture` error, mic-session **cools down** instead of
+  restart-spinning (`cooldownUntil` / `snap().micStalled`); an explicit
+  `enableMic()` clears it.
+- **The voice-text pipeline is ordered and shared, and Eliana never hears
+  herself.** `raw -> stripBootstrap -> stripProsody -> stripSelfEcho -> novel
+  user speech`. `window.ElianaVoiceText` (defined in `ui/hume-voice.js`, used by
+  both engines; `voiceClean()` runs the whole chain, `""` => drop) owns it.
+  **Self-echo** (the mic re-hearing Eliana's own TTS/EVI output on speakers):
+  `registerAssistantSpeech(text)` when her audio starts + `endAssistantSpeech()`
+  when it ends keep a SHORT-LIVED reference; `stripSelfEcho` drops a fragment
+  that echoes it — but ONLY while her audio plays + a `tailMs` (~1.6 s) tail, and
+  via token-sequence overlap (apostrophe/typo tolerant), never byte equality.
+  Pure echo -> dropped; echo + a real continuation -> only the novel remainder;
+  a genuine barge-in (different words) -> passed through. **The AUTHORITATIVE
+  Hume-mode suppression is server-side** — `eliana_voice._strip_self_echo` in
+  `_extract_user_turn` (Hume calls the CLM directly with its own transcript, so a
+  browser-only filter can't stop it): if the newest user message echoes the
+  assistant message IMMEDIATELY before it (positional — a deliberate later repeat
+  has turns in between and is kept), the turn is suppressed like a repeat
+  bootstrap (empty stream, no cognition, no commit). `eliana_ui.run_chat_turn`
+  has the same check for the browser-fallback `/api/chat` path.
+- **Voice OUTPUT has exactly one owner per assistant turn.**
+  `voiceOutputMode()` in `ui/app.js` = `"hume"` (a live Hume EVI session speaks
+  via `audio_output`) | `"browser_tts"` (the `/api/chat` + speechSynthesis
+  fallback) | `"off"` (Spoken Replies disabled). `speakReply()` no-ops unless the
+  owner is `browser_tts` — it must NEVER run browser TTS for a turn Hume owns
+  (that was "another/fallback voice speaks instead"). `startHume()` calls
+  `micSession.disableMic()` so the browser mic can't also capture / submit /
+  speak alongside Hume. A Hume drop (`onError`/`onClose` code≠1000) sets
+  `humeFellBack` — the pill shows `voice · browser (Hume dropped)` and
+  `#voice-note` says so; a broken Hume connection is never hidden behind
+  successful fallback speech. `ui/hume-voice.js` tags each `audio_output` chunk
+  with an `_outputGen` bumped on every new `user_message` / `user_interruption`
+  and drops stale-gen chunks, so a late chunk can't play over/after a newer turn.
+  Greeting-control text + trailing `{prosody}` annotations are stripped before
+  any preview / buffer / `sendTurn` / canonical commit (defense in depth: raw
+  transcript sanitation, semantic extraction, canonical commit backstop).
 - **Prosody annotations are transport metadata — never user-visible, never
   canonical.** Hume's structured prosody (`models.prosody.scores`) is kept as a
   weak side-channel; a `{…}`/`[…]` affect annotation appended to the transcript
