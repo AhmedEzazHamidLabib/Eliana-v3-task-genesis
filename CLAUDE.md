@@ -221,6 +221,60 @@ running through the browser `/api/chat` + ElevenLabs path. Plus ~9 s of
   `test_session_integrity` · `test_canonical_history` · `test_consolidation` ·
   `test_clm_parse` · `test_deterministic` · `test_affect` · `test_turn_taking`.
 
+### Known open after 2B.3 — Hume still not working on real hardware; ElevenLabs still too slow (2026-09-04)
+
+Ownership + latency instrumentation from 2B.3 are in, but on the user's real
+machine **Hume still does not speak / does not reliably own input**, and
+**ElevenLabs first-audio is still too slow** for comfortable conversation.
+
+**Hume — the recurring failure is LOCAL startup/ownership, NOT the tunnel.**
+In the latest logs the bootstrap request *did* reach the in-process CLM through
+ngrok, so the Custom-LM URL is currently live. The failure now is earlier: Hume
+selected but `mic_wanted=False` / `hume_running=False` while the UI still implied
+a session existed. Hume is a full realtime state machine (mic permission +
+AudioContext gesture rules + websocket lifecycle + VAD/endpointing/prosody +
+interruption + CLM streaming + TTS playback) and each layered abstraction
+(provider switching, global mic intent, the ElevenLabs player, the owner model)
+added another place for UI state, the real input engine, and the real output
+engine to disagree. Concrete bugs found and fixed across 2B.1–2B.3 were all
+*different layers*: the `await audioCtx.resume()`-after-token-fetch hang
+(2B.1), the browser-STT-submits-under-Hume path → ElevenLabs (2B.3), the
+cold per-call embedding client → ~9 s pre-gen (2B.3). None of the Hume changes
+have ever had a **full speaker+mic live-hardware acceptance** — automation
+always stops at "no mic permission for 127.0.0.1".
+
+**Direction for the NEXT Hume repair (bias toward restoring, not layering):**
+`05a45db` is the last structurally simple Hume lifecycle (mic → Hume EVI → CLM →
+Eliana → Hume TTS as ONE engine). Rather than wrap another abstraction around it,
+restore that lifecycle and wrap it carefully. Make the repair brutally narrow
+and prove each boundary on the user's hardware before the next:
+
+```
+provider == hume  &&  micWantedByUser == true
+  -> startHume()
+  -> getUserMedia SUCCEEDS + a live mic track
+  -> AudioWorklet attached + graph connected
+  -> websocket OPENS (ws_open)
+  -> user_message ARRIVES
+```
+
+The UI must NOT display `HUME · LISTENING` until **every** one of those is
+actually true (2B.3's `voiceOwner().input === "hume"` already requires
+`humeRunning`, but the deeper stages — live track, worklet, user_message —
+should gate it too). Only after `user_message` exists do we inspect
+`CLM request -> streamed response -> audio_output -> playback` and, only if
+that fails, the ngrok / dashboard Custom-LM URL.
+
+**ElevenLabs latency:** the streaming chunker (2B.1) put first audio at ~2.7–3.4 s
+in the harness, but real-hardware first-audio is still perceived as too slow.
+Terra TTFT (~1.5–3.5 s, API-variable) + one `eleven_flash_v2_5` chunk synth
+(~0.7–1.1 s) is the floor with the current design. Open options, not yet done:
+a warm/persistent `httpx` client for `/api/voice/tts` (cold TLS per request),
+ElevenLabs' websocket streaming input API (feed Terra deltas straight in rather
+than one REST call per chunk), a smaller first chunk (`softChars` lower for
+chunk 0 only), and pre-warming the ElevenLabs connection when the provider is
+selected.
+
 ### Done — CHECKPOINT 2B.2: real-hardware voice reconciliation — ElevenLabs queue completion, turn-level speaking state, Hume stage diagnostics (2026-09-04)
 
 **`ui/*` + `eliana_ui.py` only. NO backend cognition / evaluator / affect /
