@@ -320,11 +320,18 @@
           (n.dataset.humeText || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim() === _canonNorm);
         if (exact) retired = exact;
         else if (projs.length) retired = projs[0];   // FIFO
-        if (retired) {
-          vlog("[HUME UI TRANSCRIPT] projection_retired seq=" + retired.dataset.humeSeq
-            + " reason=" + (exact ? "canonical_text_match" : "fifo_canonical_user_turn"));
-          retired.remove();
-        }
+        // 2B.8 TASK 1 — [HUME PROJECT RETIRE]: always logged for a canonical
+        // USER turn, including the case where NO projection existed to retire
+        // (proves the projection never inserted in the first place — a live
+        // signal distinguishing "never fired" from "fired then got replaced").
+        try {
+          console.log("[HUME PROJECT RETIRE]",
+            "projection=" + JSON.stringify(retired ? (retired.dataset.humeText || "").slice(0, 100) : null),
+            "canonical_match=" + JSON.stringify((m.text || "").slice(0, 100)),
+            "reason=" + (retired ? (exact ? "canonical_text_match" : "fifo_canonical_user_turn")
+                                  : "no_projection_present"));
+        } catch (_) {}
+        if (retired) retired.remove();
       }
       // a canonical USER turn means the spoken utterance is now on screen —
       // drop the Hume "You: …" hint line.
@@ -889,10 +896,13 @@
   // pre-2B.6 bug), the projection stays so the user still sees what was heard.
   let lastHumeUserText = "", lastHumeUserAt = 0, humeProjSeq = 0;
   const _humeNorm = (s) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  // Returns {result: "inserted"|"deduped", reason} — the caller logs
+  // [HUME PROJECT] (2B.8 TASK 1: proof of which stage the transcript reaches).
   function projectHumeUserBubble(text) {
     const clean = (text || "").trim();
-    if (!clean) { vlog("[HUME UI TRANSCRIPT] projection_skipped reason=empty"); return; }
+    if (!clean) return { result: "skipped", reason: "empty" };
     const box = $("#transcript");
+    if (!box) return { result: "skipped", reason: "no #transcript container in DOM" };
     const cn = _humeNorm(clean);
     // never double-project the SAME utterance. Match is EXACT normalized only
     // (a prefix/startsWith match wrongly suppressed a later turn that happened
@@ -901,8 +911,7 @@
     for (const n of box.querySelectorAll(".msg.user")) {
       const bodyText = n.querySelector(".msg-body")?.firstChild?.textContent || "";
       if (_humeNorm(n.dataset.humeText || bodyText) === cn) {
-        vlog("[HUME UI TRANSCRIPT] projection_skipped reason=already_on_screen");
-        return;
+        return { result: "deduped", reason: "already on screen (projection or canonical)" };
       }
     }
     const node = msgNode({ id: "hume-proj-" + Date.now() + "-" + (++humeProjSeq),
@@ -913,7 +922,7 @@
     node.dataset.humeText = clean;
     box.appendChild(node);
     stickBottom(box);
-    vlog("[HUME UI TRANSCRIPT] projection_rendered seq=" + humeProjSeq, JSON.stringify(clean.slice(0, 80)));
+    return { result: "inserted", reason: "seq=" + humeProjSeq };
   }
 
   const HUME_HANDLERS = {
@@ -942,20 +951,28 @@
       const V = window.ElianaVoiceText;
       const clean = ((V && V.cleanTranscript ? V.cleanTranscript(text) : (text || "")) || "").trim();
       logVoiceOwner(null, "Hume user_message -> Hume calls /hume/chat/completions");
-      if (!clean) { console.log("[HUME UI TRANSCRIPT] event=onUser projection_called=false note=empty"); return; }
+      // 2B.8 TASK 1 — [HUME PROJECT]: proof of what happened at THIS boundary,
+      // for the exact same real EVI event path (never a synthetic re-derivation).
+      const logProject = (attempt, result, reason) => {
+        try {
+          console.log("[HUME PROJECT]", "source_event=onUser",
+            "clean=" + JSON.stringify(clean.slice(0, 100)),
+            "attempt=" + (attempt ? "yes" : "no"), "result=" + result,
+            "reason=" + reason);
+        } catch (_) {}
+      };
+      if (!clean) { logProject(false, "skipped", "empty after cleanTranscript"); return; }
       // dedup a replayed user_message (reconnect / partial->final / state replay)
       const now = Date.now();
       if (clean === lastHumeUserText && (now - lastHumeUserAt) < 20000) {
-        console.log("[HUME UI TRANSCRIPT] event=onUser projection_called=false note=replay_guard "
-          + JSON.stringify(clean.slice(0, 80)));
+        logProject(false, "skipped", "replay_guard (same text within 20s)");
         return;
       }
       lastHumeUserText = clean; lastHumeUserAt = now;
       voicePending = true;
       setVoiceHint("");                    // the real bubble replaces the interim hint
-      console.log("[HUME UI TRANSCRIPT] event=onUser projection_called=true "
-        + JSON.stringify(clean.slice(0, 80)));
-      projectHumeUserBubble(clean);        // VIEW ONLY — canonical turn already exists
+      const { result, reason } = projectHumeUserBubble(clean);   // VIEW ONLY
+      logProject(true, result, reason);
       if (voiceHintTimer) clearTimeout(voiceHintTimer);
       voiceHintTimer = setTimeout(() => { voicePending = false; }, 15000);
     },
@@ -1100,7 +1117,14 @@
       micSession.recognitionResult(finalDelta, interimText);
     };
     r.onerror = (ev) => { if (recog === r) recog = null; micSession.recognitionError(ev && ev.error); };
-    r.onend   = () => { if (recog === r) recog = null; micSession.recognitionEnded(); };
+    r.onend   = () => {
+      // 2B.8 TASK 8 — stage 03 of a Hume re-entry: proves WHEN the browser
+      // actually released the SpeechRecognition session (it can lag behind
+      // our own suspendHardware() call by an observable amount — the real
+      // race getUserMedia can lose against). Cheap; only fires per activation.
+      console.log("[HUME RESTART] 03 browser SR onend observed");
+      if (recog === r) recog = null; micSession.recognitionEnded();
+    };
     try { r.start(); } catch { if (recog === r) recog = null; }
   }
   function _stopRecognition() {

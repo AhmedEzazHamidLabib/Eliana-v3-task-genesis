@@ -1213,24 +1213,72 @@ def _pool_stats(ex: "_futures.ThreadPoolExecutor") -> dict:
     return {"queued": qsize, "threads": threads, "max": getattr(ex, "_max_workers", -1)}
 
 
-# ── event-loop lag monitor (2B.7) ─────────────────────────────────────────
+# ── event-loop lag monitor + block profiler (2B.7 / 2B.8) ─────────────────
 # A cheap heartbeat: schedule a callback every 40 ms and measure how late it
 # actually fires. `lag_ms` is the worst overrun since the last read — a direct
 # readout of "the event loop was blocked" (sync CPU work on the loop, a
 # call_soon storm, GC). Started lazily on the first turn.
-_LOOP_LAG = {"max": 0.0, "last": 0.0, "task": None}
+#
+# 2B.8: the heartbeat alone told us THAT the loop stalled, not WHY. A separate
+# WATCHDOG THREAD now samples the loop thread's actual Python stack
+# (`sys._current_frames()` — needs no cooperation from the stalled thread) the
+# moment the heartbeat goes stale past `ELIANA_LOOP_BLOCK_MS` (default 250 ms,
+# matching the task's acceptance bar), and prints it as `[LOOP BLOCK]` — the
+# exact blocking code region, not a guess. Cheap when nothing is blocked (a
+# thread sleeping in a loop); the only "expensive" part (formatting a stack
+# trace) only runs during an actual stall.
+_LOOP_LAG = {"max": 0.0, "last": 0.0, "task": None,
+             "last_tick": 0.0, "loop_thread_id": None,
+             "watchdog": None, "reported_this_stall": False}
+_LOOP_BLOCK_MS = float(os.getenv("ELIANA_LOOP_BLOCK_MS", "250"))
 
 
 async def _loop_lag_monitor():
     import time as _t
+    _LOOP_LAG["loop_thread_id"] = threading.get_ident()
     period = 0.04
     while True:
         t0 = _t.monotonic()
         await asyncio.sleep(period)
-        over = (_t.monotonic() - t0 - period) * 1000.0
+        now = _t.monotonic()
+        over = (now - t0 - period) * 1000.0
         _LOOP_LAG["last"] = over
+        _LOOP_LAG["last_tick"] = now
+        _LOOP_LAG["reported_this_stall"] = False   # heartbeat resumed -> arm the watchdog again
         if over > _LOOP_LAG["max"]:
             _LOOP_LAG["max"] = over
+
+
+def _loop_block_watchdog():
+    """Runs on its OWN thread — never touches the event loop. Polls the
+    heartbeat's last-tick time; if it's stale past `_LOOP_BLOCK_MS`, the loop
+    thread is mid-block RIGHT NOW, so grab its live stack and print exactly
+    where. Reports once per stall episode (not once per poll)."""
+    import time as _t
+    import traceback as _tb
+    while True:
+        _t.sleep(0.1)
+        tid = _LOOP_LAG["loop_thread_id"]
+        if tid is None or _LOOP_LAG["reported_this_stall"]:
+            continue
+        last = _LOOP_LAG["last_tick"]
+        if last <= 0:
+            continue
+        stalled_ms = (_t.monotonic() - last) * 1000.0
+        if stalled_ms < _LOOP_BLOCK_MS:
+            continue
+        _LOOP_LAG["reported_this_stall"] = True
+        frame = sys._current_frames().get(tid)
+        stack = "".join(_tb.format_stack(frame)) if frame else "(no frame captured)"
+        try:
+            import eliana_tts as _tts
+            tts_active = _tts.active_requests()
+        except Exception:
+            tts_active = -1
+        print(f"[LOOP BLOCK] lag_ms={stalled_ms:.0f} "
+              f"crit_pool={_pool_stats(_CRIT_EXECUTOR)} offpath_pool={_pool_stats(_OFFPATH_EXECUTOR)} "
+              f"tts_active={tts_active} threads={threading.active_count()}\n"
+              f"{stack}", flush=True)
 
 
 def _ensure_loop_monitor():
@@ -1239,6 +1287,10 @@ def _ensure_loop_monitor():
             _LOOP_LAG["task"] = asyncio.get_running_loop().create_task(_loop_lag_monitor())
         except RuntimeError:
             pass
+    if _LOOP_LAG["watchdog"] is None and os.getenv("ELIANA_LOOP_WATCHDOG", "1") not in ("0", "false", "False"):
+        t = threading.Thread(target=_loop_block_watchdog, name="eliana-loop-watchdog", daemon=True)
+        t.start()
+        _LOOP_LAG["watchdog"] = t
 
 
 def _loop_lag_read_reset() -> float:

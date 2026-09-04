@@ -18,6 +18,7 @@ results, skipped writes) and print a short warning instead.
 
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -118,6 +119,53 @@ def _read_jsonl(path: Path) -> list[dict]:
             print(f"[memory warning: could not read {path.name}: {e}]")
             return entries
     return []
+
+
+# 2B.8 — every atomic-memory / user-model / relationship / self-model /
+# pending-thread row carries a full retrieval embedding (~1500 floats, ~20-30
+# KB of JSON text per row). Retrieval genuinely needs it; a UI display/count
+# NEVER does, but `_read_jsonl` parses (tokenizes) the whole float array
+# regardless. Measured on a real store: this was costing 100+ ms PER FILE, and
+# `eliana_ui.build_ui_state()` calls the full loaders for several such files on
+# the ASYNCIO EVENT LOOP (not a worker thread) from `/api/voice/state`, a 0.7 s
+# poller, and twice per turn — the identified dominant cause of the multi-
+# second "worker done, loop doesn't resume" ElevenLabs-path stalls (the
+# ElevenLabs browser player fires far more `/api/voice/state` POSTs per turn
+# than Hume does, via mic-session state-change callbacks).
+#
+# Fix: strip the `"embedding": [...]` field OUT OF THE RAW TEXT with a cheap
+# regex BEFORE json.loads() — a linear scan, not a float-array parse — instead
+# of parsing it and immediately discarding it (`strip_embeddings()` used to do
+# exactly that: pay the full parse cost, then throw the result away). Handles
+# the field in any position (first/middle/last key) without leaving a
+# dangling comma. Measured 13x faster on a real 64-row store (21ms -> 1.6ms).
+_EMBEDDING_FIELD_RE = re.compile(
+    r'"embedding"\s*:\s*\[[^\]]*\]\s*,|,\s*"embedding"\s*:\s*\[[^\]]*\]|"embedding"\s*:\s*\[[^\]]*\]'
+)
+
+
+def _read_jsonl_light(path: Path) -> list[dict]:
+    """Like `_read_jsonl`, but strips any `embedding` field before parsing —
+    for UI display / counting only. NEVER use this where retrieval similarity
+    is needed."""
+    if not path.exists():
+        return []
+    entries = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                if '"embedding"' in line:
+                    line = _EMBEDDING_FIELD_RE.sub("", line, count=1)
+                try:
+                    entries.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    except OSError as e:
+        print(f"[memory warning: could not read {path.name}: {e}]")
+    return entries
 
 
 # ── atomic write helpers (2026-09-04, CHECKPOINT 2B.6) ──────────────────────
@@ -261,6 +309,12 @@ def load_memories() -> list[dict]:
     return _read_jsonl(MEMORIES_PATH)
 
 
+def load_memories_light() -> list[dict]:
+    """UI display / counting only — embeddings never parsed (2B.8)."""
+    _ensure_dir()
+    return _read_jsonl_light(MEMORIES_PATH)
+
+
 def add_memory(text: str, retrieval_text: str, tags: list, importance: float,
                confidence: float, source_turn_ids: list | None = None) -> None:
     """Adds a new atomic memory. If a near-duplicate already exists, CONFIRM it
@@ -362,6 +416,12 @@ def retrieve_memories(query: str, top_k: int = 8, query_embedding: list[float] |
 def load_user_model() -> list[dict]:
     _ensure_dir()
     return _read_jsonl(USER_MODEL_PATH)
+
+
+def load_user_model_light() -> list[dict]:
+    """UI display / counting only — embeddings never parsed (2B.8)."""
+    _ensure_dir()
+    return _read_jsonl_light(USER_MODEL_PATH)
 
 
 def apply_user_model_update(update: dict) -> None:
@@ -527,9 +587,21 @@ def load_relationship() -> list[dict]:
     return _read_jsonl(RELATIONSHIP_PATH)
 
 
+def load_relationship_light() -> list[dict]:
+    """UI display / counting only — embeddings never parsed (2B.8)."""
+    _ensure_dir()
+    return _read_jsonl_light(RELATIONSHIP_PATH)
+
+
 def load_self_model() -> list[dict]:
     _ensure_dir()
     return _read_jsonl(SELF_MODEL_PATH)
+
+
+def load_self_model_light() -> list[dict]:
+    """UI display / counting only — embeddings never parsed (2B.8)."""
+    _ensure_dir()
+    return _read_jsonl_light(SELF_MODEL_PATH)
 
 
 def apply_relationship_update(update: dict) -> None:
@@ -606,6 +678,12 @@ _THREAD_STATES = {"active", "waiting", "resolved", "abandoned"}
 def load_pending_threads() -> list[dict]:
     _ensure_dir()
     return _read_jsonl(PENDING_THREADS_PATH)
+
+
+def load_pending_threads_light() -> list[dict]:
+    """UI display / counting only — embeddings never parsed (2B.8)."""
+    _ensure_dir()
+    return _read_jsonl_light(PENDING_THREADS_PATH)
 
 
 def apply_pending_thread_update(update: dict) -> None:
@@ -1043,12 +1121,53 @@ def wipe(scope: str) -> dict:
                 errors.append({"name": p.name, "error": str(e)})
     print(f"[memory] wipe({scope}): removed={removed} missing={len(missing)} errors={len(errors)}",
           flush=True)
+    _STORE_COUNTS_CACHE["value"] = None   # a wipe must be reflected immediately, not after the TTL
     return {"scope": scope, "removed": removed, "missing": missing, "errors": errors}
+
+
+def _count_jsonl_lines(path: Path) -> int:
+    """Count non-blank lines WITHOUT json.loads()-ing them. 2B.8: atomic
+    memories / user-model / relationship / self-model / pending-thread rows
+    each carry a full embedding vector (~1500 floats, ~20-30 KB of JSON per
+    row) — `len(_read_jsonl(path))` was parsing megabytes of float arrays on
+    the EVENT LOOP just to report a row COUNT for the UI. Measured on a real
+    store: `store_counts()` (full parse) ~120 ms locally, scaling to seconds on
+    a longer-lived real session with more rows — the dominant identified cause
+    of the ElevenLabs-path event-loop stalls (`build_ui_state()` calls this via
+    `/api/voice/state`, the 0.7 s poller, and twice per turn — all synchronous,
+    all on the loop). A line count needs none of that content."""
+    if not path.exists():
+        return 0
+    n = 0
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    n += 1
+    except OSError:
+        return 0
+    return n
+
+
+_STORE_COUNTS_CACHE = {"t": 0.0, "value": None}
+_STORE_COUNTS_TTL_S = 0.5   # store rows change at turn granularity, not sub-second
 
 
 def store_counts() -> dict:
     """Row/char counts for each durable store — for the UI Session/Data panel
-    and post-wipe verification. Never raises."""
+    and post-wipe verification. Never raises. Deliberately does NOT parse row
+    content (see `_count_jsonl_lines`) — a count needs no embeddings.
+
+    2B.8: cached for `_STORE_COUNTS_TTL_S` — `build_ui_state()` (which calls
+    this) is invoked synchronously on the event loop from several places
+    (a 0.7 s poller, twice per turn, and every `/api/voice/state` POST — which
+    the ElevenLabs browser player fires on nearly every mic/phase transition,
+    far more often than the store can actually change), so a burst of calls
+    within one turn no longer re-reads the same files repeatedly."""
+    import time as _t
+    now = _t.monotonic()
+    if _STORE_COUNTS_CACHE["value"] is not None and (now - _STORE_COUNTS_CACHE["t"]) < _STORE_COUNTS_TTL_S:
+        return _STORE_COUNTS_CACHE["value"]
     out = {}
     for p, key in ((MEMORIES_PATH, "memories"), (USER_MODEL_PATH, "user_model"),
                    (RELATIONSHIP_PATH, "relationship"), (SELF_MODEL_PATH, "self_model"),
@@ -1057,11 +1176,19 @@ def store_counts() -> dict:
                    (SESSION_CAPSULES_PATH, "session_capsules"),
                    (CANONICAL_HISTORY_PATH, "canonical_history")):
         try:
-            out[key] = len(_read_jsonl(p)) if p.exists() else 0
+            out[key] = _count_jsonl_lines(p)
         except Exception:
             out[key] = 0
     try:
         out["narrative_chars"] = len(load_narrative())
     except Exception:
         out["narrative_chars"] = 0
+    _STORE_COUNTS_CACHE["t"] = now
+    _STORE_COUNTS_CACHE["value"] = out
     return out
+
+
+def _invalidate_store_counts_cache() -> None:
+    """Called by wipe() so a destructive reset is reflected immediately
+    instead of waiting out the cache TTL."""
+    _STORE_COUNTS_CACHE["value"] = None

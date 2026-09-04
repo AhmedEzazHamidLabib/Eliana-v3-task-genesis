@@ -54,7 +54,18 @@
     const ttsResumeMs = d.ttsResumeMs != null ? d.ttsResumeMs : 550;
     let ttsResumeTimer = null;
 
-    const S = { micWanted: false, recognizing: false, ttsSpeaking: false };
+    // `suspended` (2B.8 TASK 9): the hardware was stopped for a PROVIDER
+    // SWITCH, not by user intent — `micWanted` is deliberately left
+    // untouched (see suspendHardware()). Real bug this closes: a browser
+    // SpeechRecognition `onend` can arrive LATE (after suspendHardware() was
+    // already called, sometimes after the NEW provider has started acquiring
+    // the mic) — recognitionEnded() used to see `micWanted` still true and
+    // call maybeStart(), which creates a brand-new SpeechRecognition and
+    // calls getUserMedia — directly competing with Hume's own getUserMedia
+    // for the microphone device during a switch. `suspended` gates
+    // maybeStart() shut until enableMic() (the new engine's own start path)
+    // explicitly clears it.
+    const S = { micWanted: false, recognizing: false, ttsSpeaking: false, suspended: false };
     let buffer = "";              // accumulated FINAL transcript for the OPEN turn
     let interim = "";             // latest interim tail (promoted to final on silence)
     let candidateNorm = "";       // normalized (buffer+interim) as of the last real CHANGE
@@ -136,12 +147,13 @@
 
     const snap = () => ({
       micWanted: S.micWanted, recognizing: S.recognizing, ttsSpeaking: S.ttsSpeaking,
+      suspended: S.suspended,             // 2B.8 — hardware suspended for a provider switch
       buffering: !!candidate() || silence != null, interim, buffer, submits,
       micStalled: now() < cooldownUntil,
       everStarted: activation > 0,        // a recognition session has run at least once
     });
     const change = () => { if (d.onChange) d.onChange(snap()); };
-    const canRun = () => S.micWanted && !S.recognizing
+    const canRun = () => S.micWanted && !S.suspended && !S.recognizing
       && (listenDuringTts || !S.ttsSpeaking) && now() >= cooldownUntil;
     const maybeStart = () => { if (canRun() && d.startRecognition) { log("recog.start"); d.startRecognition(); } };
     const stopRecog = () => { S.recognizing = false; if (d.stopRecognition) d.stopRecognition(); };
@@ -195,6 +207,7 @@
 
       // ── explicit user intent ───────────────────────────────────────────
       enableMic() {
+        S.suspended = false;   // always re-arm, even if micWanted was already true
         if (!S.micWanted) {
           S.micWanted = true;
           submittedTurn = false; buffer = ""; interim = ""; candidateNorm = "";
@@ -222,7 +235,12 @@
       // touching the durable user intent `S.micWanted`. Used on a provider
       // switch: switching engines must not read as "the user turned the mic
       // off". The new engine restarts input from the preserved intent.
+      // 2B.8: also sets `suspended` (see the field comment above) — a LATE
+      // onend arriving after this call must NOT auto-restart recognition and
+      // race a new provider's getUserMedia for the microphone. Cleared by
+      // enableMic() when the (possibly same) engine is next armed.
       suspendHardware() {
+        S.suspended = true;
         clearSilence("suspendHardware"); gen++;
         buffer = ""; interim = ""; candidateNorm = ""; submittedTurn = false;
         if (ttsResumeTimer != null) { clearTimer(ttsResumeTimer); ttsResumeTimer = null; }

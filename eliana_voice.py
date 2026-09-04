@@ -41,6 +41,7 @@ load_dotenv()
 
 import executor  # noqa: E402  (see import-direction note above)
 import eliana_trace as trace  # noqa: E402  (diagnostic latency instrumentation only)
+import eliana_history as _history  # noqa: E402  (leaf; centralized bootstrap stripping, 2B.8)
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -66,36 +67,12 @@ _INTENSITY_MAP = {
     "extremely": 0.9, "very": 0.8, "quite": 0.62, "somewhat": 0.4,
     "slightly": 0.28, "a little": 0.22, "very slightly": 0.15,
 }
-_BOOTSTRAP_RE = re.compile(
-    r"^\s*(?:please\s+)?(speak your greeting to the user|generate (?:a|your) greeting|"
-    r"greet the user|begin the conversation|start the conversation|say hello to the user|"
-    r"introduce yourself to the user)\s*[.!]?\s*$",
-    re.IGNORECASE,
-)
-# Same phrases as a PREFIX (no `$`): Hume occasionally prepends the synthetic
-# greeting instruction onto the first real spoken utterance ("Speak your greeting
-# to the user. Do you think ..."). The instruction is protocol metadata — it must
-# never survive into the transcript, whether alone or glued to real speech.
-# Mirrors ui/hume-voice.js `stripBootstrap`.
-_BOOTSTRAP_PREFIX_RE = re.compile(
-    r"^\s*(?:please\s+)?(?:speak your greeting to the user|generate (?:a|your) greeting|"
-    r"greet the user|begin the conversation|start the conversation|say hello to the user|"
-    r"introduce yourself to the user)\s*[.!]?\s+",
-    re.IGNORECASE,
-)
-
-
-def _strip_bootstrap(text: str) -> tuple[str, bool]:
-    """(remainder, matched). matched=True iff `text` is exactly the synthetic
-    greeting instruction (remainder "") OR begins with it (remainder = the real
-    speech that followed)."""
-    t = (text or "").strip()
-    if _BOOTSTRAP_RE.match(t):
-        return "", True
-    m = _BOOTSTRAP_PREFIX_RE.match(t)
-    if m:
-        return t[m.end():].strip(), True
-    return t, False
+# CENTRALIZED (2B.8) in eliana_history.strip_bootstrap — the single source of
+# truth for "is this Hume's synthetic greeting-bootstrap control string, alone
+# or glued as a prefix onto real speech (with any/no separating punctuation)".
+# ui/hume-voice.js `stripBootstrap`/`BOOTSTRAP_PREFIX_RE` mirrors this exact
+# pattern (a browser file can't import this module — kept in sync by hand).
+_strip_bootstrap = _history.strip_bootstrap
 
 
 _ECHO_MIN_TOKENS = 2
@@ -442,13 +419,17 @@ def _extract_user_turn(payload: dict) -> tuple[str, dict, bool]:
     - Walk messages newest -> oldest; the transcript is the NEWEST genuine
       `role == "user"` message. Its `content` may be a plain string OR a
       structured text-content array.
-    - `is_bootstrap` is True ONLY when that newest user utterance is Hume's
-      synthetic greeting instruction, OR when there is NO user message at all
-      and the newest message is that instruction. A stale greeting
-      instruction sitting further back in the history — Hume resends the
-      whole conversation on every call — NEVER makes a later real turn
-      bootstrap. (That was the regression: the old code scanned ALL messages
-      for a bootstrap match.)
+    - `is_bootstrap` is True whenever that newest user utterance OPENS WITH
+      Hume's synthetic greeting-trigger directive — a SESSION-semantic event,
+      not tied to whether real speech happens to be glued onto it (2B.8: a
+      caller must decide the greeting purely from this flag, never from
+      whether `transcript` is empty). `transcript` is always just the real
+      remainder (possibly "" for a pure bootstrap) — the caller (see
+      `chat_completions`) decides what to do with a non-empty remainder
+      attached to a bootstrap trigger. This is decided ONLY from the newest
+      message — never scan the resent history — so a stale instruction
+      further back can't make a later real turn bootstrap (the original
+      regression).
     - If there are user messages but none yields any text (and it is not the
       bootstrap request) -> raise ClmParseError. Do NOT treat as bootstrap.
     - The literal transcript (prosody description stripped, §5) is what
@@ -529,7 +510,11 @@ def _extract_user_turn(payload: dict) -> tuple[str, dict, bool]:
             print(f"[CLM TRANSCRIPT] hume_raw==extracted={transcript!r}  (verbatim, no transform)",
                   flush=True)
 
-    return transcript, prosody, False
+    # `cand_is_bootstrap` (2B.8): True whenever the newest message OPENED WITH
+    # the greeting-trigger directive, whether or not real speech follows it.
+    # The caller decides greeting-vs-ordinary-turn from THIS flag, never from
+    # whether `transcript` happens to be empty.
+    return transcript, prosody, cand_is_bootstrap
 
 
 def _sse_chunk(content: str = "", finish_reason: Optional[str] = None,
@@ -717,20 +702,44 @@ def clm_routes(session: "executor.Session", state: "executor.ElianaState",
                 # _clm["active"]-- / last_completed bookkeeping (don't double it).
                 return EventSourceResponse(_empty_stream(), sep="\n")
 
-            # ── greet EXACTLY ONCE per backend session ──
-            # Every fresh EVI websocket (first connect, page refresh, mic toggle,
-            # network reconnect) makes Hume re-send the synthetic greeting
-            # instruction, so `is_bootstrap` fires on each. Only the FIRST may
-            # produce a greeting; every later one returns an empty completion and
-            # runs NO cognition — no TurnContext, no observer notification, no
-            # canonical commit, nothing to memory/evaluator. The latch is on the
-            # shared ElianaState (covers `--ui` in-process + companion CLM +
-            # `--voice`), and is set BEFORE dispatch so a reconnect that lands
-            # while the very first greeting is still streaming is also suppressed.
+            # ── greet EXACTLY ONCE per SESSION (2B.8: session-semantic, not
+            # websocket-connection-semantic) ──
+            # `is_bootstrap` fires whenever the newest message OPENS WITH Hume's
+            # synthetic greeting-trigger directive — on first connect, every
+            # reconnect (page refresh, mic toggle, network reconnect), AND
+            # (2B.8 fix) even when Hume glues real speech onto that same
+            # request. The greeting itself must still fire EXACTLY ONCE per
+            # session regardless of which of those shapes triggered it:
+            #   - not yet greeted this session -> fire the ONE opening greeting.
+            #     Any real speech glued onto THIS specific request is not used
+            #     as the greeting seed (the greeting has its own fixed seed) and
+            #     is not committed to canonical history here — if the user kept
+            #     talking, Hume resends the growing transcript on its next call
+            #     and that speech is captured then; a bare single word lost to
+            #     this rare race is preferred over losing the greeting entirely
+            #     (the actual regression this fixes).
+            #   - already greeted, NOTHING attached -> pure repeat/reconnect
+            #     bootstrap: suppress entirely (empty completion, no cognition,
+            #     no canonical commit) exactly as before.
+            #   - already greeted, real speech attached (a reconnect landing
+            #     mid-utterance) -> never re-greet, never suppress the genuine
+            #     speech: treat this AS AN ORDINARY TURN using just the
+            #     remainder (`is_bootstrap` demoted to False below).
+            # The latch is on the shared ElianaState (covers `--ui` in-process +
+            # companion CLM + `--voice`), and is set BEFORE dispatch so a
+            # reconnect landing while the very first greeting still streams is
+            # also suppressed.
             if is_bootstrap:
                 already = (state.greeting_emitted
                            or any(t.role == "assistant" for t in state.history.turns))
-                if already:
+                if not already:
+                    state.greeting_emitted = True   # latch now — race-proof
+                    if user_text.strip():
+                        _clog(rid, f"bootstrap-trigger carried glued real speech "
+                                   f"(dropped from THIS turn, greeting takes "
+                                   f"priority this session): {user_text!r}")
+                    user_text = ""   # the greeting uses its own fixed seed
+                elif not user_text.strip():
                     _clog(rid, "repeat BOOTSTRAP — greeting already emitted this "
                                "session; suppressed (no cognition, no canonical commit)")
                     trace.mark("clm.bootstrap_suppressed")
@@ -738,7 +747,12 @@ def clm_routes(session: "executor.Session", state: "executor.ElianaState",
                     # `turn` is still None here, so the outer `finally` does the
                     # _clm["active"]-- / last_completed bookkeeping (don't double it).
                     return EventSourceResponse(_empty_stream(), sep="\n")
-                state.greeting_emitted = True   # latch now — race-proof
+                else:
+                    # already greeted + real speech glued onto a repeat
+                    # bootstrap trigger -> ordinary turn, never re-greet.
+                    _clog(rid, f"repeat BOOTSTRAP with real speech attached — "
+                               f"treated as an ordinary turn: {user_text!r}")
+                    is_bootstrap = False
 
             # ── build the REQUEST-LOCAL semantic turn and register it ──
             turn = executor.TurnContext(user_text, request_id=rid, prosody=prosody,

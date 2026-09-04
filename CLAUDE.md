@@ -13,7 +13,7 @@ launching games, browsing to URLs, file operations, and (later)
 drafting/monitoring email via MCP connectors. See "Cognitive
 Architecture" below.
 
-## Current Phase: ONE branch (`main`), voice path WORKS end-to-end on real hardware — CHECKPOINT 2B.7 landed (real Hume transcript boundary, bounded ElevenLabs TTS + retry, dedicated critical-path thread pool, provider-switch mic/restart fix, corrected timing semantics); a live speaker+mic acceptance run is the remaining validation. Do NOT begin CHECKPOINT 3.
+## Current Phase: ONE branch (`main`), voice path WORKS end-to-end on real hardware — CHECKPOINT 2B.8 landed (real event-loop blocker found + fixed, bootstrap regex root-caused + centralized, session-level greeting restored, a real Hume-switch mic race closed). A live speaker+mic acceptance run is still the deciding validation for the Hume transcript bubble, the ElevenLabs latency win, and the ElevenLabs→Hume switch. Do NOT begin CHECKPOINT 3.
 
 A Hume EVI voice interface exists (see "Hume Voice Integration"). Typed
 input (`python executor.py`) is fully working. The original prototype goal
@@ -355,6 +355,271 @@ real utterance · greeting / bootstrap suppression (once per session) · Session
 architecture · evaluator OFF-PATH · ONE deduplicated embedding · ONE streamed
 conversational generation call · avatar cp4 / renderer · `main` as the only
 working branch. **Do not push.**
+
+### Done — CHECKPOINT 2B.8: real event-loop blocker found + fixed, bootstrap regex root-caused, session-level greeting restored, Hume-switch mic race closed (2026-09-05)
+
+**`eliana_memory.py` + `eliana_ui.py` + `eliana_history.py` + `eliana_voice.py` +
+`executor.py` + `ui/hume-voice.js` + `ui/app.js` + `ui/mic-session.js`. NO
+personality/evaluator/repetition change; NO Hume PCM/turn-detection/CLM-
+streaming change. On `main`. Real hardware DISPROVED 2B.7's automated
+acceptance for the ElevenLabs→Hume switch and the Hume transcript bubble —
+this checkpoint re-audits from that real evidence instead of re-trusting
+synthetic tests, per the instruction to treat real hardware as authoritative.**
+
+**1. Hume transcript UI — instrumented, not re-redesigned.** 2B.6/2B.7 already
+built (and unit-verified) a VIEW-ONLY projection; the real run still showed no
+bubble, so this checkpoint adds the requested proof points instead of a third
+projection rewrite: `[HUME RX]` (every inbound EVI event: type/interim/
+has_user_text/text/turn_tracker), `[HUME PROJECT]` (onUser →
+attempt/result/reason: inserted|deduped|skipped), `[HUME PROJECT RETIRE]`
+(every canonical user turn: which projection retired, by exact-text-match or
+FIFO, or `no_projection_present` if none existed — the single most diagnostic
+line for telling "never fired" from "fired then got replaced"). All ALWAYS
+printed (no `?vdebug` needed). `test_hume_transcript_projection.js` still
+green (14 checks, real EVI event shapes). **Root cause not yet provable without
+the user's next live run** — but item 2 below fixes a mechanism that plausibly
+explains it (a bootstrap-glued real utterance silently vanishing).
+
+**2. Bootstrap control-string leak — ROOT CAUSE FOUND: a regex separator that
+silently failed on ungapped punctuation.** Live evidence: `hume_raw="Speak your
+greeting to the user. Hello. {prosody}"` extracted as the FULL string instead
+of `"Hello."`. Root cause: `_BOOTSTRAP_PREFIX_RE` required a LITERAL
+`\s*[.!]?\s+` between the control phrase and any glued real speech — Hume can
+glue them with **no space** (`"...the user.Hello."`) or a **comma**
+(`"...the user, Hello."`), and either one made the WHOLE regex fail to match,
+so the ENTIRE glued string (control text + real speech) fell through as
+ordinary text — the live "canonical user turn = the full glued string" bug.
+Separately, an earlier attempted fix's `\b` end-anchor also silently failed
+whenever a phrase ended in punctuation (`"[session started]"` — neither side of
+a boundary right after `]` is a word character), caught by
+`test_canonical_history.py` during this same pass. **Fixed and CENTRALIZED**
+(previously three independent copies — `eliana_voice.py`, `ui/hume-voice.js`,
+`eliana_history.py` — each with its own regex): `eliana_history.strip_bootstrap`
+/`_BOOTSTRAP_PREFIX_RE` is now the ONE source of truth, separator
+`[\s.,;:!?-]*` (any mix, zero or more) with a lookahead-or-end-of-string phrase
+boundary (not `\b`); `eliana_voice._strip_bootstrap = eliana_history.
+strip_bootstrap` (a direct alias, not a second implementation);
+`ui/hume-voice.js` mirrors the identical pattern (a browser file can't import
+the Python module). `test_bootstrap_greeting.py` Part 1 — 16 separator/
+punctuation/case variants + the negative case (never strips real text merely
+containing "greeting"/"user") — all pass, including a live node cross-check
+that the JS mirror agrees.
+
+**3. Exactly-once new-session greeting — RESTORED as a session-semantic
+decision, not a remainder-emptiness accident.** Root cause of "Hume no longer
+greets": `_extract_user_turn`'s 3rd return value used to mean "is_bootstrap
+AND the remainder is empty" — so the moment ANY real speech was glued onto the
+bootstrap trigger (a real, apparently common EVI shape), `is_bootstrap` came
+back `False` and the ENTIRE once-per-session greeting-trigger block in
+`chat_completions` was skipped for that request — if it was the session's
+first Hume call, the greeting simply never fired. Fixed: `_extract_user_turn`'s
+3rd value now means "the newest message OPENED WITH the trigger phrase"
+(`cand_is_bootstrap`), independent of whether real speech follows.
+`chat_completions` now decides purely from **session state**
+(`state.greeting_emitted`): not yet greeted → fire the ONE opening greeting
+(any glued speech is logged and dropped from *that* request — Hume resends the
+growing transcript on its next call if the user keeps talking, so nothing is
+silently lost as a rule, only in the rare single-word-then-silence edge case);
+already greeted + nothing attached → suppress exactly as before; already
+greeted + real speech attached (a reconnect landing mid-utterance) → **never
+re-greet**, process the remainder as an ordinary turn (demote `is_bootstrap` to
+`False` for that request). `test_bootstrap_greeting.py` Part 2 (real CLM
+server, mocked `stream_model`) proves the full matrix: fresh session with a
+GLUED bootstrap trigger → exactly one greeting, zero leaked user turns;
+reconnect (bare) → zero new greetings; reconnect mid-utterance (glued) → the
+real remainder reaches dispatch AND commits, no re-greet; End Session & Start
+New → exactly one new greeting, immediate repeat after it → no double-greet.
+`test_voicefix.py`'s existing bootstrap-contract assertion updated to the new
+(documented) return-value contract; its full CLM-server greeting-storm
+scenarios still pass unchanged.
+
+**4. ElevenLabs event-loop starvation — ROOT CAUSE FOUND: NOT threadpool
+queueing (2B.7's fix was real but insufficient) — the shared asyncio event
+loop itself was blocked by SYNCHRONOUS full-JSON-parse disk reads.** Live
+evidence was unambiguous: worker CPU ~0 ms, but "worker_end → loop resume" and
+raw event-loop lag of 1–5 SECONDS on ElevenLabs turns. Audited every candidate
+in the task's checklist; found it: every atomic-memory / user-model /
+relationship / self-model / pending-thread row stores a full retrieval
+**embedding vector** (~1500 floats, ~20–30 KB of JSON per row — confirmed
+against this repo's own real stores, e.g. `relationship.jsonl` averaged ~31 KB/
+row). `eliana_ui.build_ui_state()` — called **synchronously on the event loop**
+(never through a worker pool) by a 0.7 s poller, twice per turn via
+`_finalize_turn_view`, and on **every `POST /api/voice/state`** — used
+`eliana_memory.store_counts()` (`len(_read_jsonl(path))`, a FULL json.loads of
+every row including the embedding array, just to report a row COUNT) plus
+`_context_counts()`/`_relationship_view()` calling the full loaders
+(`load_relationship()` etc.) and THEN throwing the parsed embeddings away via
+`strip_embeddings()`. The ElevenLabs browser player fires `/api/voice/state`
+far more often than Hume (every mic/phase transition via `mic-session.js`'s
+`onChange`), which is exactly why Hume was clean and ElevenLabs was not.
+Measured on this repo's real (bloated) stores: `store_counts()` **119 ms**;
+on a synthetic 80-row store built to match the real shape, the full
+`load_relationship()` **12 ms** vs the fix **2–3 ms** — and the real effect is
+multiplicative: several such calls stacking inside one turn's window is
+exactly a multi-second stall with "0 ms worker CPU" (the worker was never the
+problem; the *loop* was busy with unrelated synchronous parsing when it should
+have resumed the awaiting coroutine).
+**Fix, in order of leverage:**
+  - `eliana_memory._count_jsonl_lines()` — a plain line count, ZERO json.loads
+    — replaces `len(_read_jsonl(path))` inside `store_counts()`. 119 ms → 18 ms
+    measured on the real repo data immediately from this change alone.
+  - `eliana_memory._read_jsonl_light()` / `_EMBEDDING_FIELD_RE` — strips the
+    `"embedding": [...]` field OUT OF THE RAW TEXT with one cheap regex
+    substitution (any key position, never leaves a dangling comma) **before**
+    `json.loads()`, instead of parsing the array and immediately discarding it.
+    New `load_memories_light()` / `load_user_model_light()` /
+    `load_relationship_light()` / `load_self_model_light()` /
+    `load_pending_threads_light()` — UI display/counting ONLY, never used where
+    retrieval similarity is needed (the original full loaders are untouched
+    and still used everywhere retrieval actually happens).
+  - `eliana_ui._context_counts()` / `_relationship_view()` now use the `_light`
+    loaders (was: full parse + `strip_embeddings()` afterward — paying the
+    parse cost and throwing it away).
+  - `eliana_memory.store_counts()` gains a 0.5 s TTL cache (`_STORE_COUNTS_CACHE`,
+    invalidated immediately by `wipe()`) — store rows change at turn
+    granularity, not on every `/api/voice/state` POST.
+  Net measured effect (synthetic 80-row embedding-bearing store, this
+  machine): `store_counts()` first call ~18–21 ms, cache-hit ~0.005 ms;
+  `load_relationship_light()` ~2–3 ms vs the old ~12 ms full parse.
+**Event-loop block profiler (the requested diagnostic tool, also how this was
+confirmed rather than assumed):** `executor._loop_lag_monitor` (2B.7, a 40 ms
+heartbeat) is joined by a new **watchdog thread**
+(`executor._loop_block_watchdog`) that samples the loop thread's LIVE Python
+stack via `sys._current_frames()` — needs no cooperation from the stalled
+code — the moment the heartbeat goes stale past `ELIANA_LOOP_BLOCK_MS`
+(default 250 ms, env-overridable), and prints `[LOOP BLOCK] lag_ms=… crit_pool=…
+offpath_pool=… tts_active=… threads=…` plus the exact blocking stack frame.
+Reports once per stall episode, not once per 100 ms poll. `test_loop_watchdog.py`
+proves it fires on a deliberately inserted `time.sleep(0.6)` (reporting at the
+~250 ms threshold, stack frame captured, zero false positives under 10×50 ms
+of normal async operation) and proves the actual store-parsing fix
+independently. **Logging-as-blocker hypothesis (TASK 6) — tested, not
+assumed: NOT a material contributor.** 100 `print(..., flush=True)` calls
+measured at 0.5 ms total (0.005 ms/call) when piped/redirected; this sandbox
+cannot fully reproduce a live interactive Windows console specifically (the
+one scenario the task flagged as potentially slow), so this is reported
+honestly as "tested to the extent possible here, found negligible" rather than
+proven for every terminal — no checkpoint diagnostics were removed or gated on
+this unconfirmed hypothesis.
+
+**5. TTS local-vs-external attribution added (TASK 7).** `eliana_ui.
+api_voice_tts` now logs `loop_lag_at_entry` at request-handler entry and a
+`local dispatch delay before HTTP call` line if the gap between handler entry
+and the actual `synthesize_stream()` call exceeds 20 ms — directly answers
+"is this local scheduling or ElevenLabs itself" per-request, without
+redesigning the TTS transport again. Live-verified on a real 3-chunk
+ElevenLabs turn (post-fix): `loop_lag_at_entry=0ms` throughout, 3 concurrent
+`[TTS req#N]` requests (bounded to `MAX_INFLIGHT=3`, unchanged from 2B.7),
+headers back in ~1.1 s, complete ~1.2 s — no `[LOOP BLOCK]` fired during the
+whole turn. Per the task's own rule, TTS latency is NOT redesigned again this
+pass; a real slow/external number would now show as `loop_lag_at_entry≈0` with
+a large `[TTS req#N] first byte @ …ms` gap, cleanly attributable to
+ElevenLabs/network.
+
+**6. ElevenLabs → Hume switch — a REAL second race found and closed (TASK 8/9).**
+Production-visible stage tracing added first, per the task's instruction not
+to add another retry layer blind: `HumeVoice._mark()`/`_fail()` now ALWAYS
+print `[HUME RESTART] <stage> @Nms` / `[HUME RESTART] FAILED at stage=… reason=…`
+(previously gated behind `?vdebug` — a live production run had **zero**
+stage visibility into where Hume actually failed); `ui/app.js` logs `[HUME
+RESTART] 03 browser SR onend observed` when the outgoing browser
+SpeechRecognition actually releases (proving whether it lags behind our own
+stop call — the task's stage 03). **Auditing the "late callback mutates
+state" hypothesis (per the task's own conditional — only add epoch-guarding if
+the audit shows a real gap) found ElevenLabs' own callbacks were ALREADY
+generation-scoped** (`elevenPlayer.cancel()` resets `curGen`; every `synth()`
+continuation checks `gen !== curGen`) and the outgoing SpeechRecognition's
+handlers are already nulled before `abort()` (a late browser `onend` can't
+invoke a dead handler) — **but found a REAL, different race**: `mic-session.js`
+`suspendHardware()` (2B.7, added to release the outgoing engine's hardware
+without clearing the user's mic *intent*) left `S.micWanted` **true**, and
+`recognitionEnded()`'s existing "mic off → don't restart" guard only checked
+`micWanted` — so a LATE `onend` (Chrome's SpeechRecognition can fire
+`onend` a real, observable amount of time after `abort()`) landing on the
+mic-session with intent still true called `maybeStart()`, which creates a
+**brand-new SpeechRecognition and requests the microphone again** — directly
+competing with Hume's own `getUserMedia()` call for the same device, at
+exactly the moment of a switch. This is a concrete, previously-invisible
+mechanism matching several of the task's own hypotheses ("Chrome
+SpeechRecognition has not actually released the mic", "delayed SR onend
+occurs AFTER Hume starts and mutates something"). **Fix:** new `S.suspended`
+flag — set by `suspendHardware()`, required (alongside `micWanted`) by the
+ONE `canRun()` gate every `maybeStart()` call site already funnels through, so
+no caller needed individual patching; cleared by `enableMic()` (the next
+engine's own start path) so a switch BACK always re-arms correctly.
+`test_provider_lifecycle.js` §4/§5 (new): a late `onend` after
+`suspendHardware()` no longer restarts recognition (0 calls, was 1); a full
+`hume → elevenlabs → hume` sequence using the ACTUAL production callback
+order (mirroring exactly what `ui/app.js setVoiceProvider` does — stop the
+outgoing engine explicitly, then let `voiceIntent.onProviderChange` start the
+incoming one) with a DELAYED SpeechRecognition `onend` landing after Hume has
+already been asked to restart — zero spurious SR restarts, `micWantedByUser`
+stays `true` throughout. **This closes a real, previously-undetected
+mechanism; whether it was THE cause of every live ElevenLabs→Hume failure is
+still unproven without the user's next hardware run** (see Live Acceptance).
+
+**7. ngrok latency — diagnostic guidance only, no code change (TASK 10).** A
+zero-cognition `GET /health` already exists on the mounted/companion CLM app
+(`eliana_voice.py`, pre-existing) — exactly the "tiny endpoint through the
+tunnel with no cognition" the task asks for. Documented: do not read ngrok's
+p50/p90 *request duration* as pure tunnel RTT — a CLM request stays open for
+the full streamed generation, so its duration is dominated by cognition/Terra
+TTFT by design; a clean tunnel-RTT sample means curling `/health` through the
+public URL directly, several times, separately from any real conversational
+turn.
+
+**8. Hume's own latency — untouched, confirmed not worsened.** No change to
+Hume PCM, EVI turn detection, audio chunking, or CLM streaming this
+checkpoint. The `_CRIT_EXECUTOR` (2B.7) and the event-loop fix (item 4) apply
+identically to Hume's own CLM turns (same `_run_conversational` code path) —
+a live re-measurement is worthwhile but not required to land this checkpoint.
+
+**Tests.** New: `test_bootstrap_greeting.py` (Part 1 — 16 centralized
+`strip_bootstrap` cases + a live JS cross-check; Part 2 — real CLM server,
+the full greeting-semantics matrix, 20+ checks), `test_loop_watchdog.py`
+(watchdog fires on a real deliberate block + zero false positives; the actual
+store-parsing fix measured directly). Extended: `test_provider_lifecycle.js`
+§4 (late-onend-after-suspend) + §5 (full switch sequence with a delayed
+onend, production callback order). Fixed by this pass:
+`test_canonical_history.py` (a `\b`-anchor regression this same pass
+introduced and then caught before commit), `test_voice_providers.py`'s
+`_fake_synth` signature (the 2B.7 `tag=` kwarg). All ALL PASS, plus full
+regression green: every 2B.6/2B.7 JS suite, `test_voicefix` (js+py),
+`test_turn_taking`, `test_thinking_escalation`, `test_session_integrity`,
+`test_voice_ownership_server`, `test_voice_barge_history`, `test_tts_retry`,
+`test_voice_providers`, `test_repetition_antiai`, `test_executor_isolation`,
+`test_pregen_trace`, `test_affect`, `test_ui` (58) — no regressions. Browser
+automation: the transcript-projection + bootstrap fixes re-verified live in
+the browser; a real 3-chunk ElevenLabs turn showed `event-loop lag=0ms`,
+`ctx/pa pool wait=0ms`, `pre_generation_total=109ms`, timing `reconcile.ok:
+true`, zero `[LOOP BLOCK]` reports, zero console errors, bounded TTS
+concurrency confirmed (`ttsInFlight`/`maxInflight` telemetry).
+
+**Remaining — genuinely needs the user's live hardware (see Live Acceptance
+below); nothing here should be re-guessed from automation alone again:**
+whether the Hume transcript bubble now actually appears for real spoken
+turns (the new `[HUME RX]`/`[HUME PROJECT]`/`[HUME PROJECT RETIRE]` lines will
+show EXACTLY which of A–F from the task is happening on the next run, if it
+still doesn't); whether the event-loop fix collapses the real multi-turn
+ElevenLabs latency to the degree measured here; whether ElevenLabs TTS itself
+is now healthy once the loop is (`[TTS req#N] first byte @ …ms` with
+`loop_lag_at_entry=0` on a real run is the deciding evidence — do not
+redesign TTS again if it is now fast); and — most importantly — whether the
+`suspended`-flag fix actually resolves the real ElevenLabs→Hume failure, since
+a genuine `getUserMedia` device-busy condition can also have OS/driver-level
+causes this fix cannot touch.
+
+**DO NOT REGRESS:** everything in 2B.6/2B.7 DO NOT REGRESS, plus: the fixed
+bootstrap-stripping separator/boundary regex (centralized in
+`eliana_history.strip_bootstrap` — never re-fork a second copy) · session-level
+(not connection-level) greeting semantics · `store_counts()`/`_context_counts()`/
+`_relationship_view()` using the `_light` loaders (never revert to the full
+loaders on this hot path) · the `_STORE_COUNTS_CACHE` TTL + wipe-invalidation ·
+the loop-block watchdog · `mic-session.js`'s `suspended` flag (every
+`maybeStart()` call site relies on the single `canRun()` gate — do not add a
+call site that bypasses it) · `[HUME RX]`/`[HUME PROJECT]`/`[HUME PROJECT
+RETIRE]`/`[HUME RESTART]`/`[LOOP BLOCK]` diagnostics (now always-on, not
+`?vdebug`-gated). **Do not push.**
 
 ### Done — CHECKPOINT 2B.7: real-live-run fixes — Hume transcript boundary, bounded ElevenLabs TTS concurrency + retry, dedicated critical-path pool, provider-switch mic/restart bug, corrected timing semantics (2026-09-04)
 

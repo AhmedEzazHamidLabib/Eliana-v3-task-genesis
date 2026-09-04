@@ -398,6 +398,10 @@ def _evaluator_view(el_state: "executor.ElianaState") -> dict:
 
 
 def _context_counts() -> dict:
+    # 2B.8: counts + light display content only — NEVER parse embeddings here
+    # (this runs synchronously on the event loop; see eliana_memory's
+    # `_read_jsonl_light` for why the full loaders were a major identified
+    # cause of multi-second event-loop stalls on the ElevenLabs path).
     def _n(fn):
         try:
             return len(fn())
@@ -407,7 +411,7 @@ def _context_counts() -> dict:
     try:
         threads = [{"topic": t.get("topic"), "status": t.get("status"),
                     "importance": round(float(t.get("importance", 0) or 0), 2)}
-                   for t in memory.load_pending_threads()
+                   for t in memory.load_pending_threads_light()
                    if (t.get("status") or "active") in ("active", "waiting")][:8]
     except Exception:
         pass
@@ -417,10 +421,10 @@ def _context_counts() -> dict:
     except Exception:
         pass
     return {
-        "memories": _n(memory.load_memories),
-        "user_model": _n(memory.load_user_model),
-        "relationship_entries": _n(memory.load_relationship),
-        "self_model_entries": _n(memory.load_self_model),
+        "memories": _n(memory.load_memories_light),
+        "user_model": _n(memory.load_user_model_light),
+        "relationship_entries": _n(memory.load_relationship_light),
+        "self_model_entries": _n(memory.load_self_model_light),
         "open_threads": threads,
         "narrative": narrative,
     }
@@ -430,7 +434,10 @@ def _relationship_view(affect: dict) -> dict:
     dims = (affect.get("eliana") or {}).get("dimensions") or {}
     entries = []
     try:
-        for e in memory.strip_embeddings(memory.load_relationship())[-8:]:
+        # 2B.8: load_relationship_light never parses the embedding field in
+        # the first place — strip_embeddings(load_relationship()) used to pay
+        # the full parse cost and then throw the vectors away.
+        for e in memory.load_relationship_light()[-8:]:
             entries.append({"text": e.get("text", ""), "kind": e.get("kind"),
                             "confidence": round(float(e.get("confidence", 0) or 0), 2),
                             "stability": e.get("stability")})
@@ -1417,10 +1424,21 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
 
         import time as _t
         _t0 = _t.monotonic()
+        # 2B.8 TASK 7 — local-vs-external attribution for THIS request:
+        # loop_lag_at_entry proves whether the loop was ALREADY starved the
+        # moment this handler started running (a local symptom independent of
+        # ElevenLabs); dispatch_delay_ms is the gap between handler entry and
+        # the coroutine that issues the actual HTTP call actually starting —
+        # if the event loop is healthy this is ~0; if it's large, local
+        # scheduling (not ElevenLabs) owns the delay.
+        _loop_lag_at_entry = executor._LOOP_LAG.get("last", 0.0)
         _tag = f"turn={turn_id or '?'} model={eliana_tts.model_id()} fmt={eliana_tts.output_format()} chars={len(text)}"
-        print(f"[TTS] request start   {_tag}", flush=True)
+        print(f"[TTS] request start   {_tag}  loop_lag_at_entry={_loop_lag_at_entry:.0f}ms", flush=True)
 
         async def _open(agen_tag: str):
+            _dispatch_delay = (_t.monotonic() - _t0) * 1000
+            if _dispatch_delay > 20:
+                print(f"[TTS] local dispatch delay before HTTP call: {_dispatch_delay:.0f}ms  {_tag}", flush=True)
             g = eliana_tts.synthesize_stream(text, tag=agen_tag)
             return g, await g.__anext__()
 

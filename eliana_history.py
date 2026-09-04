@@ -65,6 +65,58 @@ _PROSODY_HINT_RE = re.compile(
     re.IGNORECASE)
 
 
+# ─────────────────────────────────────────────────────────────────────────
+# Bootstrap control-string stripping (2B.8 — CENTRALIZED single source of
+# truth). Hume EVI injects a synthetic user turn to prompt the CLM greeting on
+# connect ("Speak your greeting to the user."). It is PROTOCOL METADATA, never
+# real user speech, and must never reach: the Hume UI transcript projection,
+# CLM extraction, canonical history, memory, the evaluator, affect, or the
+# repetition detector. `eliana_voice._extract_user_turn` calls `strip_bootstrap`
+# directly; `ui/hume-voice.js` `stripBootstrap`/`BOOTSTRAP_PREFIX_RE` mirror this
+# exact pattern (a browser file can't import this module — keep them in sync).
+#
+# 2B.8 root-cause fix: the previous pattern required a LITERAL `\s*[.!]?\s+`
+# separator between the control phrase and any glued-on real speech — real
+# Hume output sometimes glues them with NO space ("...the user.Hello.") or a
+# comma ("...the user, Hello."), which silently failed the whole regex and let
+# the ENTIRE string (control text + real speech) through as if it were all
+# real speech. The separator is now `[\s.,;:!?-]*` (zero or more of any mix of
+# whitespace/punctuation) so ANY gluing — or none — still isolates the real
+# remainder. The phrase end is anchored by a lookahead for a separator OR
+# end-of-string (NOT `\b` — `\b` silently fails right after a phrase ending in
+# punctuation like "[session started]", since neither side of that boundary is
+# a word character; found via test_canonical_history.py 2B.8 regression).
+_BOOTSTRAP_PHRASES = (
+    r"speak your greeting to the user|generate (?:a|your) greeting|"
+    r"greet the user|begin the conversation|start the conversation|"
+    r"say hello to the user|introduce yourself to the user|\[session started\]"
+)
+_BOOTSTRAP_PREFIX_RE = re.compile(
+    rf"^\s*(?:please\s+)?(?:{_BOOTSTRAP_PHRASES})(?:(?=[\s.,;:!?\-])|$)[\s.,;:!?\-]*",
+    re.IGNORECASE)
+
+
+def strip_bootstrap(text: str) -> "tuple[str, bool]":
+    """(remainder, matched). matched=True iff `text` IS the synthetic Hume
+    greeting-bootstrap control string — alone, or glued as a PREFIX onto real
+    speech with any (or no) punctuation/whitespace between them. remainder=""
+    for a pure bootstrap; remainder=the real speech that followed for a glued
+    one. Never strips genuine user text that merely contains the words
+    "greeting"/"user" — the phrase must match verbatim at the very start."""
+    t = (text or "").strip()
+    m = _BOOTSTRAP_PREFIX_RE.match(t)
+    if m:
+        return t[m.end():].strip(), True
+    return t, False
+
+
+def is_bootstrap_only(text: str) -> bool:
+    """True iff `text` is ENTIRELY the bootstrap control string (no real
+    speech attached)."""
+    remainder, matched = strip_bootstrap(text)
+    return matched and not remainder
+
+
 def strip_prosody_tail(text: str) -> str:
     """Remove up to 3 trailing {...}/[...] annotation blocks — but ONLY when the
     bracketed block actually looks like a Hume prosody annotation (a `Name: 0.x`
@@ -285,12 +337,6 @@ class ConversationHistory:
     occurred'. Every cognitive regime gets a bounded VIEW of this — never a
     different version of it."""
 
-    # synthetic bootstrap control strings that must never enter the record
-    _BOOTSTRAP_RE = re.compile(
-        r"^\s*(?:please\s+)?(speak your greeting to the user|generate (?:a|your) greeting|"
-        r"greet the user|begin the conversation|start the conversation|say hello to the user|"
-        r"introduce yourself to the user|\[session started\])\s*[.!]?\s*$",
-        re.IGNORECASE)
     _REVISION_WINDOW_S = float(os.getenv("ELIANA_HISTORY_REVISION_WINDOW", "12"))
 
     def __init__(self, path: Optional[Path] = None, load: bool = True,
@@ -442,7 +488,7 @@ class ConversationHistory:
 
     # -- commit / mutate --------------------------------------------------
     def is_bootstrap_text(self, text: str) -> bool:
-        return bool(self._BOOTSTRAP_RE.match((text or "").strip()))
+        return is_bootstrap_only(text)
 
     def _last(self) -> Optional[CanonicalTurn]:
         return self.turns[-1] if self.turns else None
@@ -455,7 +501,13 @@ class ConversationHistory:
         bootstrap control strings AND trailing prosody annotations are dropped.
         Returns the canonical turn (or None if it was a dropped control string)."""
         text = strip_prosody_tail((text or "").strip()).strip()
-        if not text or self.is_bootstrap_text(text):
+        # defense in depth: if a raw glued bootstrap+speech string somehow
+        # reaches this far (it shouldn't — eliana_voice._extract_user_turn
+        # already isolates the remainder), extract the real remainder rather
+        # than either committing the control text or dropping real speech.
+        text, _was_bootstrap = strip_bootstrap(text)
+        text = text.strip()
+        if not text:
             return None
         with _LOCK:
             last = self._last()

@@ -91,22 +91,35 @@
   // Hume EVI injects a synthetic user turn to prompt the CLM greeting on
   // connect ("Speak your greeting to the user.") and emits it as a
   // `user_message` to clients too. It is PROTOCOL METADATA, never user speech —
-  // it must never reach onUser/onPartial. Mirrors eliana_voice._BOOTSTRAP_RE.
+  // it must never reach onUser/onPartial. Mirrors
+  // eliana_history.strip_bootstrap (a browser file can't import that module;
+  // kept in sync by hand — same pattern, same fix).
+  //
+  // 2B.8 root-cause fix: the old separator was a LITERAL `\s*[.!]?\s+` between
+  // the control phrase and any glued-on real speech. Real Hume output can glue
+  // them with NO space ("...the user.Hello.") or a comma ("...the user, Hello."),
+  // which silently failed the WHOLE regex and let the entire glued string
+  // (control text + real speech) through as if it were all real speech — the
+  // live "canonical user turn = 'Speak your greeting to the user. Hello.'"
+  // regression. The separator is now `[\s.,;:!?-]*` (zero or more of any mix)
+  // so any gluing — or none — still isolates the real remainder. `\b` anchors
+  // the phrase end so it can never eat into a real word.
   const BOOTSTRAP_PHRASES =
     "speak your greeting to the user|generate (?:a|your) greeting|greet the user|" +
     "begin the conversation|start the conversation|say hello to the user|" +
     "introduce yourself to the user";
-  const BOOTSTRAP_RE = new RegExp("^\\s*(?:please\\s+)?(?:" + BOOTSTRAP_PHRASES + ")\\s*[.!]?\\s*$", "i");
-  // same phrases as a PREFIX — EVI occasionally glues the control string onto
-  // the first real transcript ("Speak your greeting to the user. Do you ...").
-  const BOOTSTRAP_PREFIX_RE = new RegExp("^\\s*(?:please\\s+)?(?:" + BOOTSTRAP_PHRASES + ")\\s*[.!]?\\s+", "i");
-  // Mirrors eliana_voice._strip_bootstrap — the control string is PROTOCOL
+  // The phrase end is anchored by a lookahead for a separator OR
+  // end-of-string (NOT `\b` — `\b` silently fails right after a phrase ending
+  // in punctuation, since neither side of that boundary is a word character;
+  // mirrors eliana_history._BOOTSTRAP_PREFIX_RE, same fix).
+  const BOOTSTRAP_PREFIX_RE = new RegExp(
+    "^\\s*(?:please\\s+)?(?:" + BOOTSTRAP_PHRASES + ")(?:(?=[\\s.,;:!?-])|$)[\\s.,;:!?-]*", "i");
+  // Mirrors eliana_history.strip_bootstrap — the control string is PROTOCOL
   // METADATA and must never reach onUser/onPartial, alone or prefixed.
   function stripBootstrap(text) {
-    let t = (text || "").trim();
-    if (BOOTSTRAP_RE.test(t)) return "";
+    const t = (text || "").trim();
     const m = t.match(BOOTSTRAP_PREFIX_RE);
-    if (m) t = t.slice(m[0].length).trim();
+    if (m) return t.slice(m[0].length).trim();
     return t;
   }
 
@@ -398,7 +411,11 @@
       if (this._t0 && this._diag.stageTimes[stage] == null) {
         this._diag.stageTimes[stage] = Math.round(this._nowMs() - this._t0);
       }
-      try { if (VDEBUG) console.log("[hume-start]", stage,
+      // 2B.8 TASK 8 — ALWAYS visible (not gated behind ?vdebug): this is the
+      // exact production diagnostic needed to find the FIRST failing real
+      // stage on a live ElevenLabs->Hume re-entry. One short line per stage,
+      // only during an actual start() attempt — negligible volume/cost.
+      try { console.log("[HUME RESTART]", stage,
         this._diag.stageTimes[stage] != null ? "@" + this._diag.stageTimes[stage] + "ms" : ""); } catch (_) {}
     }
     _armMicFlowWatch(retried) {
@@ -845,9 +862,29 @@
     }
 
     // ── Hume → browser ──
+    // 2B.8 TASK 1 — one concise record per INBOUND Hume websocket event, so a
+    // real live run can prove exactly which stage the transcript reaches
+    // (or doesn't). Never logs raw audio. `turn_tracker` is the per-turn
+    // projection state at the moment this event arrived.
+    _rxLog(m) {
+      try {
+        const hasText = !!(m && m.message && typeof m.message.content === "string" && m.message.content);
+        const text = hasText ? m.message.content.slice(0, 80) : "";
+        console.log("[HUME RX]",
+          "type=" + (m && m.type),
+          "interim=" + (m && "interim" in m ? !!m.interim : "null"),
+          "has_user_text=" + hasText,
+          "text=" + JSON.stringify(text),
+          "turn_tracker=" + JSON.stringify({
+            emitted: this._turnUserEmitted, pending: !!this._turnUserContent,
+          }));
+      } catch (_) {}
+    }
+
     _onEviMessage(ev) {
       let m;
       try { m = JSON.parse(ev.data); } catch { return; }
+      this._rxLog(m);
       switch (m.type) {
         case "chat_metadata":
           this.chatId = m.chat_id || null;
@@ -1061,7 +1098,11 @@
     }
     _fail(msg) {
       this._diag.lastError = "[" + this._stage + "] " + msg;
-      try { if (VDEBUG) console.log("[hume-start] FAIL at", this._stage, "-", msg); } catch (_) {}
+      // 2B.8 TASK 8/9 — ALWAYS visible: the exact first-failed-stage + reason,
+      // with elapsed ms, for a real live run without needing ?vdebug.
+      try { console.log("[HUME RESTART] FAILED at stage=" + this._stage,
+        "elapsed=" + (this._t0 ? Math.round(this._nowMs() - this._t0) : "?") + "ms",
+        "reason=" + msg); } catch (_) {}
       this.state = "error";
       this.h.onError && this.h.onError(msg);
       this._teardown();

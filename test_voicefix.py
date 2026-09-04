@@ -75,9 +75,15 @@ P_CONCAT = {"messages": [
                                 "the greeting test just to test your patience?"},
 ]}
 t, _p, b = v._extract_user_turn(P_CONCAT)
-check("concatenated bootstrap+speech -> real remainder only, NOT bootstrap",
-      b is False and t == "Do you think I'm doing the greeting test just to test your patience?",
-      f"is_bootstrap={b} transcript={t!r}")
+# 2B.8: `is_bootstrap` now reflects "the newest message OPENED WITH the
+# trigger phrase" regardless of remainder — chat_completions decides
+# greet-vs-ordinary-turn from session state (state.greeting_emitted), not from
+# whether a remainder is present (see test_bootstrap_greeting.py for the full
+# session-level behavior). The remainder extraction itself must still be exact.
+check("concatenated bootstrap+speech -> real remainder extracted exactly",
+      t == "Do you think I'm doing the greeting test just to test your patience?", t)
+check("  is_bootstrap=True (caller decides greet-vs-ordinary from session state)",
+      b is True, f"is_bootstrap={b}")
 
 # a genuinely-new real turn much later is unaffected
 P_LATER = {"messages": [
