@@ -288,11 +288,26 @@
       this._startMs = 12000;
       this._stage = "idle";
       this._epoch = 0;             // bumped on every teardown — voids an in-flight start()
+      // ── mic-flow watchdog ─────────────────────────────────────────────────
+      // After the session is established (chat_metadata) the browser mic frames
+      // MUST start flowing to the worklet. If zero frames within _micFlowMs the
+      // AudioContext is suspended / the mic is dead — the session is technically
+      // up but UNUSABLE, so fail with an actionable message rather than sitting
+      // silently at "listening". This is the real-hardware "sits at HUME ·
+      // LISTENING forever, no user_message" case.
+      this._micFlowWatch = 0;
+      this._micFlowMs = 4000;
+      this._micFramesSent = 0;
+      this._t0 = 0;                // start() wall-clock origin for stage timings
       this._diag = { connectedAt: 0, userMessages: 0, assistantMessages: 0,
                      audioChunks: 0, playbackStarts: 0, degradedFired: false, stage: "idle",
                      getUserMediaOk: null, liveTrackCount: 0, audioCtxState: "none",
                      workletAttached: false, tokenOk: null, wsReadyState: null,
-                     wsOpenCount: 0, sessionSettingsSent: false, lastError: null };
+                     wsOpenCount: 0, sessionSettingsSent: false, lastError: null,
+                     // ── boundary proof + wall-clock (ms since start()) ──
+                     stageTimes: {}, wsOpenMs: null, chatMetadataMs: null,
+                     firstMicFrameMs: null, micFramesSent: 0,
+                     firstUserMessageMs: null, firstAudioOutputMs: null };
     }
 
     // Compact, secret-free runtime snapshot — the exact failing boundary for the
@@ -301,6 +316,9 @@
       return {
         ...this._diag,
         stage: this._stage, state: this.state, running: this.running, starting: this._starting,
+        // the session is genuinely usable only when BOTH boundaries are proven
+        readyForInput: !!(this.running && this._diag.chatMetadataMs != null && this._micFramesSent > 0),
+        micFramesSent: this._micFramesSent,
         audioCtxState: this.audioCtx ? this.audioCtx.state : "none",
         wsReadyState: this.ws ? this.ws.readyState : null,
         liveTrackCount: this.micStream
@@ -311,9 +329,64 @@
       };
     }
 
+    _nowMs() {
+      return (global.performance && global.performance.now)
+        ? global.performance.now() : Date.now();
+    }
     _mark(stage) {
       this._stage = stage; this._diag.stage = stage;
-      try { if (VDEBUG) console.log("[hume-start]", stage); } catch (_) {}
+      if (this._t0 && this._diag.stageTimes[stage] == null) {
+        this._diag.stageTimes[stage] = Math.round(this._nowMs() - this._t0);
+      }
+      try { if (VDEBUG) console.log("[hume-start]", stage,
+        this._diag.stageTimes[stage] != null ? "@" + this._diag.stageTimes[stage] + "ms" : ""); } catch (_) {}
+    }
+    _armMicFlowWatch(retried) {
+      this._clearMicFlowWatch();
+      this._micFlowWatch = setTimeout(() => {
+        this._micFlowWatch = 0;
+        if (this._closing || this._micFramesSent > 0) return;
+        const st = this.audioCtx ? this.audioCtx.state : "none";
+        // one recovery attempt: nudge a suspended context, then re-check
+        if (st === "suspended" && !retried && this.audioCtx) {
+          try {
+            const pr = this.audioCtx.resume();
+            if (pr && pr.catch) pr.catch(() => {});
+          } catch (_) {}
+          this._armMicFlowWatch(true);
+          return;
+        }
+        this._fail("Hume session opened but microphone audio is NOT reaching it — "
+          + "0 mic frames " + Math.round(this._micFlowMs * (retried ? 2 : 1) / 1000)
+          + "s after the session was established (AudioContext is '" + st + "'). "
+          + "Click anywhere on the page, then toggle the mic again.");
+      }, this._micFlowMs);
+    }
+    _clearMicFlowWatch() {
+      if (this._micFlowWatch) { clearTimeout(this._micFlowWatch); this._micFlowWatch = 0; }
+    }
+    // The session is genuinely usable ONLY once BOTH are true: Hume acknowledged
+    // the session (chat_metadata) AND the browser is actually streaming mic
+    // audio to it (first worklet frame). Only then is `running` true, only then
+    // does the pill read "listening", only then does voiceOwner().input == "hume".
+    _maybeEnterListening() {
+      if (this.running || this._closing) return;
+      if (this._diag.chatMetadataMs == null) return;
+      if (this._micFramesSent <= 0) return;
+      this._starting = false;
+      this.running = true;
+      this.micOn = true;
+      this._diag.connectedAt = Date.now();
+      this._clearStartWatch();
+      this._clearMicFlowWatch();
+      this._mark("listening");
+      this._setState("listening");
+      this._startLevelLoop();
+      this._diagLog("ws_connected");
+      try { navigator.sendBeacon &&
+        navigator.sendBeacon("/api/voice/state",
+          new Blob([JSON.stringify({ engine: "hume_evi_browser", mic_on: true, phase: "listening" })],
+            { type: "application/json" })); } catch (_) {}
     }
     _armStartWatch() {
       this._clearStartWatch();
@@ -369,9 +442,15 @@
       const dead = () => this._closing || epoch !== this._epoch;
       this.h = handlers || {};
       this._closing = false;
+      this._t0 = this._nowMs();
+      this._micFramesSent = 0;
       this._diag.getUserMediaOk = null; this._diag.tokenOk = null;
       this._diag.workletAttached = false; this._diag.sessionSettingsSent = false;
       this._diag.lastError = null; this._diag.wsReadyState = null;
+      this._diag.stageTimes = {}; this._diag.wsOpenMs = null;
+      this._diag.chatMetadataMs = null; this._diag.firstMicFrameMs = null;
+      this._diag.micFramesSent = 0; this._diag.firstUserMessageMs = null;
+      this._diag.firstAudioOutputMs = null;
       this._mark("start");
       this._setState("connecting");
       this._armStartWatch();
@@ -494,8 +573,8 @@
       this.ws.onopen = () => {
         this._diag.wsReadyState = this.ws ? this.ws.readyState : null;
         if (this._closing) { try { this.ws.close(); } catch (_) {} return; }
-        this._starting = false;
         this._diag.wsOpenCount = (this._diag.wsOpenCount || 0) + 1;
+        this._diag.wsOpenMs = this._t0 ? Math.round(this._nowMs() - this._t0) : null;
         this._mark("ws_open");
         // pin the wardrobe voice + declare the mic audio format
         this._send({
@@ -505,18 +584,12 @@
         });
         this._diag.sessionSettingsSent = true;
         this._mark("session_settings_sent");
-        this.running = true;
-        this.micOn = true;
-        this._diag.connectedAt = Date.now();
-        this._diagLog("ws_connected");
-        this._clearStartWatch();
-        this._mark("listening");
-        this._setState("listening");
-        this._startLevelLoop();
-        try { navigator.sendBeacon &&
-          navigator.sendBeacon("/api/voice/state",
-            new Blob([JSON.stringify({ engine: "hume_evi_browser", mic_on: true, phase: "listening" })],
-              { type: "application/json" })); } catch (_) {}
+        // NOT "listening" / running yet. The ws being open only means the socket
+        // connected — it is NOT proof Hume established the session or that our
+        // mic audio is reaching it. `_starting` stays true and `_startWatch`
+        // stays armed until _maybeEnterListening() (chat_metadata + first mic
+        // frame). Mic frames begin flowing now (_onMicFrame checks readyState).
+        this._setState("connecting");
       };
       this.ws.onmessage = (ev) => this._onEviMessage(ev);
       this.ws.onerror = () => {
@@ -551,7 +624,25 @@
     isRunning() { return this.running; }
 
     // ── mic → Hume ──
+    // The worklet only calls this while the AudioContext is actually running, so
+    // the FIRST frame is genuine proof the mic pipeline is alive (not just
+    // "attached"). It gates entry to "listening".
     _onMicFrame(f32) {
+      if (this._micFramesSent === 0) {
+        // NOT a _mark() — mic frames flowing is orthogonal to the linear startup
+        // stage (it can precede or follow chat_metadata). It IS the proof the
+        // AudioContext is running and the mic is live.
+        this._diag.firstMicFrameMs = this._t0 ? Math.round(this._nowMs() - this._t0) : null;
+        this._diag.stageTimes.first_mic_frame = this._diag.firstMicFrameMs;
+        try { if (VDEBUG) console.log("[hume-start] first mic frame @" + this._diag.firstMicFrameMs + "ms"); } catch (_) {}
+        // opportunistic: the context may have been created suspended
+        if (this.audioCtx && this.audioCtx.state === "suspended") {
+          try { this.audioCtx.resume(); } catch (_) {}
+        }
+      }
+      this._micFramesSent++;
+      this._diag.micFramesSent = this._micFramesSent;
+      if (!this.running) this._maybeEnterListening();
       if (!this.ws || this.ws.readyState !== 1) return;
       const i16 = f32ToInt16LE(f32);
       const b64 = bytesToBase64(new Uint8Array(i16.buffer));
@@ -565,6 +656,13 @@
       switch (m.type) {
         case "chat_metadata":
           this.chatId = m.chat_id || null;
+          if (this._diag.chatMetadataMs == null) {
+            this._diag.chatMetadataMs = this._t0 ? Math.round(this._nowMs() - this._t0) : 0;
+            this._mark("chat_metadata");
+            this._diagLog("chat_metadata");
+            this._armMicFlowWatch();       // now require mic frames within _micFlowMs
+            this._maybeEnterListening();
+          }
           this.h.onMeta && this.h.onMeta({ chat_id: m.chat_id, chat_group_id: m.chat_group_id });
           break;
         case "user_message": {
@@ -585,6 +683,10 @@
           this.h.onPartial && this.h.onPartial("");
           this.h.onUser && this.h.onUser(content);
           this._diag.userMessages++;
+          if (this._diag.firstUserMessageMs == null) {
+            this._diag.firstUserMessageMs = this._t0 ? Math.round(this._nowMs() - this._t0) : null;
+            this._mark("user_message");   // the pipeline is PROVEN end to end (input side)
+          }
           this._diagLog("user_message", content.slice(0, 60));
           // a genuine new user turn — any audio still queued from the PREVIOUS
           // assistant turn is now stale; drop it so a late chunk can't play over
@@ -612,6 +714,10 @@
           this._sawAudioThisTurn = true;
           this._clearNoAudioWatch();
           this._diag.audioChunks++;
+          if (this._diag.firstAudioOutputMs == null) {
+            this._diag.firstAudioOutputMs = this._t0 ? Math.round(this._nowMs() - this._t0) : null;
+            this._mark("audio_output");
+          }
           if (this.state !== "speaking") { this._setState("speaking"); this._diag.playbackStarts++; this._diagLog("playback_started"); }
           this._enqueueAudio(m.data, this._outputGen || 0);
           break;
@@ -747,8 +853,10 @@
       this._starting = false;
       this._epoch += 1;   // void any await still pending in a superseded start()
       this.micOn = false;
+      this._micFramesSent = 0;
       this._clearNoAudioWatch();
       this._clearStartWatch();
+      this._clearMicFlowWatch();
       cancelAnimationFrame(this._levelRaf); this._levelRaf = 0;
       this.h.onLevel && this.h.onLevel(0);
       if (this.ws) {

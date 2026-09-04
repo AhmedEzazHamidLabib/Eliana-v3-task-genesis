@@ -405,6 +405,8 @@
     const streamToEleven = source === "voice" && voiceOutputMode() === "elevenlabs";
     let turnGen = -1;
     if (streamToEleven) {
+      vtStart(text);            // wall-clock 0 = the finalized utterance is submitted
+      vtMark("submit", {});
       turnGen = elevenPlayer.startTurn();
       micSession.ttsStarted();          // clean "her turn" handoff for the mic
       refreshVoicePill();
@@ -417,6 +419,7 @@
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ text, source }), signal: myAbort.signal,
       });
+      if (streamToEleven) vtMark("chat_response", {});
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = "";
@@ -432,8 +435,13 @@
           if (data === "[DONE]") continue;
           let obj; try { obj = JSON.parse(data); } catch { continue; }
           if (obj.delta) {
+            if (streamToEleven) vtMark("first_delta", {});
             acc += obj.delta; bodyTextNode.nodeValue = acc; stickBottom(box);
             if (streamToEleven) elevenPlayer.pushText(turnGen, obj.delta);
+          }
+          if (obj.done && streamToEleven) {
+            vtMark("chat_done", {});
+            if (voiceTiming) voiceTiming.server_ms = obj.server_ms || null;
           }
         }
       }
@@ -457,7 +465,7 @@
     // drives its own turns). Route the OUTPUT: ElevenLabs finishes the stream,
     // Hume/Off just settles the phase.
     if (superseded) { /* the new turn owns the player + phase now */ }
-    else if (streamToEleven) elevenPlayer.endTurn(turnGen);
+    else if (streamToEleven) { if (voiceTiming) voiceTiming.chars = acc.length; elevenPlayer.endTurn(turnGen); }
     else if (source === "voice") speakReply(acc);
     return acc;
   }
@@ -1162,6 +1170,71 @@
   // in flight + nothing to schedule + no source playing). Implemented in
   // ui/eleven-player.js — dependency-injected so test_eleven_queue.js drives it
   // with a fake AudioContext + fetch + timers.
+  // ── ONE real ElevenLabs voice turn, wall-clock reconciled. `window.__voiceTiming()`
+  // prints the compact FIRST-AUDIO breakdown the moment audio starts. No guessing:
+  //   utterance finalized -> submit -> /api/chat response -> first Terra delta
+  //   -> chunk0 emitted (chunker boundary) -> TTS fetch -> first byte / body
+  //   -> decode -> schedule -> ACTUAL playback start.
+  const _perf = () => (window.performance && performance.now ? performance.now() : Date.now());
+  let voiceTiming = null;   // the in-progress / last-completed turn timeline
+  function vtMark(name, meta) {
+    if (!voiceTiming) return;
+    if (voiceTiming.marks[name] == null) voiceTiming.marks[name] = +( _perf() - voiceTiming.t0 ).toFixed(1);
+    if (meta && Object.keys(meta).length) voiceTiming.meta[name] = meta;
+    if (name === "first_audio") vtFinish();
+  }
+  function vtStart(text, finalizedAtPerf) {
+    voiceTiming = {
+      t0: finalizedAtPerf != null ? finalizedAtPerf : _perf(),
+      startedWall: new Date().toISOString(),
+      utterance: (text || "").slice(0, 80), chars: null,
+      marks: {}, meta: {}, server_ms: null, done: false,
+    };
+  }
+  function vtBreakdown() {
+    if (!voiceTiming) return null;
+    const m = voiceTiming.marks, s = voiceTiming.server_ms || {};
+    const seg = (a, b) => (m[a] != null && m[b] != null) ? +(m[b] - m[a]).toFixed(0) : null;
+    return {
+      "utterance finalized -> submit":            m.submit ?? 0,
+      "submit -> /api/chat response":             seg("submit", "chat_response"),
+      "/api/chat response -> first Terra delta":  seg("chat_response", "first_delta"),
+      "  (server: req_recv -> first delta)":      s.req_recv_to_first_delta ?? null,
+      "  (server: pre-generation total)":         s.pre_generation_total ?? null,
+      "  (server: query embedding)":              s.query_embedding ?? null,
+      "  (server: final LLM TTFT)":               s.final_llm_ttft ?? null,
+      "first delta -> chunk0 emitted (chunker)":  seg("first_delta", "chunk0_emitted"),
+      "chunk0 emitted -> TTS fetch start":        seg("chunk0_emitted", "chunk0_tts_fetch_start"),
+      "TTS fetch -> response headers":            seg("chunk0_tts_fetch_start", "chunk0_tts_response"),
+      "response -> full body downloaded":         seg("chunk0_tts_response", "chunk0_body_complete"),
+      "body -> decoded":                          seg("chunk0_body_complete", "chunk0_decoded"),
+      "decoded -> scheduled":                     seg("chunk0_decoded", "chunk0_scheduled"),
+      "scheduled -> ACTUAL playback start":       seg("chunk0_scheduled", "first_audio"),
+      "TOTAL utterance finalized -> first audio": m.first_audio ?? null,
+    };
+  }
+  function vtFinish() {
+    if (!voiceTiming || voiceTiming._audioLogged) return;
+    voiceTiming._audioLogged = true;
+    voiceTiming.breakdown = vtBreakdown();
+    voiceTiming.generation_still_running_at_first_audio =
+      (voiceTiming.marks.first_audio != null && voiceTiming.marks.chat_done == null);
+    try { console.log("[VOICE TIMING] first-audio breakdown (ms):\n"
+      + JSON.stringify(voiceTiming.breakdown, null, 2)
+      + "\ngeneration still running at first audio: "
+      + voiceTiming.generation_still_running_at_first_audio); } catch (_) {}
+    try {
+      navigator.sendBeacon && navigator.sendBeacon("/api/voice/owner",
+        new Blob([JSON.stringify({ note: "eleven first-audio timing",
+          breakdown: voiceTiming.breakdown, meta: voiceTiming.meta,
+          gen_running_at_first_audio: voiceTiming.generation_still_running_at_first_audio })],
+          { type: "application/json" }));
+    } catch (_) {}
+  }
+  window.__voiceTiming = () => (voiceTiming
+    ? { ...voiceTiming, breakdown: voiceTiming.breakdown || vtBreakdown() } : null);
+  window.__voiceTimingString = () => JSON.stringify(window.__voiceTiming(), null, 2);
+
   const elevenPlayer = window.createElevenPlayer({
     fetch: (...a) => fetch(...a),
     AudioContext: window.AudioContext || window.webkitAudioContext,
@@ -1174,6 +1247,7 @@
     },
     setAudioLevel,
     onNote: (msg) => { const n = $("#voice-note"); if (n) n.textContent = msg; },
+    onMark: vtMark,
     log: (m) => vlog("[eleven]", m),
   });
 
@@ -1233,10 +1307,12 @@
       hume: {
         startupStage: hd.stage,
         state: hd.state, running: hd.running, starting: hd.starting,
+        readyForInput: hd.readyForInput,        // running + chat_metadata + mic frames flowing
         getUserMedia: hd.getUserMediaOk,
         liveMicTracks: hd.liveTrackCount, micTrackStates: hd.micTrackStates,
         audioContext: hd.audioCtxState,
         workletAttached: hd.workletAttached,
+        micFramesSent: hd.micFramesSent,        // 0 here + running => AudioContext suspended
         tokenOk: hd.tokenOk,
         websocketReadyState: hd.wsReadyState,   // 0 CONNECTING · 1 OPEN · 2 CLOSING · 3 CLOSED
         wsOpenCount: hd.wsOpenCount,
@@ -1247,6 +1323,13 @@
         playbackStarts: hd.playbackStarts,
         degradedFired: hd.degradedFired,
         lastError: hd.lastError,
+        // wall-clock (ms since start()) for every boundary — the exact timeline
+        stageTimes: hd.stageTimes,
+        boundaries_ms: {
+          ws_open: hd.wsOpenMs, chat_metadata: hd.chatMetadataMs,
+          first_mic_frame: hd.firstMicFrameMs, first_user_message: hd.firstUserMessageMs,
+          first_audio_output: hd.firstAudioOutputMs,
+        },
       },
       elevenlabs: elevenPlayer.debug(),
     };

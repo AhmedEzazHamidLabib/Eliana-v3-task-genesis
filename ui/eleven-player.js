@@ -35,7 +35,10 @@
     const endAssistantSpeech = d.endAssistantSpeech || (() => {});
     const setAudioLevel = d.setAudioLevel || (() => {});
     const onNote = d.onNote || (() => {});
+    const onMark = d.onMark || (() => {});   // (name, meta) — first-audio latency trace
     const log = d.log || (() => {});
+    const nowMs = () => (root.performance && root.performance.now
+      ? root.performance.now() : Date.now());
     const setTimer = d.setTimer || ((fn, ms) => setTimeout(fn, ms));
     const clearTimer = d.clearTimer || ((id) => clearTimeout(id));
     const raf = d.raf || root.requestAnimationFrame || ((fn) => setTimer(fn, 16));
@@ -117,12 +120,18 @@
     function clearFirstWait() { if (firstWaitTimer) { clearTimer(firstWaitTimer); firstWaitTimer = null; } }
 
     function drain(force) {
-      for (const c of chunker.drain(force)) { clearFirstWait(); synth(curGen, chunkIdx++, c); }
+      for (const c of chunker.drain(force)) {
+        clearFirstWait();
+        const idx = chunkIdx++;
+        if (idx === 0) onMark("chunk0_emitted", { chars: c.length });
+        synth(curGen, idx, c);
+      }
     }
 
     async function synth(gen, idx, text) {
       const ctrl = new AbortCtrl(); controllers.add(ctrl);
       let arr;
+      if (idx === 0) onMark("chunk0_tts_fetch_start", { chars: text.length });
       try {
         const r = await fetchFn(ttsUrl, {
           method: "POST", headers: { "content-type": "application/json" },
@@ -130,12 +139,14 @@
         });
         controllers.delete(ctrl);
         if (gen !== curGen) return;
+        if (idx === 0) onMark("chunk0_tts_response", { status: r.status });
         if (!r.ok) {
           let msg = "HTTP " + r.status;
           try { const j = await r.json(); if (j && j.error) msg = j.error; } catch (_) {}
           return chunkFail(gen, idx, msg);
         }
         arr = await r.arrayBuffer();
+        if (idx === 0) onMark("chunk0_body_complete", { bytes: arr.byteLength });
       } catch (e) {
         controllers.delete(ctrl);
         if ((e && e.name === "AbortError") || gen !== curGen) return;
@@ -146,6 +157,7 @@
       try { buf = await ensureCtx().decodeAudioData(arr.slice ? arr.slice(0) : arr); }
       catch (e) { if (gen !== curGen) return; return chunkFail(gen, idx, "decode failed"); }
       if (gen !== curGen) return;
+      if (idx === 0) onMark("chunk0_decoded", { seconds: +buf.duration.toFixed(2) });
       decoded.set(idx, { buf, text });
       scheduleReady(gen);
     }
@@ -188,6 +200,10 @@
         setTimer(() => {
           if (gen === curGen) { try { registerAssistantSpeech(echoText); } catch (_) {} }
         }, delayMs);
+        if (idx === 0) {
+          onMark("chunk0_scheduled", { queue_wait_ms: +delayMs.toFixed(0) });
+          setTimer(() => { if (gen === curGen) onMark("first_audio", {}); }, delayMs);
+        }
         if (!levelRaf) levelRaf = raf(levelTick);
         if (c.state !== "running") armSuspendWatch(gen);
         src.onended = () => { scheduled.delete(src); completed.add(src._idx); maybeFinish(gen); };

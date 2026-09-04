@@ -1177,12 +1177,35 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
             source = "text"
 
         async def stream():
+            import time as _t
+            _t0 = _t.monotonic()
+            _first_delta_ms = None
             gen = run_chat_turn(text, source)
             try:
                 async for delta in gen:
                     if delta:
+                        if _first_delta_ms is None:
+                            _first_delta_ms = round((_t.monotonic() - _t0) * 1000, 1)
                         yield {"data": json.dumps({"delta": delta})}
-                yield {"data": json.dumps({"done": True, "turn_id": _LIVE["last_turn_id"]})}
+                done_payload = {"done": True, "turn_id": _LIVE["last_turn_id"],
+                                "server_ms": {
+                                    "req_recv_to_first_delta": _first_delta_ms,
+                                    "req_recv_to_done": round((_t.monotonic() - _t0) * 1000, 1)}}
+                with contextlib.suppress(Exception):
+                    _tr = trace.active_or_last()
+                    if _tr is not None:
+                        _sm = (_tr.summary().get("stages_ms") or {})
+                        done_payload["server_ms"].update({
+                            "pre_generation_total": _sm.get("pre_generation_total"),
+                            "final_llm_ttft": _sm.get("final_llm_ttft"),
+                            "query_embedding": _sm.get("ctx_embed_duration"),
+                        })
+                if source == "voice":
+                    print(f"[UI TIMING] /api/chat voice turn  "
+                          f"req_recv->first_delta={_first_delta_ms}ms  "
+                          f"req_recv->done={done_payload['server_ms']['req_recv_to_done']}ms",
+                          flush=True)
+                yield {"data": json.dumps(done_payload)}
                 yield {"data": "[DONE]"}
             except asyncio.CancelledError:
                 raise
@@ -1226,6 +1249,12 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         if "provider" in body:
             prov = body["provider"]
             _LIVE["voice_provider"] = prov if prov in ("hume", "elevenlabs", "off") else "off"
+            # pre-warm the ElevenLabs TLS connection the moment the provider is
+            # chosen, so chunk 0 of the first reply doesn't pay the handshake.
+            if _LIVE["voice_provider"] == "elevenlabs":
+                with contextlib.suppress(Exception):
+                    import eliana_tts
+                    asyncio.get_running_loop().create_task(eliana_tts.prewarm())
         ph = body.get("phase")
         if ph in ("idle", "listening", "speaking") and not _LIVE["streaming"]:
             _set_phase(ph, source=("voice" if _LIVE["voice_mic_on"] or ph != "idle" else None))
@@ -1593,6 +1622,9 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
             poller.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await poller
+            with contextlib.suppress(Exception):
+                import eliana_tts
+                await eliana_tts.aclose_client()
 
     return Starlette(routes=routes, lifespan=_lifespan)
 

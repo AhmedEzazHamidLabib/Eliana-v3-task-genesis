@@ -99,6 +99,103 @@ default + crash fallback and must never be deleted. Do NOT continue avatar work
 
 ## Current Work / Status
 
+### Done — CHECKPOINT 2B.4: Hume "listening" honesty gate + boundary timeline, ElevenLabs cold-TTS-client regression fixed + first-audio wall-clock trace (2026-09-04)
+
+**`ui/hume-voice.js` + `ui/app.js` + `ui/eleven-player.js` + `eliana_tts.py` +
+`eliana_ui.py`. NO cognition / evaluator / affect / memory-schema / routing /
+CLM / turn-taking / avatar change. On `main`. Preserves `2ec34c7` 2B.3 /
+`bbcb041` 2B.2 / `d56431b` 2B.1 / `05a45db` / `81b5763` and every 2B.3
+invariant (`ui/voice-owner.js`, one `micWantedByUser`, Hume forbids browser
+STT + ElevenLabs, ElevenLabs leaves Hume at zero, Hume the default only when no
+valid saved provider exists, cached OpenAI/Anthropic clients).**
+
+**HUME — the first failing boundary + the fix.**
+Static trace of `micWantedByUser → startHume → getUserMedia → live track →
+AudioContext → worklet → token → ws open → session_settings → user_message`
+against current code found the real defect is **the "listening" gate itself**,
+not any single stage: `ws.onopen` set `running = true` + stage `listening` +
+cleared the startup watchdog **the instant the websocket connected** — before
+Hume acknowledged the session and before one mic frame was proven to reach it.
+After `onopen` there was then **no watchdog at all**, so if `user_message`
+never came the UI sat at `HUME · LISTENING` forever (exactly the reported
+symptom). `05a45db`'s `onopen` is byte-for-byte the same — the browser Hume
+path has never actually reached a real `user_message`, so "the last simple
+version" was never a working version.
+
+- **`_maybeEnterListening()` — `running`/"listening" now require BOTH:** Hume's
+  `chat_metadata` (the session-established signal, always Hume's first message)
+  AND `_micFramesSent > 0` (the first AudioWorklet frame — genuine proof the
+  AudioContext is running and the mic is live, since the worklet only runs on a
+  running context). Until both are true the engine stays `state:"connecting"`,
+  `_starting` stays true, `_startWatch` stays armed, `isRunning()` is false — so
+  `voiceOwner().input`, `inputState()`, the pill, and every gate correctly read
+  "starting", never "listening".
+- **`_micFlowWatch` (4 s after `chat_metadata`):** 0 mic frames ⇒ one
+  `audioCtx.resume()` retry, then `_fail("Hume session opened but microphone
+  audio is NOT reaching it — 0 mic frames … (AudioContext is 'suspended'). Click
+  anywhere on the page, then toggle the mic again.")`. This converts the
+  indefinite `LISTENING` hang into an actionable error within 4–8 s at the exact
+  stalled stage. The 12 s `_startWatch` still catches "no `chat_metadata`" (bad
+  token / config / route) and now fails at `session_settings_sent`.
+- **Boundary timeline.** `_mark()` records `stageTimes` (ms since `start()`);
+  new diag fields `wsOpenMs / chatMetadataMs / firstMicFrameMs / micFramesSent /
+  firstUserMessageMs / firstAudioOutputMs` + `readyForInput`. `window.__voiceDebug()`
+  surfaces all of it under `hume.stageTimes` + `hume.boundaries_ms`, so the
+  next live run reports the exact first stage that does not become true.
+  `test_hume_startup.js` extended: the fake WS now delivers `chat_metadata`, the
+  fake worklet emits frames, + 2 new cases (ws open but no `chat_metadata` →
+  watchdog at `session_settings_sent`, never "listening"; `chat_metadata` but no
+  mic frames → mic-flow watchdog, never "listening"). ALL PASS.
+- **Still needs live hardware.** Automation has no mic permission for
+  127.0.0.1. The gate + timeline make the boundary unambiguous on the user's
+  machine: if it now fails fast at `chat_metadata` → the token/config/tunnel;
+  if it fails at the mic-flow watch → the AudioContext; if it reaches
+  `user_message` but no `audio_output` → the dashboard Custom-LM URL (the
+  existing `onDegraded` 9 s watchdog + `clm_requests_seen`).
+
+**ELEVENLABS — the 7–8 s, measured, + the regression fix.**
+- **ROOT CAUSE (identified, same shape as 2B.3's embedding client): a cold
+  per-call httpx client.** `eliana_tts.synthesize_stream` built a fresh
+  `httpx.AsyncClient()` on **every** TTS chunk → a full DNS+TLS handshake to
+  `api.elevenlabs.io` per chunk, hidden inside "first byte". **Measured on this
+  machine (real ElevenLabs `eleven_flash_v2_5`):** cold chunk `first byte @
+  922 ms`; warm chunk (cached client + pooled connection) `first byte @ 218 ms`,
+  total 297 ms. **~700 ms/chunk** — and before the fix *every* chunk paid it.
+  Fix: one cached module-level `httpx.AsyncClient` (`_client()`, keyed by api-key,
+  `connect=8s`, keep-alive pool), `aclose_client()` in the UI lifespan, and
+  **`eliana_tts.prewarm()`** fired from `POST /api/voice/state` the moment the
+  ElevenLabs provider is selected — so chunk 0 of the first reply is warm before
+  the user finishes speaking.
+- **First-audio wall-clock trace (the deliverable).** `ui/eleven-player.js`
+  emits `onMark` at every chunk-0 boundary (`chunk0_emitted` / `_tts_fetch_start`
+  / `_tts_response` / `_body_complete` / `_decoded` / `_scheduled` /
+  `first_audio` at the real playback moment); `ui/app.js` `vtStart/vtMark`
+  records `submit → /api/chat response → first Terra delta → chat_done`; the
+  `/api/chat` SSE `done` event now carries `server_ms` (`req_recv_to_first_delta`,
+  `pre_generation_total`, `final_llm_ttft`, `query_embedding`). `window.__voiceTiming()`
+  prints ONE reconciled ms table from *utterance finalized* to *actual playback
+  start*, plus `generation_still_running_at_first_audio`. `[VOICE TIMING]` (browser
+  console) + `[UI TIMING]` / `[TTS]` (server) lines. The historical realtime
+  architecture is untouched — 1 local intent check, 1 deduped embedding, 1
+  streamed generation call, deltas straight to transport, evaluator/persist/affect
+  off-path, no classifier, no internal-state call, no buffered reply.
+- **Not changed pending the live numbers:** `FIRST_WAIT_MS` (1400), chunk-0
+  size, the chunker boundaries. The instrumentation is in place to decide those
+  from real data rather than guessing.
+
+**Tests.** `test_hume_startup.js` (extended, ALL PASS), `test_voice_owner.js`,
+`test_eleven_queue.js`, `test_tts_chunker.js`, `test_mic_intent.js`,
+`test_selfecho.js`, `test_voice_listen_during_tts.js`, `test_voicefix.js`,
+`test_voice_status.js` — all green. `test_ui.py` ALL PASS. `test_voice_providers.py`,
+`test_voice_ownership_server.py`, `test_voice_barge_history.py`,
+`test_pregen_trace.py`, `test_canonical_history.py`, `test_consolidation.py`,
+`test_affect.py`, `test_session_integrity.py`, `test_aec_trace_crash.py`,
+`test_clm_parse.py`, `test_deterministic.py`, `test_voicefix.py`,
+`test_evaluator_model.py` — all green. Live: `python executor.py --ui` boots,
+`/`, `/ui/app.js`, `/api/voice/hume/token`, `/api/voice/state` all 200; two
+real `/api/voice/tts` calls back-to-back = 922 ms then 218 ms first-byte
+(the cache working).
+
 ### Done — CHECKPOINT 2B.3: voice regression archaeology — authoritative turn ownership, Hume default, pre-generation latency root cause (2026-09-04)
 
 **`ui/*` + `eliana_ui.py` + latency instrumentation in `executor.py` /

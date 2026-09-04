@@ -39,6 +39,66 @@ _DEFAULT_LATENCY_OPT = "3"        # optimize_streaming_latency 0..4 (3 = balance
 _MAX_TEXT_CHARS = 5000            # one conversational chunk/reply; guard runaway input
 
 
+_CLIENT = None            # cached module-level httpx.AsyncClient (warm TLS + pool)
+_CLIENT_KEY = None         # the api-key the cached client was built for
+
+
+def _client():
+    """ONE cached httpx.AsyncClient for the process.
+
+    A fresh `httpx.AsyncClient()` per call means a cold DNS + TLS handshake to
+    api.elevenlabs.io on EVERY TTS chunk — ~150-400 ms of pure setup latency on
+    the first (and every) chunk of a reply, entirely hidden inside "first byte".
+    This is the exact shape of the 2B.3 embedding-client regression. Keeping one
+    warm client with a live connection pool removes that setup cost from chunk 0
+    (and keeps the pool warm for the rest of the reply)."""
+    global _CLIENT, _CLIENT_KEY
+    import httpx
+
+    key = _api_key()
+    if _CLIENT is None or _CLIENT_KEY != key:
+        if _CLIENT is not None:
+            try:
+                import asyncio
+                asyncio.get_event_loop().create_task(_CLIENT.aclose())
+            except Exception:
+                pass
+        _CLIENT = httpx.AsyncClient(
+            timeout=httpx.Timeout(30.0, connect=8.0),
+            limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=120.0),
+        )
+        _CLIENT_KEY = key
+    return _CLIENT
+
+
+async def aclose_client() -> None:
+    """Close the cached client (UI lifespan shutdown / tests)."""
+    global _CLIENT, _CLIENT_KEY
+    if _CLIENT is not None:
+        try:
+            await _CLIENT.aclose()
+        except Exception:
+            pass
+        _CLIENT = None
+        _CLIENT_KEY = None
+
+
+async def prewarm() -> bool:
+    """Open the TLS connection to ElevenLabs ahead of the first real TTS call so
+    chunk 0 doesn't pay for it. Called when the ElevenLabs provider is selected.
+    Best-effort: returns True if the connection is now warm."""
+    if not configured():
+        return False
+    try:
+        c = _client()
+        # a cheap authenticated GET just to establish the connection + pool entry
+        r = await c.get(f"{_API_BASE}/user/subscription",
+                        headers={"xi-api-key": _api_key()}, timeout=8.0)
+        return r.status_code < 500
+    except Exception:
+        return False
+
+
 def _api_key() -> str:
     return (os.getenv("ELEVEN_LABS_API_KEY") or "").strip()
 
@@ -137,20 +197,20 @@ async def synthesize_stream(text: str, *, voice_settings: dict | None = None,
     headers = {"xi-api-key": key, "accept": _content_type(),
                "content-type": "application/json"}
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        async with client.stream("POST", url, params=params, json=body,
-                                 headers=headers) as resp:
-            if resp.status_code != 200:
-                # read the (small) error body for a useful message; never echo the key
-                detail = ""
-                try:
-                    raw = await resp.aread()
-                    detail = raw.decode("utf-8", "replace")[:300]
-                except Exception:
-                    pass
-                raise ElevenTTSError(
-                    f"ElevenLabs TTS HTTP {resp.status_code}"
-                    + (f": {detail}" if detail else ""))
-            async for chunk in resp.aiter_bytes():
-                if chunk:
-                    yield chunk
+    client = _client()      # cached, warm TLS + connection pool (see _client())
+    async with client.stream("POST", url, params=params, json=body,
+                             headers=headers, timeout=timeout) as resp:
+        if resp.status_code != 200:
+            # read the (small) error body for a useful message; never echo the key
+            detail = ""
+            try:
+                raw = await resp.aread()
+                detail = raw.decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            raise ElevenTTSError(
+                f"ElevenLabs TTS HTTP {resp.status_code}"
+                + (f": {detail}" if detail else ""))
+        async for chunk in resp.aiter_bytes():
+            if chunk:
+                yield chunk

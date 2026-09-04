@@ -32,7 +32,23 @@ function FakeAudioContext() {
   };
 }
 g.AudioContext = FakeAudioContext;
-g.AudioWorkletNode = function () { return { port: {}, connect() {}, disconnect() {} }; };
+let workletEmitsFrames = true;   // false => AudioContext-suspended-like (no mic frames)
+g.AudioWorkletNode = function () {
+  const port = {};
+  // model the real worklet: once _onMicFrame is wired, deliver frames
+  Object.defineProperty(port, "onmessage", {
+    configurable: true,
+    set(fn) {
+      port._fn = fn;
+      if (fn && workletEmitsFrames) {
+        port._t = setInterval(() => port._fn && port._fn({ data: new Float32Array(2048) }), 5);
+      }
+    },
+    get() { return port._fn; },
+  });
+  return { port, connect() {}, disconnect() { if (port._t) clearInterval(port._t); } };
+};
+g.performance = g.performance || { now: () => Date.now() };
 g.URL = { createObjectURL: () => "blob:x", revokeObjectURL() {} };
 g.Blob = function () {};
 g.btoa = (s) => Buffer.from(s, "binary").toString("base64");
@@ -81,7 +97,16 @@ g.WebSocket = function (url) {
   lastWS = ws;
   setTimeout(() => {
     if (wsBehavior === "close-before-open") { ws.readyState = 3; ws.onclose && ws.onclose({ code: 1006, reason: "no route" }); }
-    else if (wsBehavior === "open") { ws.readyState = 1; ws.onopen && ws.onopen(); }
+    else if (wsBehavior === "open" || wsBehavior === "open-no-metadata") {
+      ws.readyState = 1; ws.onopen && ws.onopen();
+      // real Hume sends chat_metadata as the first message once the session is
+      // established — that is what promotes the client to "listening".
+      if (wsBehavior === "open") {
+        setTimeout(() => ws.onmessage && ws.onmessage({
+          data: JSON.stringify({ type: "chat_metadata", chat_id: "c1", chat_group_id: "g1" }),
+        }), 2);
+      }
+    }
   }, 1);
   return ws;
 };
@@ -150,32 +175,74 @@ function handlers(bag) {
     check("ws-close: error names the close code", /1006/.test(bag.error || ""), bag.error);
   }
 
-  // ── 5. full success path -> reaches 'listening', running, diag counters ──
+  // ── 5. full success path -> reaches 'listening' ONLY after chat_metadata +
+  //      real mic frames; running, diag boundary timeline populated ──
   {
-    wsBehavior = "open";
+    wsBehavior = "open"; workletEmitsFrames = true;
     const v = new HumeVoice(); const bag = { phases: [] };
-    await v.start(handlers(bag)); await wait(10);
+    await v.start(handlers(bag)); await wait(40);
     const d = v.diagnostics();
     check("ok: stage == listening", d.stage === "listening", d.stage);
     check("ok: running == true", v.running === true);
-    check("ok: _starting == false once open", v._starting === false);
+    check("ok: readyForInput == true", d.readyForInput === true);
+    check("ok: _starting == false once listening", v._starting === false);
     check("ok: wsOpenCount == 1", d.wsOpenCount === 1);
     check("ok: sessionSettingsSent", d.sessionSettingsSent === true);
+    check("ok: chatMetadata + mic frames recorded",
+      d.chatMetadataMs != null && d.micFramesSent > 0 && d.firstMicFrameMs != null,
+      { cm: d.chatMetadataMs, frames: d.micFramesSent });
     check("ok: getUserMediaOk + tokenOk + workletAttached", d.getUserMediaOk === true && d.tokenOk === true && d.workletAttached === true);
     check("ok: phases include listening", bag.phases.includes("listening"), bag.phases);
+    check("ok: stageTimes has ws_open + chat_metadata + listening",
+      d.stageTimes.ws_open != null && d.stageTimes.chat_metadata != null && d.stageTimes.listening != null,
+      d.stageTimes);
     v.stop();
   }
 
   // ── 6. retry after a failure works (a stuck _starting would block it) ──
   {
-    micBehavior = "denied"; wsBehavior = "open"; tokenBehavior = "ok";
+    micBehavior = "denied"; wsBehavior = "open"; tokenBehavior = "ok"; workletEmitsFrames = true;
     const v = new HumeVoice(); const bag = { phases: [] };
     await v.start(handlers(bag)); await wait(5);
     check("retry: first attempt errored", v.state === "error" && v._starting === false);
     micBehavior = "ok";
-    await v.start(handlers(bag)); await wait(10);
+    await v.start(handlers(bag)); await wait(40);
     check("retry: second attempt reaches listening", v.diagnostics().stage === "listening" && v.running === true);
     v.stop();
+  }
+
+  // ── 8. ws opens but Hume never sends chat_metadata -> startup watchdog fails
+  //      at 'session_settings_sent'; NOT running, NOT "listening" ──
+  {
+    wsBehavior = "open-no-metadata"; workletEmitsFrames = true; micBehavior = "ok"; tokenBehavior = "ok";
+    const v = new HumeVoice(); v._startMs = 40;
+    const bag = { phases: [] };
+    v.start(handlers(bag));
+    await wait(80);
+    const d = v.diagnostics();
+    check("no-metadata: not running", v.running === false);
+    check("no-metadata: state == error", v.state === "error");
+    check("no-metadata: stalled at session_settings_sent", d.stage === "session_settings_sent", d.stage);
+    check("no-metadata: never announced 'listening'", !bag.phases.includes("listening"), bag.phases);
+    check("no-metadata: _starting cleared", v._starting === false);
+  }
+
+  // ── 9. chat_metadata arrives but NO mic frames flow (AudioContext suspended
+  //      on real hardware) -> mic-flow watchdog fails; NOT "listening" ──
+  {
+    wsBehavior = "open"; workletEmitsFrames = false; micBehavior = "ok"; tokenBehavior = "ok";
+    const v = new HumeVoice(); v._micFlowMs = 30;
+    const bag = { phases: [] };
+    await v.start(handlers(bag));
+    await wait(80);
+    const d = v.diagnostics();
+    check("no-mic-flow: not running", v.running === false);
+    check("no-mic-flow: state == error", v.state === "error");
+    check("no-mic-flow: reached chat_metadata but stalled there", d.chatMetadataMs != null && d.stage === "chat_metadata", { cm: d.chatMetadataMs, stage: d.stage });
+    check("no-mic-flow: 0 mic frames recorded", d.micFramesSent === 0);
+    check("no-mic-flow: error mentions the mic / AudioContext", /microphone audio is NOT reaching|AudioContext/i.test(bag.error || ""), bag.error);
+    check("no-mic-flow: never announced 'listening'", !bag.phases.includes("listening"), bag.phases);
+    workletEmitsFrames = true;
   }
 
   // ── 7. startup watchdog: a stall past _startMs fails at the stalled stage
