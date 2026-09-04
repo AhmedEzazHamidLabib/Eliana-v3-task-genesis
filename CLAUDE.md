@@ -13,12 +13,23 @@ launching games, browsing to URLs, file operations, and (later)
 drafting/monitoring email via MCP connectors. See "Cognitive
 Architecture" below.
 
-## Current Phase: ONE branch (`main`), voice path hardened — the gate is one live speaker+mic + Hume run
+## Current Phase: ONE branch (`main`), voice path WORKS end-to-end on real hardware — next is CHECKPOINT 2B.6 (runtime/behavior polish)
 
 A Hume EVI voice interface exists (see "Hume Voice Integration"). Typed
 input (`python executor.py`) is fully working. The original prototype goal
 — Claude Code reliably executing real actions from a plain instruction —
 is done and sits under a working cognitive layer with universal memory.
+
+**As of 2026-09-04 (a live speaker+mic+Hume+ngrok run by the user, after commit
+`dd8588e`), the Hume voice path works end to end** — physical speech ->
+Hume `user_message` -> companion CLM -> Eliana -> streamed reply -> Hume spoken
+output, all confirmed. ElevenLabs also works (complete spoken replies). See the
+FIRST section under "## Current Work / Status" — "### REAL-HARDWARE VERIFICATION
+after 2B.5" — for the verified results, the remaining issues (Hume `You · voice`
+UI projection; ElevenLabs distorted self-echo; pre-generation "unaccounted"
+latency; a `relationship.jsonl.tmp` WinError-5 persistence race; a repetition /
+anti-AI conversational-behavior pass), and the CHECKPOINT 2B.6 scope. Do NOT
+begin broader CHECKPOINT 3 before 2B.6 is stable.
 
 **As of 2026-09-03 there is ONE canonical branch, `main`.** All prior feature
 branches (`avatar-animation`, `voicefix`, `session-integrity`,
@@ -98,6 +109,252 @@ default + crash fallback and must never be deleted. Do NOT continue avatar work
 (A5 / Track B) until asked. See "Avatar Animation Phase" below.
 
 ## Current Work / Status
+
+### REAL-HARDWARE VERIFICATION after 2B.5 — Hume voice works end-to-end; ElevenLabs works; next is CHECKPOINT 2B.6 (runtime/behavior polish) (2026-09-04)
+
+> This section is the authoritative CURRENT STATE. It records a live
+> speaker+mic + Hume + ngrok run done by the user AFTER commit `dd8588e`
+> (2B.5). No code changed after `dd8588e` — this is a status/handoff update
+> only. It supersedes "### Known open after 2B.3" (kept below for history) and
+> the stale "## Session Handoff — state as of 2026-09-02" near the bottom.
+> **Nothing here is a fix that has landed** — item list for CHECKPOINT 2B.6 is
+> at the end.
+
+#### What the live run PROVED — Hume is no longer fundamentally broken
+
+On the user's real Chrome / Windows / physical microphone, the **complete
+functional Hume voice path worked end to end**:
+
+```
+physical mic speech
+  -> Hume EVI transcription -> user_message
+  -> companion CLM (/hume/chat/completions, ngrok -> localhost:8765/8770)
+  -> executor.process_user_turn (Eliana cognition, ONE shared Session+State)
+  -> streamed Terra response
+  -> Hume TTS -> audio_output
+  -> audible spoken reply
+```
+
+Real spoken/transcribed utterances that reached Eliana and got a correct
+**spoken** reply included: `"Hello."`, `"А кто вы кто?"` (Russian, mixed),
+`"Do you want to be my friend?"`.
+
+**Record as VERIFIED on real hardware (status change from "not yet verified"):**
+- Hume mic input works.
+- Hume EVI transcription works.
+- Hume `user_message` works (the previously-uncertain boundary from 2B.3/2B.4
+  "### Known open" is **crossed**).
+- Hume -> companion CLM works.
+- companion CLM -> Eliana cognition works.
+- streamed Eliana response -> Hume works.
+- Hume spoken output works.
+- **ngrok / basic CLM reachability is NOT the current Hume blocker.**
+- The 2B.4 readiness gate did its job: websocket-open alone is no longer
+  mistaken for LISTENING; the deeper boundaries (`chat_metadata` + a real mic
+  frame) are what promote the session, and they were reached on real hardware.
+- The 2B.5 mic-signal audit / Case-C watchdog / 48 kHz-vs-16 kHz concern
+  turned out **not** to be the blocker — real 48 kHz linear16 mono frames
+  transcribed fine. (Leave the instrumentation in; it is cheap and correct.
+  Do NOT "fix" the sample rate — it works.)
+
+**DO NOT REGRESS the now-working Hume mic/EVI/CLM/audio architecture without
+concrete evidence of a NEW failure.** The direction in "### Known open after
+2B.3" ("restore the 05a45db lifecycle, bias toward un-layering") is now
+**historical** — the layered 2B.1–2B.5 path is what works on hardware. Do not
+rip it out.
+
+#### Remaining Hume issues (for 2B.6)
+
+1. **`You · voice` transcript projection.** The user's Hume-transcribed speech
+   is NOT rendered as a visible `You · voice` message in the web conversation,
+   even though the semantic turn reaches Eliana and she replies by voice. This
+   is now a **UI / view projection** problem, NOT input/transcription/CLM.
+   `ui/hume-voice.js` `HUME_HANDLERS.onUser` currently only sets a
+   `#partial-transcript` hint (`voicePending`) and relies on the canonical WS
+   `state` push to render the user bubble; on the Hume path that canonical
+   user turn either is not being pushed/rendered, or the hint is being cleared
+   without a bubble replacing it. **Fix must NOT create a duplicate canonical
+   turn** — canonical history stays the single source of truth; this is a
+   render-the-existing-turn fix (see "V-Model Web Interface § Hume voice
+   transcript ownership").
+2. **Latency / "clunkiness".** Hume is functional but still feels somewhat
+   latent/clunky. 2B.6 should MEASURE this (there is no Hume-audio wall-clock
+   trace yet — `eliana_trace` has `request_received -> first_hume_audio` but it
+   needs a live capture) rather than restructure the working transport.
+
+#### ElevenLabs — functionally working; two real remaining issues
+
+**Verified live (this session, browser automation + the user's run):** browser
+speech input -> Eliana -> streamed generation -> chunked ElevenLabs TTS ->
+**complete** spoken reply. The 2B.2 incomplete-reply / chunk-queue failures are
+fixed. The 2B.4 cached/pooled `httpx` client materially cut TTS transport
+latency: **~922 ms cold first-byte -> ~218–230 ms warm** (confirmed live).
+Prewarm on provider-select + keep-alive pooling are implemented. **TTS HTTP
+connection setup is no longer the primary latency problem.**
+
+**Remaining ElevenLabs issues (for 2B.6):**
+1. **First-audio latency is still highly variable** — see the latency section
+   below. The variance is upstream (Terra TTFT + the pre-generation query
+   embedding), not the TTS transport.
+2. **REAL distorted self-echo / barge-in failure.** Live example: Eliana
+   actually spoke approximately `"you poke at continuity"`; the browser
+   `SpeechRecognition` later produced `"one in poker continuity"` and that
+   **distorted fragment of her own output was accepted as a USER utterance**
+   and entered the conversation. The 05a45db / 2B.2 self-echo guards
+   (`ElianaVoiceText.stripSelfEcho`, `isEchoOf`) are token-overlap based and
+   did not catch a heavily ASR-mangled version. **This is an ElevenLabs /
+   browser-STT problem ONLY** — the Hume path uses Hume's server-side STT, does
+   NOT use browser `SpeechRecognition`, and must NOT inherit this fix. The 2B.6
+   fix should conservatively reject **fuzzy/distorted** matches to Eliana's
+   recent speech **only inside the active/recent playback echo-danger window**
+   (she is speaking, or within the ~1.6 s tail), while preserving a genuine
+   user barge-in (materially different words).
+
+#### Live latency measurements (real hardware, keep for 2B.6 attribution)
+
+Two BAD ElevenLabs turns from the user's run (`eliana_trace.render()` +
+`window.__voiceTiming()`), approximate:
+
+```
+Turn A (bad):                          Turn B (bad):
+  context build        1781 ms           query embedding        328 ms
+  query embedding       859 ms           prompt assembly       2687 ms
+  prompt assembly       922 ms           PRE-GENERATION        5125 ms
+  PRE-GENERATION TOTAL 9562 ms           PRE-GEN unaccounted   1235 ms
+  PRE-GEN unaccounted  6859 ms           Terra TTFT            6031 ms
+  Terra TTFT           6016 ms           total first audio    ~17 s
+  total first audio   ~28 s
+```
+
+Compare the GOOD browser-automation turns measured earlier the same day
+(2B.5 section): best 3.9 s, typical 5.3–5.6 s, warm TTS first-byte ~230 ms.
+
+**Conclusion for 2B.6: do NOT assume ElevenLabs TTS is the main latency
+problem.** The next pass MUST attribute the PRE-GENERATION **"unaccounted"**
+time (6859 ms / 1235 ms above — currently rendered as "lock wait / scheduling"
+but not broken down) and separate:
+- local scheduling / `state.turn_lock` / worker-thread / off-path-task
+  contention, from
+- actual provider Terra TTFT (the ~6 s here is Terra's own, API-variable).
+
+**Preserve the realtime cognition invariant** (already enforced, keep it):
+local deterministic intent/escalation -> ONE deduplicated query embedding ->
+ONE streamed conversational generation -> deltas immediately to transport;
+evaluator / persistence / affect OFF-PATH.
+
+#### Persistence / concurrency issue (for 2B.6 — investigate, do NOT assume a root cause)
+
+The user's run produced a Windows persistence warning, approximately:
+
+```
+[WinError 5] Access is denied: 'eliana_memory\relationship.jsonl.tmp'
+  -> 'eliana_memory\relationship.jsonl'
+```
+
+Record as an **unresolved** concurrency/persistence issue. Areas to AUDIT
+(not a diagnosis): shared `.tmp` path names, concurrent `os.replace()`,
+`eliana_memory._WRITE_LOCK` scope, overlapping off-path evaluator/finalizer
+persistence for consecutive turns, Windows rename-over-open-file semantics,
+`asyncio.to_thread` pool contention. The required invariant is unchanged:
+**atomic safe persistence WITHOUT making the next conversational turn wait on
+the prior turn's evaluator.**
+
+#### Conversational-behavior regression exposed by the live run (for 2B.6)
+
+The voice test surfaced an assistant-like cognition/personhood regression:
+
+> User: "Do you want to be my friend?" -> Eliana answered warmly.
+> User (repeats): "Do you want to be my friend?" -> Eliana **substantially
+> repeated the same warm relational answer**, instead of treating *the fact
+> that the utterance repeated* as new evidence.
+
+The 2B.6 conversational correction should enforce:
+
+`REPEATED INPUT -> the repetition itself is new evidence -> updated
+interpretation -> updated response` — NOT `REPEATED INPUT -> paraphrase of the
+previous answer`.
+
+Natural trajectory (ILLUSTRATIVE, not hardcoded target strings): first
+`"Yeah, I do."`; repeat `"You literally just asked me that."`; again `"Yes.
+Answer hasn't changed."`.
+
+Deeper design rule: **Eliana should EMBODY continuity, not narrate it.** Avoid
+`"We've already established rapport…"`, `"I'm still here…"`, `"Apparently we're
+testing continuity…"`, `"I'm glad you asked…"` when a normal persistent person
+would just answer from the remembered state. (This aligns with, and sharpens,
+"Personhood philosophy" and the 2026-09-02 evaluator "STALE MOTIF" rule.)
+
+#### DESIGN DECISION for 2B.6 — the evaluator must get substantially harsher about generic AI-assistant behavior
+
+**AI-likeness is a MAJOR failure of AGI / autonomous-personhood, not a minor
+style issue.** Principles to encode in `eliana_evaluator.EVALUATOR_PROMPT`
+(responsibility 7 constitution) and mirror in scoring semantics:
+
+- Coherence is not personhood. Politeness is not personhood. Generic
+  validation is not empathy. Mentioning memory is not continuity. Mentioning
+  autonomy is not autonomy. Quirkiness is not autonomy.
+- The target is **fresh, situation-specific autonomous judgment from the same
+  persistent mind.**
+- Heavily penalize: generic validation; automatic reassurance;
+  customer-service cadence; therapy cadence outside a fitting context;
+  restating the user's message; narrating continuity instead of embodying it;
+  over-complete responses to trivial social turns; automatic rapport
+  preservation; automatic softening; repetitive rhetorical structures;
+  paraphrasing the previous answer after a repeated input; explaining her
+  social intelligence instead of exhibiting it; talking about
+  personality/personhood instead of behaving from it.
+- For obvious generic-assistant behavior, `agi` / personhood scores should be
+  able to fall to **~0.2–0.5 even when the reply is coherent, relevant,
+  polite, and factually correct.** A repeated utterance answered
+  substantially as if new = a **severe** penalty; repeated occurrence can
+  justify `agi` **below ~0.30**.
+- **Do NOT overcorrect** into rewarding rudeness / disagreement / sarcasm /
+  swearing / aggression / artificial brevity / constant sass — those are
+  themselves *performed* personality. The goal is NOT "make Eliana edgy"; it
+  is natural independent judgment from the same persistent mind.
+- **Preserve the honesty constraint:** ordinary response behavior should be
+  strongly person-like and avoid assistant habits, but this must NEVER require
+  Eliana to falsely claim biological humanity when directly asked what she is.
+
+This is an evaluator (off-path) + generation-prompt change. JSON schema, affect
+mechanics, the six sensitivities, Thinking/Task evaluators stay unchanged.
+
+#### CHECKPOINT 2B.6 — scope (where a fresh session resumes; do NOT start broader CHECKPOINT 3 first)
+
+1. Hume visible `You · voice` transcript projection — UI/view only, NO
+   duplicate canonical turn.
+2. ElevenLabs conservative fuzzy recent-output echo rejection — temporal
+   echo-danger window only, preserve genuine barge-in. Browser-STT path ONLY;
+   Hume must not inherit it.
+3. Attribute the PRE-GENERATION "unaccounted" latency (break down "lock wait /
+   scheduling").
+4. Audit/fix the `relationship.jsonl.tmp` / `[WinError 5]` persistence race.
+5. Separate local generation-dispatch delay from real Terra provider TTFT in
+   the trace.
+6. Measure Hume "clunkiness" (add a real Hume-audio wall-clock capture) rather
+   than restructuring the working Hume transport.
+7. Improve repetition handling (repeat = new evidence; embody continuity).
+8. Substantially strengthen anti-AI evaluator penalties (design decision
+   above).
+9. Add focused behavioral-regression / evaluator tests for 7 and 8.
+
+#### DO NOT REGRESS (verified working as of this run)
+
+working real Hume mic input · Hume transcription / `user_message` · Hume
+companion CLM path · Hume spoken output · the 2B.4 truthful readiness gate ·
+Hume startup + mic-flow + Case-C watchdog diagnostics · one authoritative
+voice owner (`ui/voice-owner.js`) · one global `micWantedByUser` · Hume
+forbids browser `SpeechRecognition` · Hume forbids ElevenLabs · ElevenLabs
+browser-STT ownership · ElevenLabs complete spoken replies · ElevenLabs
+chunked ordered playback · ElevenLabs pooled `httpx` client · ElevenLabs
+prewarm · existing barge-in architecture · `81b5763` transcript endpointing ·
+`05a45db` self-echo / output-ownership protections (where still applicable) ·
+canonical history as semantic source of truth · exactly ONE canonical turn per
+real utterance · greeting / bootstrap suppression (once per session) · Session
+& Data semantics · Personality Profile · existing memory schema · affect
+architecture · evaluator OFF-PATH · ONE deduplicated embedding · ONE streamed
+conversational generation call · avatar cp4 / renderer · `main` as the only
+working branch. **Do not push.**
 
 ### Done — CHECKPOINT 2B.5: Hume outbound mic-signal audit + Case-C watchdog; ElevenLabs first-audio MEASURED live + conservative chunk-0 tune (2026-09-04)
 
