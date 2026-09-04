@@ -3801,7 +3801,21 @@ ELIANA_HISTORY_PERSIST=0 ELIANA_CONTEXT_NO_MEMORY=1 python executor.py --ui   # 
 ```
 Assets are mtime-stamped + `no-store`, so an edit to `ui/*` shows on the next
 page load with no server restart. `node -c ui/avatar.js` / `node -c ui/app.js`
-catch JS syntax errors fast.
+catch JS syntax errors fast. A stale `--ui` process holding :8770 makes the next
+start exit `SystemExit: 3` — kill the old python first.
+
+**Exercising a REAL ElevenLabs voice turn in browser automation** (the
+`claude-in-chrome` sandbox has NO mic permission for 127.0.0.1, so Hume STT
+cannot be driven there, but the ElevenLabs path uses `window.__sendTurn` and
+needs no mic — real Terra + real ElevenLabs run): navigate `?vdebug`, one real
+click on the page body (AudioContext gesture), then in the page console:
+`await window.__setVoiceProvider('elevenlabs')`; if
+`window.__voiceDebug().voice.ttsWanted` is false,
+`document.querySelector('#tts-toggle').dispatchEvent(new MouseEvent('click',{bubbles:true}))`;
+confirm `window.__voiceOutputMode() === 'elevenlabs'`; then
+`window.__sendTurn("...", "voice")`; after ~8 s read `window.__voiceTiming()`
+(one reconciled first-audio ms table) and `window.__voiceDebug()`. Server prints
+`[TTS] first byte @ Nms` / `[UI TIMING]` / `[VOICE TIMING]` lines.
 
 ### One engine, one session
 `--ui` holds ONE `executor.Session` + `ElianaState`. Text turns and
