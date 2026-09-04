@@ -1232,7 +1232,7 @@
     } catch (_) {}
   }
   window.__voiceTiming = () => (voiceTiming
-    ? { ...voiceTiming, breakdown: voiceTiming.breakdown || vtBreakdown() } : null);
+    ? { ...voiceTiming, breakdown: vtBreakdown() } : null);  // always fresh (server_ms may land after first_audio)
   window.__voiceTimingString = () => JSON.stringify(window.__voiceTiming(), null, 2);
 
   const elevenPlayer = window.createElevenPlayer({
@@ -1310,9 +1310,16 @@
         readyForInput: hd.readyForInput,        // running + chat_metadata + mic frames flowing
         getUserMedia: hd.getUserMediaOk,
         liveMicTracks: hd.liveTrackCount, micTrackStates: hd.micTrackStates,
-        audioContext: hd.audioCtxState,
+        audioContext: hd.audioCtxState, audioContextSampleRate: hd.audioCtxSampleRate,
         workletAttached: hd.workletAttached,
         micFramesSent: hd.micFramesSent,        // 0 here + running => AudioContext suspended
+        // does the outbound mic actually carry speech? (0 frames = AudioContext;
+        // frames but micRmsMax ~0 / micLikelySilent = wrong device / OS-muted;
+        // real levels but no user_message = Hume input-format / VAD)
+        micRms: hd.micRms, micRmsMax: hd.micRmsMax, micPeak: hd.micPeak,
+        nonZeroMicFrames: hd.nonZeroMicFrames, bytesSentToHume: hd.bytesSentToHume,
+        micLikelySilent: hd.micLikelySilent,
+        outboundAudioContract: hd.sessionSettings,
         tokenOk: hd.tokenOk,
         websocketReadyState: hd.wsReadyState,   // 0 CONNECTING · 1 OPEN · 2 CLOSING · 3 CLOSED
         wsOpenCount: hd.wsOpenCount,

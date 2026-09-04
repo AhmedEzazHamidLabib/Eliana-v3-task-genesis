@@ -33,6 +33,7 @@ function FakeAudioContext() {
 }
 g.AudioContext = FakeAudioContext;
 let workletEmitsFrames = true;   // false => AudioContext-suspended-like (no mic frames)
+let workletFrameAmp = 0;          // 0 => silent frames; >0 => non-silent (speech-like)
 g.AudioWorkletNode = function () {
   const port = {};
   // model the real worklet: once _onMicFrame is wired, deliver frames
@@ -41,7 +42,14 @@ g.AudioWorkletNode = function () {
     set(fn) {
       port._fn = fn;
       if (fn && workletEmitsFrames) {
-        port._t = setInterval(() => port._fn && port._fn({ data: new Float32Array(2048) }), 5);
+        port._t = setInterval(() => {
+          if (!port._fn) return;
+          const buf = new Float32Array(2048);
+          if (workletFrameAmp > 0) {
+            for (let i = 0; i < buf.length; i++) buf[i] = workletFrameAmp * Math.sin(i * 0.2);
+          }
+          port._fn({ data: buf });
+        }, 2);
       }
     },
     get() { return port._fn; },
@@ -243,6 +251,46 @@ function handlers(bag) {
     check("no-mic-flow: error mentions the mic / AudioContext", /microphone audio is NOT reaching|AudioContext/i.test(bag.error || ""), bag.error);
     check("no-mic-flow: never announced 'listening'", !bag.phases.includes("listening"), bag.phases);
     workletEmitsFrames = true;
+  }
+
+  // ── 10. mic-signal audit: non-silent outbound frames register RMS/peak/
+  //       nonZero/bytes; micLikelySilent is false. (frames pumped directly for
+  //       determinism — Node timers are too coarse to accumulate reliably) ──
+  {
+    wsBehavior = "open"; workletEmitsFrames = false; micBehavior = "ok"; tokenBehavior = "ok";
+    const v = new HumeVoice(); const bag = { phases: [] };
+    await v.start(handlers(bag)); await wait(20);
+    const speech = new Float32Array(2048);
+    for (let i = 0; i < speech.length; i++) speech[i] = 0.3 * Math.sin(i * 0.2);
+    for (let k = 0; k < 30; k++) v._onMicFrame(speech);
+    const d = v.diagnostics();
+    check("mic-signal: reached listening", d.stage === "listening" && v.running === true, d.stage);
+    check("mic-signal: micRmsMax > 0.05", d.micRmsMax > 0.05, d.micRmsMax);
+    check("mic-signal: nonZeroMicFrames == 30", d.nonZeroMicFrames === 30, d.nonZeroMicFrames);
+    check("mic-signal: bytesSentToHume == 30*4096", d.bytesSentToHume === 30 * 4096, d.bytesSentToHume);
+    check("mic-signal: micLikelySilent == false", d.micLikelySilent === false);
+    check("mic-signal: outboundAudioContract declares linear16 + rate",
+      !!d.sessionSettings && d.sessionSettings.encoding === "linear16"
+      && d.sessionSettings.sample_rate === 48000 && d.sessionSettings.pcm === "int16le",
+      d.sessionSettings);
+    v.stop();
+  }
+
+  // ── 11. silent outbound frames (wrong device / OS-muted): frames flow, RMS
+  //       stays ~0, micLikelySilent goes true ──
+  {
+    wsBehavior = "open"; workletEmitsFrames = false; micBehavior = "ok"; tokenBehavior = "ok";
+    const v = new HumeVoice(); const bag = { phases: [] };
+    await v.start(handlers(bag)); await wait(20);
+    const silent = new Float32Array(2048);   // all zeros
+    for (let k = 0; k < 25; k++) v._onMicFrame(silent);
+    const d = v.diagnostics();
+    check("silent-mic: reached listening (frames DO flow)", v.running === true, d.stage);
+    check("silent-mic: micFramesSent == 25", d.micFramesSent === 25, d.micFramesSent);
+    check("silent-mic: nonZeroMicFrames == 0", d.nonZeroMicFrames === 0, d.nonZeroMicFrames);
+    check("silent-mic: micRmsMax == 0", d.micRmsMax === 0, d.micRmsMax);
+    check("silent-mic: micLikelySilent == true", d.micLikelySilent === true);
+    v.stop();
   }
 
   // ── 7. startup watchdog: a stall past _startMs fails at the stalled stage

@@ -99,6 +99,111 @@ default + crash fallback and must never be deleted. Do NOT continue avatar work
 
 ## Current Work / Status
 
+### Done — CHECKPOINT 2B.5: Hume outbound mic-signal audit + Case-C watchdog; ElevenLabs first-audio MEASURED live + conservative chunk-0 tune (2026-09-04)
+
+**`ui/hume-voice.js` + `ui/app.js` + `ui/eleven-player.js` + `ui/tts-chunker.js`
++ `eliana_ui.py` + `test_hume_startup.js` + `test_tts_chunker.js`. NO cognition /
+evaluator / affect / memory-schema / routing / CLM / turn-taking / avatar /
+`eliana_tts` transport change. On `main`. Preserves every 2B.4 invariant (the
+"listening" gate = chat_metadata + first mic frame, the mic-flow watchdog,
+`ui/voice-owner.js`, one `micWantedByUser`, Hume forbids browser STT + ElevenLabs,
+ElevenLabs leaves Hume at zero, the cached `httpx` client + prewarm, cached
+OpenAI/Anthropic + embedding clients, 81b5763 endpointing, 05a45db self-echo,
+one output owner/turn, barge-in cancel, canonical history, Session & Data,
+Personality Profile, greeting-once, avatar cp4).**
+
+**HUME — "frames sent" ≠ "frames carry speech" (Case C instrumentation).**
+2B.4 proved the session is up (`chat_metadata` + a worklet frame) but "a mic
+frame fired" does not prove the frame contains audio — a wrong input device, an
+OS-muted mic, AGC off, or a broken graph all stream steady ~zero PCM, Hume's VAD
+never fires, and there is no `user_message` (the Case-C hang). Added, secret-free,
+NEVER logging raw audio:
+- **`ui/hume-voice.js` outbound signal audit** — per outbound frame: RMS + peak
+  (from the Float32 frame), `_nonZeroMicFrames` (RMS past a ~-50 dBFS floor),
+  `_bytesSentToHume`. `diagnostics()` / `window.__voiceDebug().hume` expose
+  `micRms / micRmsMax / micPeak / nonZeroMicFrames / bytesSentToHume /
+  micLikelySilent / audioContextSampleRate / outboundAudioContract`. A `?vdebug`
+  1 Hz `[hume-mic] rms=… peak=… frames=… nonZero=… bytesSent=… ctx=…` line.
+- **The outbound payload contract is now visible** (`_diag.sessionSettings`,
+  logged once under `?vdebug` as `[hume-out] session_settings -> …`): raw
+  little-endian **linear16, mono, at `AudioContext.sampleRate`** (48000 on most
+  hardware — Hume's own browser reference uses 16000), **2048 samples/frame**,
+  base64 in `{type:"audio_input", data:…}`, `sample_rate == AudioContext.sampleRate`
+  (no browser resample). This is the exact thing to audit against Hume EVI's
+  expected input if `user_message` never fires.
+- **Case-C soft watchdog** — once listening, if the mic has streamed a
+  meaningful amount of NON-silent audio (`nonZeroMicFrames ≥ 45` AND
+  `micRmsMax > 0.05`) for > 9 s with still NO `user_message`, fire ONE non-fatal
+  `onDegraded` note: *"Your microphone is reaching Hume (audio level X) but Hume
+  has returned no transcript — almost always an EVI audio-input format mismatch
+  (this build sends NNNNN Hz linear16). Check the EVI config's expected input /
+  VAD, then reconnect."* The session stays up so a config fix takes effect
+  without a reconnect. Conservative thresholds so background noise / not
+  speaking never false-fires.
+- **Static payload audit findings:** the Float32→int16 scaling, LE byte order
+  (all target browsers), frame shape, base64, and graph wiring
+  (`MediaStreamSource → worklet → muted gain → destination`) are all correct.
+  The one plausible Case-C cause left is **48000 Hz** vs Hume's 16000 Hz
+  reference, OR the EVI config's VAD — both now surfaced by the note + the
+  contract field for the user's ONE live run.
+- **Still needs the user's real microphone.** Automation has no mic permission
+  for 127.0.0.1, so Hume STT could not be exercised here. The instrumentation
+  makes the user's single run decisive: 0 frames → AudioContext; frames +
+  `micRmsMax ~0` / `micLikelySilent` → input device; real levels + no
+  `user_message` → the EVI audio-format / VAD (the note says so).
+- `test_hume_startup.js` +2 cases (non-silent frames register RMS/peak/nonZero/
+  bytes + `micLikelySilent:false` + the contract; all-zero frames →
+  `micLikelySilent:true`). ALL PASS.
+
+**ELEVENLABS — first audio MEASURED (browser automation, real gpt-5.6-terra +
+real `eleven_flash_v2_5`, 6 voice turns via `window.__sendTurn` + `window.__voiceTiming()`).**
+
+| stage (warm turn) | measured |
+|---|---|
+| utterance finalized → `/api/chat` response | 11–432 ms (one 2168 ms outlier on a fresh page) |
+| `/api/chat` response → first Terra delta | 2196–8172 ms — **server: pre-gen 1000–6922 ms (query embedding 500–6657 ms) + Terra TTFT 1188–1954 ms** |
+| first delta → chunk0 emitted (chunker) | 72–170 ms (natural boundary; `FIRST_WAIT_MS` never fired) |
+| chunk0 emitted → TTS fetch → **first byte** | **219–279 ms warm** (vs 922 ms cold curl / 1052–2469 ms first-per-connection) |
+| response → full chunk-0 mp3 body | **2–133 ms** after the chunk-0 tune (was 132–1304 ms) |
+| body → decoded → scheduled → **ACTUAL playback** | ~30–370 ms |
+| **TOTAL utterance finalized → first audio** | **best 3.9 s · typical 5.3–5.6 s · worst 9.0 s (6.6 s embedding stall)** |
+| generation still running at first audio | **true** on multi-sentence replies |
+
+- **The cold-`httpx`-client fix (2B.4) is confirmed live**: warm TTS first-byte
+  is a consistent **~230 ms**. ElevenLabs' *own* first-byte varies 200–2500 ms
+  (concurrent-request queueing on the account, model warmup) — that is
+  ElevenLabs-side, not our transport.
+- **The dominant first-audio cost is the pre-generation query embedding
+  (500–6657 ms, OpenAI-endpoint variance — the 2B.3 cached client removed the
+  cold-start hit, not the per-call network variance) + Terra TTFT.** ElevenLabs
+  now contributes ~230 ms (first byte) + a few–130 ms (chunk-0 body) + ~50 ms
+  (decode/schedule). Per TASK 5's own rule ("remaining latency mostly Terra
+  TTFT → leave ElevenLabs alone"), the transport is **not** redesigned.
+- **Conservative first-audio-only tune (no later-chunk change):**
+  `FIRST_WAIT_MS` 1400 → 700 (cuts the run-on-opener worst case; a natural
+  boundary landed first in all 6 live turns anyway). `ui/tts-chunker.js` gains
+  `firstChunkSoftChars` (45) / `firstChunkHardChars` (130) — chunk 0 breaks at
+  an earlier clause so it is a **smaller mp3** (68–127 chars live, body 2–133 ms
+  vs up to 1304 ms); chunks 1+ keep the roomy 90 / 220 defaults (test-asserted
+  unchanged). The un-tried bigger lever (ElevenLabs WebSocket streaming-input
+  API, feeding Terra deltas straight in) stays out of scope, noted in 2B.3.
+- `window.__voiceTiming()` now always recomputes the breakdown (server `server_ms`
+  lands on `done`, often AFTER `first_audio`); `POST /api/voice/owner` logs a
+  `[VOICE TIMING] eleven first-audio (ms): …` server line from the beacon so the
+  user's real run is captured without the console open.
+- **Barge-in re-verified live**: a second `__sendTurn` mid-reply cancelled the
+  9-chunk queue, no stale audio resumed. **0 console errors** across the session.
+
+**Tests.** `test_hume_startup.js` (11 cases, ALL PASS), `test_tts_chunker.js`
+(+H first-chunk bounds, +I default-unchanged, ALL PASS), `test_voice_owner.js`,
+`test_eleven_queue.js`, `test_mic_intent.js`, `test_selfecho.js`,
+`test_voicefix.js`, `test_voice_status.js`, `test_voice_listen_during_tts.js` —
+green. `test_ui.py` (58) ALL PASS. `test_voice_providers.py`,
+`test_pregen_trace.py`, `test_canonical_history.py`, `test_consolidation.py`,
+`test_affect.py`, `test_session_integrity.py`, `test_aec_trace_crash.py`,
+`test_clm_parse.py`, `test_deterministic.py`, `test_voicefix.py`,
+`test_evaluator_model.py` — green.
+
 ### Done — CHECKPOINT 2B.4: Hume "listening" honesty gate + boundary timeline, ElevenLabs cold-TTS-client regression fixed + first-audio wall-clock trace (2026-09-04)
 
 **`ui/hume-voice.js` + `ui/app.js` + `ui/eleven-player.js` + `eliana_tts.py` +

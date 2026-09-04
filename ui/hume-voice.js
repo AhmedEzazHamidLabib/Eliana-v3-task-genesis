@@ -298,6 +298,20 @@
       this._micFlowWatch = 0;
       this._micFlowMs = 4000;
       this._micFramesSent = 0;
+      // ── outbound mic-SIGNAL audit (secret-free; NEVER raw audio) ───────────
+      // "frames sent" only proves the worklet fires. It does NOT prove the
+      // frames carry real speech: a wrong input device, an OS-muted mic, AGC
+      // off, or a broken graph all produce a steady stream of ~zero PCM ->
+      // Hume's server VAD never fires -> no user_message (the Case-C hang).
+      // These fields let the user's ONE live run distinguish "no frames"
+      // (AudioContext) from "silent frames" (device) from "good frames, no
+      // user_message" (Hume input-format / VAD).
+      this._micRms = 0;           // RMS of the most recent outbound frame (0..1)
+      this._micRmsMax = 0;        // loudest RMS seen this session
+      this._micPeak = 0;          // loudest single sample seen this session (0..1)
+      this._nonZeroMicFrames = 0; // frames whose RMS cleared a ~-50 dBFS floor
+      this._bytesSentToHume = 0;  // total audio_input payload bytes actually sent
+      this._micLevelLogAt = 0;    // VDEBUG 1 Hz throttle
       this._t0 = 0;                // start() wall-clock origin for stage timings
       this._diag = { connectedAt: 0, userMessages: 0, assistantMessages: 0,
                      audioChunks: 0, playbackStarts: 0, degradedFired: false, stage: "idle",
@@ -319,7 +333,15 @@
         // the session is genuinely usable only when BOTH boundaries are proven
         readyForInput: !!(this.running && this._diag.chatMetadataMs != null && this._micFramesSent > 0),
         micFramesSent: this._micFramesSent,
+        // outbound mic-signal audit — "frames flowing" vs "frames carry speech"
+        micRms: +this._micRms.toFixed(4),
+        micRmsMax: +this._micRmsMax.toFixed(4),
+        micPeak: +this._micPeak.toFixed(3),
+        nonZeroMicFrames: this._nonZeroMicFrames,
+        bytesSentToHume: this._bytesSentToHume,
+        micLikelySilent: this._micFramesSent > 20 && this._nonZeroMicFrames === 0,
         audioCtxState: this.audioCtx ? this.audioCtx.state : "none",
+        audioCtxSampleRate: this.audioCtx ? this.audioCtx.sampleRate : null,
         wsReadyState: this.ws ? this.ws.readyState : null,
         liveTrackCount: this.micStream
           ? this.micStream.getAudioTracks().filter(t => t.readyState === "live").length : 0,
@@ -383,6 +405,8 @@
       this._setState("listening");
       this._startLevelLoop();
       this._diagLog("ws_connected");
+      this._listeningSinceMs = this._nowMs();
+      this._noTranscriptNoteFired = false;
       try { navigator.sendBeacon &&
         navigator.sendBeacon("/api/voice/state",
           new Blob([JSON.stringify({ engine: "hume_evi_browser", mic_on: true, phase: "listening" })],
@@ -444,6 +468,9 @@
       this._closing = false;
       this._t0 = this._nowMs();
       this._micFramesSent = 0;
+      this._micRms = 0; this._micRmsMax = 0; this._micPeak = 0;
+      this._nonZeroMicFrames = 0; this._bytesSentToHume = 0; this._micLevelLogAt = 0;
+      this._noTranscriptNoteFired = false; this._listeningSinceMs = 0;
       this._diag.getUserMediaOk = null; this._diag.tokenOk = null;
       this._diag.workletAttached = false; this._diag.sessionSettingsSent = false;
       this._diag.lastError = null; this._diag.wsReadyState = null;
@@ -576,12 +603,23 @@
         this._diag.wsOpenCount = (this._diag.wsOpenCount || 0) + 1;
         this._diag.wsOpenMs = this._t0 ? Math.round(this._nowMs() - this._t0) : null;
         this._mark("ws_open");
-        // pin the wardrobe voice + declare the mic audio format
-        this._send({
+        // pin the wardrobe voice + declare the mic audio format. The mic frames
+        // that follow are raw little-endian linear16 PCM at this exact rate,
+        // `frameSize` (2048) samples per frame, mono, base64 in
+        // {type:"audio_input", data:<b64>}. sample_rate == AudioContext.sampleRate
+        // (no browser-side resample). This is the payload contract to audit
+        // against Hume EVI's expected input if `user_message` never fires.
+        const settings = {
           type: "session_settings",
           audio: { encoding: "linear16", sample_rate: sampleRate, channels: 1 },
           ...(info.voice_id ? { voice_id: info.voice_id } : {}),
-        });
+        };
+        this._send(settings);
+        this._diag.sessionSettings = { encoding: "linear16", sample_rate: sampleRate,
+          channels: 1, frame_samples: 2048, pcm: "int16le", transport: "base64 audio_input",
+          has_voice_id: !!info.voice_id };
+        try { if (VDEBUG) console.log("[hume-out] session_settings ->",
+          JSON.stringify(this._diag.sessionSettings)); } catch (_) {}
         this._diag.sessionSettingsSent = true;
         this._mark("session_settings_sent");
         // NOT "listening" / running yet. The ws being open only means the socket
@@ -642,11 +680,58 @@
       }
       this._micFramesSent++;
       this._diag.micFramesSent = this._micFramesSent;
+
+      // ── outbound signal audit (from the Float32 frame; NEVER logs samples) ──
+      let sumSq = 0, peak = 0;
+      for (let i = 0; i < f32.length; i++) {
+        const v = f32[i]; sumSq += v * v;
+        const a = v < 0 ? -v : v; if (a > peak) peak = a;
+      }
+      const rms = f32.length ? Math.sqrt(sumSq / f32.length) : 0;
+      this._micRms = rms;
+      if (rms > this._micRmsMax) this._micRmsMax = rms;
+      if (peak > this._micPeak) this._micPeak = peak;
+      if (rms > 0.003) this._nonZeroMicFrames++;          // ~ -50 dBFS floor
+      if (VDEBUG) {
+        const t = this._nowMs();
+        if (t - this._micLevelLogAt > 1000) {
+          this._micLevelLogAt = t;
+          try { console.log("[hume-mic] rms=" + rms.toFixed(4) + " peak=" + peak.toFixed(3)
+            + " frames=" + this._micFramesSent + " nonZero=" + this._nonZeroMicFrames
+            + " bytesSent=" + this._bytesSentToHume
+            + " ctx=" + (this.audioCtx ? this.audioCtx.state + "@" + this.audioCtx.sampleRate : "none")); } catch (_) {}
+        }
+      }
+
       if (!this.running) this._maybeEnterListening();
       if (!this.ws || this.ws.readyState !== 1) return;
       const i16 = f32ToInt16LE(f32);
-      const b64 = bytesToBase64(new Uint8Array(i16.buffer));
-      this._send({ type: "audio_input", data: b64 });
+      const bytes = new Uint8Array(i16.buffer);
+      this._send({ type: "audio_input", data: bytesToBase64(bytes) });
+      this._bytesSentToHume += bytes.length;
+
+      // CASE C: we are listening, the mic has streamed a meaningful amount of
+      // NON-SILENT audio to Hume (client-side VAD proxy), yet Hume has returned
+      // NO user_message. Local audio reaches the socket but Hume is not
+      // transcribing it -> almost always an input-format / EVI-config mismatch
+      // (this path sends 48 kHz linear16; Hume's browser reference uses 16 kHz).
+      // Fire ONE non-fatal note; the session stays up so a config fix takes
+      // effect without a reconnect.
+      if (this.running && !this._noTranscriptNoteFired
+          && this._diag.firstUserMessageMs == null
+          && this._nonZeroMicFrames >= 45 && this._micRmsMax > 0.05
+          && this._nowMs() - (this._listeningSinceMs || 0) > 9000) {
+        this._noTranscriptNoteFired = true;
+        this._diag.lastError = "mic audio flowing (rms up to " + this._micRmsMax.toFixed(3)
+          + ", " + this._nonZeroMicFrames + " non-silent frames) but NO Hume user_message";
+        this._diagLog("no_transcript_despite_speech");
+        this.h.onDegraded && this.h.onDegraded(
+          "Your microphone is reaching Hume (audio level " + this._micRmsMax.toFixed(2)
+          + ") but Hume has returned no transcript. This is almost always an EVI "
+          + "audio-input format mismatch — this build sends "
+          + (this.audioCtx ? this.audioCtx.sampleRate : "?") + " Hz linear16. "
+          + "Check the EVI config's expected input / VAD, then reconnect.");
+      }
     }
 
     // ── Hume → browser ──
@@ -854,6 +939,7 @@
       this._epoch += 1;   // void any await still pending in a superseded start()
       this.micOn = false;
       this._micFramesSent = 0;
+      this._micRms = 0;
       this._clearNoAudioWatch();
       this._clearStartWatch();
       this._clearMicFlowWatch();

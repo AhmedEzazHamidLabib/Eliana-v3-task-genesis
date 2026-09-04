@@ -43,7 +43,14 @@
     const clearTimer = d.clearTimer || ((id) => clearTimeout(id));
     const raf = d.raf || root.requestAnimationFrame || ((fn) => setTimer(fn, 16));
     const caf = d.caf || root.cancelAnimationFrame || ((id) => clearTimer(id));
-    const FIRST_WAIT_MS = d.firstWaitMs != null ? d.firstWaitMs : 1400;
+    // Max wait before chunk 0 is force-emitted with no natural boundary yet.
+    // Measured live: a natural sentence/clause boundary almost always lands
+    // first (72-703 ms), so this only bites on a long run-on opener — 700 ms
+    // keeps that case tolerable without ever splitting mid-phrase early.
+    const FIRST_WAIT_MS = d.firstWaitMs != null ? d.firstWaitMs : 700;
+    // chunk 0 gets tighter bounds (smaller mp3 => less to download+decode
+    // before ANY sound); later chunks keep the roomy defaults.
+    const CHUNK_OPTS = d.chunkOpts || { firstChunkSoftChars: 45, firstChunkHardChars: 130 };
     const ttsUrl = d.ttsUrl || "/api/voice/tts";
     const mkChunker = d.createChunker || root.createSpeechChunker || (() => {
       let p = "";
@@ -55,7 +62,7 @@
 
     let replyGen = 0;
     let ctx = null, analyser = null, aBuf = null, ctxResumeErr = null;
-    let chunker = mkChunker();
+    let chunker = mkChunker(CHUNK_OPTS);
     let curGen = -1, chunkIdx = 0, nextToSchedule = 0, playCursor = 0;
     let ended = false, speaking = false, levelRaf = 0, firstWaitTimer = null;
     let turnText = "";                  // the FULL assistant reply text this turn
@@ -245,7 +252,7 @@
       if (levelRaf) { caf(levelRaf); levelRaf = 0; }
       if (speaking) { speaking = false; try { endAssistantSpeech(); } catch (_) {} }
       setAudioLevel(0);
-      chunker = mkChunker(); chunkIdx = 0; nextToSchedule = 0; ended = false; curGen = -1; turnText = "";
+      chunker = mkChunker(CHUNK_OPTS); chunkIdx = 0; nextToSchedule = 0; ended = false; curGen = -1; turnText = "";
       if (why) log("cancelled: " + why);
     }
     function releaseCtx() {
@@ -281,7 +288,7 @@
         cancel("new turn");
         const g = ++replyGen;
         curGen = g; chunkIdx = 0; nextToSchedule = 0; ended = false;
-        chunker = mkChunker(); speaking = true; turnText = ""; lastError = null;
+        chunker = mkChunker(CHUNK_OPTS); speaking = true; turnText = ""; lastError = null;
         completed.clear();
         playCursor = ensureCtx().currentTime;
         return g;

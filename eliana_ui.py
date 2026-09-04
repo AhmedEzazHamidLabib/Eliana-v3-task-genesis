@@ -1333,7 +1333,16 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
             b = await request.json()
         except Exception:
             b = {}
-        if isinstance(b, dict):
+        if isinstance(b, dict) and b.get("breakdown"):
+            # ElevenLabs first-audio wall-clock table from window.__voiceTiming()
+            # — surfaced to the server log so the user's real-hardware run is
+            # captured even without the browser console open. No secrets.
+            bd = b.get("breakdown") or {}
+            print("[VOICE TIMING] eleven first-audio (ms):  "
+                  + "  ".join(f"{k}={v}" for k, v in bd.items() if v is not None)
+                  + f"  | gen_running_at_first_audio={b.get('gen_running_at_first_audio')}",
+                  flush=True)
+        elif isinstance(b, dict):
             print("[VOICE OWNER] "
                   f"provider={b.get('provider')} input={b.get('input_owner')} "
                   f"output={b.get('output_owner')} mic_wanted={b.get('mic_wanted')} "

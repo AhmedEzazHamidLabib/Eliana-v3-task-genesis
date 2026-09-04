@@ -90,5 +90,33 @@ function check(name, cond, detail) {
         && emitted[1] === "The lonely little maritime sentinels have been duly retained.", emitted);
 }
 
+// ── H. first-chunk tighter bounds: chunk 0 breaks at an earlier clause so
+//      FIRST AUDIO starts on a smaller mp3; later chunks keep the roomy default ──
+{
+  const c = createSpeechChunker({ firstChunkSoftChars: 45, firstChunkHardChars: 130 });
+  // a long run-on opener with a comma at ~50 chars, no sentence end yet
+  c.push("Shipping small changes keeps risk low and feedback fast, ");
+  const first = c.drain(false);
+  check("H: chunk 0 breaks at the ~50-char clause (tight first bound)",
+        first.length === 1 && first[0] === "Shipping small changes keeps risk low and feedback fast,", first);
+  // the SAME clause length would NOT break for a later chunk (default soft 90)
+  const c2 = createSpeechChunker({ firstChunkSoftChars: 45, firstChunkHardChars: 130 });
+  c2.push("First sentence done. ");
+  c2.drain(false);                                   // consume chunk 0
+  c2.push("then a medium clause of about sixty chars here, and more text");
+  check("H: a later chunk still waits for the default 90-char soft limit",
+        c2.drain(false).length === 0, c2.peek());
+}
+
+// ── I. default (no first-chunk opts) behaviour is UNCHANGED ──
+{
+  const a = createSpeechChunker();
+  const b = createSpeechChunker({ softChars: 90, hardChars: 220, minChars: 12 });
+  const line = "one two three four five six seven eight nine ten, eleven twelve";
+  a.push(line); b.push(line);
+  check("I: default chunker unchanged with/without explicit opts",
+        JSON.stringify(a.drain(false)) === JSON.stringify(b.drain(false)));
+}
+
 console.log("\n" + (fails === 0 ? "ALL PASS" : fails + " FAIL"));
 process.exit(fails ? 1 : 0);

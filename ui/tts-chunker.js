@@ -21,13 +21,28 @@
     const SOFT = o.softChars != null ? o.softChars : 90;   // look for a clause break past here
     const HARD = o.hardChars != null ? o.hardChars : 220;  // force a word-boundary break past here
     const MIN  = o.minChars  != null ? o.minChars  : 12;   // never emit shorter than this
+    // FIRST chunk only: tighter bounds so audio STARTS sooner and on a smaller
+    // mp3 (the browser must download+decode the whole chunk-0 body before any
+    // sound — measured 130-1300 ms, chunk-0-size dependent). Later chunks keep
+    // the roomier defaults so speech stays natural.
+    const F_SOFT = o.firstChunkSoftChars != null ? o.firstChunkSoftChars : SOFT;
+    const F_HARD = o.firstChunkHardChars != null ? o.firstChunkHardChars : HARD;
 
     const SENTENCE_END = /[.!?…]+["')\]]*(?=\s|$)/;         // a completed sentence
     const CLAUSE_BREAK = /[;:—–,](?=\s)/;                   // a strong clause boundary
 
     let pending = "";
+    let emitted = 0;                                        // chunks produced so far
 
     function take(force) {
+      const r = _take(force);
+      if (r !== null) emitted++;
+      return r;
+    }
+
+    function _take(force) {
+      const soft = emitted === 0 ? F_SOFT : SOFT;           // tighter for chunk 0
+      const hard = emitted === 0 ? F_HARD : HARD;
       const s = pending;
       if (!s.trim()) return null;
 
@@ -40,23 +55,23 @@
         if (chunk.length >= 1) { pending = s.slice(cut).replace(/^\s+/, ""); return chunk; }
       }
       // 2. a strong clause boundary, once we've accumulated a soft minimum
-      if (s.length >= SOFT) {
-        const cb = s.slice(0, HARD).search(CLAUSE_BREAK);
+      if (s.length >= soft) {
+        const cb = s.slice(0, hard).search(CLAUSE_BREAK);
         if (cb >= MIN) { pending = s.slice(cb + 1).replace(/^\s+/, ""); return s.slice(0, cb + 1).trim(); }
       }
       // 3. forced flush (max-wait elapsed / end of stream): emit the whole tail
       //    if it's short enough, else break at the last word boundary
       if (force && s.trim().length >= 1) {
-        if (s.trim().length <= HARD) { pending = ""; return s.trim(); }
-        let br = s.lastIndexOf(" ", HARD);
-        if (br < MIN) br = HARD;
+        if (s.trim().length <= hard) { pending = ""; return s.trim(); }
+        let br = s.lastIndexOf(" ", hard);
+        if (br < MIN) br = hard;
         pending = s.slice(br).replace(/^\s+/, "");
         return s.slice(0, br).trim();
       }
       // 4. hard cap while still streaming: break at the last word boundary
-      if (s.length >= HARD) {
-        let br = s.lastIndexOf(" ", HARD);
-        if (br < MIN) br = HARD;
+      if (s.length >= hard) {
+        let br = s.lastIndexOf(" ", hard);
+        if (br < MIN) br = hard;
         pending = s.slice(br).replace(/^\s+/, "");
         return s.slice(0, br).trim();
       }
