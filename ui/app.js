@@ -303,9 +303,23 @@
       rendered.add(m.id);
       if (VDEBUG && m.role === "user")   // STAGE 6 — canonical text as rendered
         vlog("canonical user turn rendered:", JSON.stringify(m.text), "id=" + m.id);
-      // the canonical turn has arrived — retire ALL optimistic bubbles of this
-      // role (the text path's sendTurn pair; never more than one in practice)
-      box.querySelectorAll(`.msg.${m.role}[data-optimistic="1"]`).forEach(n => n.remove());
+      // the canonical turn has arrived — retire the optimistic bubble(s) it
+      // replaces. Text-path bubbles (sendTurn pair) always retire. A Hume
+      // VIEW projection (data-hume-proj) retires only when THIS canonical text
+      // is the utterance it was projecting — so an earlier canonical turn
+      // loading in can't wrongly clear the current spoken turn's projection.
+      const _canonNorm = (m.text || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      box.querySelectorAll(`.msg.${m.role}[data-optimistic="1"]`).forEach(n => {
+        if (n.dataset.humeProj === "1") {
+          const pn = (n.dataset.humeText || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+          if (m.role === "user" && _canonNorm && pn
+              && (_canonNorm === pn || _canonNorm.startsWith(pn) || pn.startsWith(_canonNorm))) {
+            n.remove();
+          }
+          return;
+        }
+        n.remove();
+      });
       // a canonical USER turn means the spoken utterance is now on screen —
       // drop the Hume "You: …" hint line.
       if (m.role === "user" && voicePending) clearVoiceHint();
@@ -844,6 +858,38 @@
     setVoiceHint("");
   }
 
+  // 2B.6 TASK 1 — project a Hume-transcribed user_message into the visible
+  // transcript. The mounted CLM (/hume/chat/completions) has ALREADY created
+  // the canonical semantic turn for this utterance; this is PURE VIEW. It must
+  // never call /api/chat, run cognition again, or create a second canonical
+  // turn. The projected bubble carries data-optimistic="1" so renderTranscript
+  // retires it the instant the canonical `You · voice` turn lands (one utterance
+  // -> exactly one visible bubble). If that canonical turn never renders (the
+  // pre-2B.6 bug), the projection stays so the user still sees what was heard.
+  let lastHumeUserText = "", lastHumeUserAt = 0;
+  function projectHumeUserBubble(text) {
+    const clean = (text || "").trim();
+    if (!clean) return;
+    const box = $("#transcript");
+    const norm = (s) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const cn = norm(clean);
+    // never double-project the same utterance (Hume replays user_message on
+    // reconnect; partial->final; full-history replay). Skip if a projection OR
+    // an already-rendered canonical user bubble carries this text.
+    for (const n of box.querySelectorAll(".msg.user")) {
+      const bodyText = n.querySelector(".msg-body")?.firstChild?.textContent || "";
+      const t = norm(n.dataset.humeText || bodyText);
+      if (t && cn && (t === cn || t.startsWith(cn) || cn.startsWith(t))) return;
+    }
+    const node = msgNode({ id: "hume-proj-" + Date.now(), role: "user", text: clean,
+                           source: "voice", status: "final", ts: null });
+    node.dataset.optimistic = "1";
+    node.dataset.humeProj = "1";
+    node.dataset.humeText = clean;
+    box.appendChild(node);
+    stickBottom(box);
+  }
+
   const HUME_HANDLERS = {
     onPhase(p) {
       const label = { connecting: "Connecting", listening: "Listening", generating: "Responding",
@@ -864,12 +910,26 @@
     // timer is the safety net if that turn never arrives (suppressed request,
     // backend error) so the line can't linger past the exchange.
     onUser(text) {
-      vlog("onUser (finalized transcript into the CLM/hint path):", JSON.stringify(text));
+      // hume-voice.js already strips bootstrap/prosody/echo before calling us;
+      // re-run the shared cleaner here as defense in depth so a projected
+      // bubble can never show control text or a prosody tail.
+      const V = window.ElianaVoiceText;
+      const clean = ((V && V.cleanTranscript ? V.cleanTranscript(text) : (text || "")) || "").trim();
+      vlog("onUser (Hume real transcript):", JSON.stringify(clean));
       logVoiceOwner(null, "Hume user_message -> Hume calls /hume/chat/completions");
+      if (!clean) return;
+      // dedup a replayed user_message (reconnect / partial->final / state replay)
+      const now = Date.now();
+      if (clean === lastHumeUserText && (now - lastHumeUserAt) < 20000) {
+        vlog("onUser: duplicate Hume user_message ignored (replay guard)");
+        return;
+      }
+      lastHumeUserText = clean; lastHumeUserAt = now;
       voicePending = true;
-      setVoiceHint("You: " + text);
+      setVoiceHint("");                    // the real bubble replaces the interim hint
+      projectHumeUserBubble(clean);        // VIEW ONLY — canonical turn already exists
       if (voiceHintTimer) clearTimeout(voiceHintTimer);
-      voiceHintTimer = setTimeout(clearVoiceHint, 12000);
+      voiceHintTimer = setTimeout(() => { voicePending = false; }, 15000);
     },
     // Eliana's reply is spoken by Hume (audio_output). Register the text for the
     // self-echo guard; no text bubble here — the canonical WS push renders it.
@@ -942,6 +1002,10 @@
     catch (e) { vlog("[hume] start threw:", e && e.message || e); }
     finally { humeBusy = false; reflectVoiceUI(); refreshVoicePill(); }
   }
+  // debug / acceptance harness: drive the Hume transcript-projection path
+  // without a live mic. `window.__humeHandlers.onUser("...")` projects a
+  // You·voice bubble exactly as a real Hume user_message would.
+  window.__humeHandlers = HUME_HANDLERS;
 
   function postVoiceState(patch) {
     try {
@@ -1049,12 +1113,24 @@
       // candidate is substantially just a contiguous run of Eliana's own words,
       // it is echo — DROP it and keep the queue playing. Only materially
       // different speech is a real barge-in that cancels the queue.
-      if (elevenPlayer.isSpeaking()) {
-        const V = window.ElianaVoiceText;
-        if (V && V.isEchoOf && V.isEchoOf(text, elevenPlayer.turnText())) {
-          vlog("[mic] assistant echo during playback — NOT a barge-in, queue continues:", JSON.stringify(text));
+      const V = window.ElianaVoiceText;
+      // echo-danger window = Mia currently speaking, OR the brief tail right
+      // after a spoken segment (the recognizer keeps re-hearing leakage for a
+      // moment). Only inside this window do we run the fuzzy distorted-echo
+      // check — outside it, a deliberate repeat of Eliana's words is real
+      // user speech and must pass (2B.6 TASK 2 / Sequence E).
+      const echoDanger = elevenPlayer.isSpeaking()
+        || (V && V.echoWindowActive && V.echoWindowActive());
+      if (echoDanger && V) {
+        const ref = (elevenPlayer.turnText && elevenPlayer.turnText()) || "";
+        const isEcho = (V.isEchoOf && V.isEchoOf(text, ref))
+          || (V.isFuzzyEchoOf && V.isFuzzyEchoOf(text, ref));
+        if (isEcho) {
+          vlog("[mic] assistant self-echo (distorted) in echo-danger window — NOT a barge-in:", JSON.stringify(text));
           return;
         }
+      }
+      if (elevenPlayer.isSpeaking()) {
         vlog("[mic] barge-in during ElevenLabs playback — cancelling queue + in-flight TTS");
         elevenPlayer.cancel("barge-in");
       }

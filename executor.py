@@ -58,6 +58,7 @@ Permission model (risk-based, not blanket):
 """
 
 import asyncio
+import concurrent.futures as _futures
 import json
 import os
 import random
@@ -1156,6 +1157,29 @@ async def _aiter_sync_gen(make_gen):
         yield item
 
 
+# ── off-path thread isolation (CHECKPOINT 2B.6) ────────────────────────────
+# Off-path work — finalize_turn (the evaluator LLM call blocks ~20-35 s),
+# consolidation, persistence embeddings, memory writes — runs on its OWN
+# bounded pool, NEVER the default asyncio loop executor. 2B.6 root-caused the
+# multi-second "PRE-GEN unaccounted" latency to default-threadpool starvation:
+# finalize_turn holds a default-executor worker for the whole evaluator HTTP
+# call, and after a few rapid turns the next turn's CRITICAL-PATH
+# asyncio.to_thread(_make_context / build_streaming_generation / stream_model)
+# sat in the run-queue behind those blocked workers. Isolating off-path work
+# keeps critical-path to_thread on workers a slow evaluator can never occupy.
+_OFFPATH_EXECUTOR = _futures.ThreadPoolExecutor(
+    max_workers=int(os.getenv("ELIANA_OFFPATH_WORKERS", "4")),
+    thread_name_prefix="eliana-offpath",
+)
+
+
+async def _offpath_to_thread(fn, *args):
+    """asyncio.to_thread equivalent, pinned to the dedicated off-path pool so
+    it can never steal a critical-path worker. A coroutine (not a bare Future)
+    so _spawn_bg / create_task accept it exactly like asyncio.to_thread(...)."""
+    return await asyncio.get_running_loop().run_in_executor(_OFFPATH_EXECUTOR, fn, *args)
+
+
 def _spawn_bg(coro, name: str) -> asyncio.Task:
     """Schedule a background task (off-path evaluator/persistence) and make
     any failure LOUD — a diagnostic requirement: an exception escaping a
@@ -1557,11 +1581,19 @@ async def _pump_conversational(turn: TurnContext, state: ElianaState, system_pro
     tr = trace.bind(turn.trace)
     tr.span_start("final_llm", streamed=True, max_tokens=2200,
                   model_alias=_cm["alias"], provider=_cm["provider"], model=_cm["model"])
+    tr.mark("final_llm.dispatch")   # pump coroutine reached the stream call
+
+    def _open_stream():
+        # pass the bound trace for the TTFT-split marks; tolerate a stream_model
+        # (e.g. a test double) that doesn't accept the optional 4th arg.
+        try:
+            return ec.stream_model(system_prompt, turn.raw_text, 2200, tr)
+        except TypeError:
+            return ec.stream_model(system_prompt, turn.raw_text, 2200)
+
     aborted = None
     try:
-        async for delta in _aiter_sync_gen(
-            lambda: ec.stream_model(system_prompt, turn.raw_text, 2200)
-        ):
+        async for delta in _aiter_sync_gen(_open_stream):
             if turn.status in ("superseded", "force_interrupted"):
                 aborted = turn.status
                 break
@@ -1610,8 +1642,8 @@ def _commit_conversational(turn: TurnContext, state: ElianaState, response: str)
     trace.bind(_tr).mark("evaluator.deferred")
     src_ids = [i for i in (turn.canonical_user_id, turn.canonical_assistant_id) if i]
     turn.pending_eval = _spawn_bg(
-        asyncio.to_thread(ec.finalize_turn, turn.raw_text, response,
-                          turn.history_snapshot, turn.ctx, _tr, turn.turn_version, src_ids),
+        _offpath_to_thread(ec.finalize_turn, turn.raw_text, response,
+                           turn.history_snapshot, turn.ctx, _tr, turn.turn_version, src_ids),
         name=f"finalize-conv-{_tr.turn_id if _tr else '?'}",
     )
     state.pending_post_turn = turn.pending_eval
@@ -1651,6 +1683,10 @@ async def _run_conversational(turn: TurnContext, state: ElianaState):
     turn.route = "CONVERSATIONAL"
     trace.mark("route.forced", mode="CONVERSATIONAL")
 
+    # dispatch marks bracket every critical-path to_thread hop so the trace can
+    # attribute threadpool queue wait (dispatch -> span .start) separately from
+    # the work itself — this is where the old "PRE-GEN unaccounted" time hid.
+    trace.bind(turn.trace).mark("ctx.dispatch")
     bundle = await asyncio.to_thread(_make_context, "CONVERSATIONAL", turn, state)
     if not _committed(turn):     # superseded during retrieval -> leave no trace
         return
@@ -1662,6 +1698,7 @@ async def _run_conversational(turn: TurnContext, state: ElianaState):
     turn.ctx["prosody"] = bundle.prosody
     turn.history_snapshot = bundle.history_pairs
     _tr_pa = trace.bind(turn.trace)
+    _tr_pa.mark("prompt_assembly.dispatch")
     _tr_pa.span_start("prompt_assembly")
     try:
         system_prompt = await asyncio.to_thread(
@@ -1874,7 +1911,7 @@ async def _run_thinking(turn: TurnContext, state: ElianaState, ack: bool,
 
     trace.mark("evaluator.deferred")
     turn.pending_eval = _spawn_bg(
-        asyncio.to_thread(eliana_thinking.run_pending_finalize),
+        _offpath_to_thread(eliana_thinking.run_pending_finalize),
         name=f"finalize-thinking-{_tr.turn_id if _tr else '?'}",
     )
     state.pending_post_turn = turn.pending_eval
@@ -1976,7 +2013,7 @@ async def _run_task(turn: TurnContext, session: Session, state: ElianaState, ack
     trace.mark("evaluator.deferred")
     _tr = turn.trace
     turn.pending_eval = _spawn_bg(
-        asyncio.to_thread(eliana_task.run_pending_finalize),
+        _offpath_to_thread(eliana_task.run_pending_finalize),
         name=f"finalize-task-{_tr.turn_id if _tr else '?'}",
     )
     state.pending_post_turn = turn.pending_eval

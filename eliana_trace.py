@@ -213,6 +213,31 @@ class TurnTrace:
                 "ctx_stores_duration": ms(self.span_dur("ctx.stores")),
                 "embed_duration_total": ms(self._span_dur_all("embed")),
                 "prompt_assembly_duration": ms(self.span_dur("prompt_assembly")),
+                # 2B.6 fine-grained PRE-GEN + TTFT attribution
+                "ctx_threadpool_queue_wait": ms(
+                    (self.first_t("context_build.start") or 0) - (self.first_t("ctx.dispatch") or 0)
+                    if self.first_t("ctx.dispatch") is not None
+                    and self.first_t("context_build.start") is not None else None),
+                "ctx_to_prompt_assembly_gap": ms(
+                    (self.first_t("prompt_assembly.start") or 0) - (self.first_t("context_build.end") or 0)
+                    if self.first_t("context_build.end") is not None
+                    and self.first_t("prompt_assembly.start") is not None else None),
+                "prompt_assembly_to_dispatch_gap": ms(
+                    (self.first_t("final_llm.start") or 0) - (self.first_t("prompt_assembly.end") or 0)
+                    if self.first_t("prompt_assembly.end") is not None
+                    and self.first_t("final_llm.start") is not None else None),
+                "ttft_local_dispatch_prep": ms(
+                    (self.first_t("final_llm.provider_dispatch") or 0) - (self.first_t("final_llm.dispatch") or 0)
+                    if self.first_t("final_llm.dispatch") is not None
+                    and self.first_t("final_llm.provider_dispatch") is not None else None),
+                "ttft_provider_connect": ms(
+                    (self.first_t("final_llm.stream_open") or 0) - (self.first_t("final_llm.provider_dispatch") or 0)
+                    if self.first_t("final_llm.provider_dispatch") is not None
+                    and self.first_t("final_llm.stream_open") is not None else None),
+                "ttft_provider_to_first_token": ms(
+                    (self.first_t("final_llm.first_token") or 0) - (self.first_t("final_llm.stream_open") or 0)
+                    if self.first_t("final_llm.stream_open") is not None
+                    and self.first_t("final_llm.first_token") is not None else None),
                 "pre_generation_total": ms(pre_gen),
                 "ack_at": ms(self.first_t("ack.emitted")),
                 # final_llm_ttft is ONLY reported when a generative LLM ran;
@@ -301,23 +326,54 @@ class TurnTrace:
         # reconcile the PRE-GENERATION window: everything from turn_lock.acquired
         # to final_llm.start should add up to pre_generation_total.
         pg = g.get("pre_generation_total")
+
+        # ── 2B.6 fine-grained PRE-GENERATION attribution ──────────────────
+        # threadpool queue wait = dispatch mark (on the loop) -> span .start
+        # (inside the worker). LOCAL dispatch prep + UPSTREAM provider TTFT are
+        # split by the stream_model marks. What remains "unaccounted" after all
+        # of this is genuine event-loop scheduling jitter and should be small.
+        def gap(a: str, b: str):
+            ta, tb = self.first_t(a), self.first_t(b)
+            return None if (ta is None or tb is None) else round((tb - ta) * 1000, 1)
+
+        ctx_queue = gap("ctx.dispatch", "context_build.start")
+        ctx_to_pa = gap("context_build.end", "prompt_assembly.start")
+        pa_to_gen = gap("prompt_assembly.end", "final_llm.start")
+        # TTFT breakdown — these are AFTER final_llm.start, i.e. inside
+        # final_llm_ttft, not inside pre_generation_total.
+        gen_prep = gap("final_llm.dispatch", "final_llm.provider_dispatch")
+        prov_connect = gap("final_llm.provider_dispatch", "final_llm.stream_open")
+        prov_ttft = gap("final_llm.stream_open", "final_llm.first_token")
+
+        def qrow(label, v):
+            return f"  {label:<44} {'     n/a ' if v is None else f'{v:>9.1f}'} ms"
+
         acct = sum(v for v in (g.get("intent_detector_duration"),
                                g.get("context_build_duration"),
-                               g.get("prompt_assembly_duration")) if v)
+                               g.get("prompt_assembly_duration"),
+                               ctx_queue, ctx_to_pa, pa_to_gen) if v)
         unexplained = None if pg is None else round(pg - acct, 1)
         lines += [
             row("intent detector (local)", "intent_detector_duration"),
             row("router / classifier LLM", "router_duration"),
+            qrow("ctx threadpool queue wait", ctx_queue),
             row("context build (retrieval+embed, to_thread)", "context_build_duration"),
             row("  - query embedding", "ctx_embed_duration"),
             row("  - memory / user-model / narrative", "memory_duration"),
             row("  - relationship / self / threads", "ctx_stores_duration"),
             row("  - embedding calls (summed, all)", "embed_duration_total"),
+            qrow("ctx.end -> prompt assembly (loop + pa queue)", ctx_to_pa),
             row("prompt assembly (to_thread)", "prompt_assembly_duration"),
+            qrow("prompt assembly -> generation dispatch", pa_to_gen),
             "  internal-state/reflection                folded into final generation call",
             row("PRE-GENERATION TOTAL", "pre_generation_total"),
-            f"  {'PRE-GEN unaccounted (lock wait / scheduling)':<44} "
+            f"  {'PRE-GEN unaccounted (loop jitter, residual)':<44} "
             + ("     n/a " if unexplained is None else f"{unexplained:>9.1f}") + " ms",
+            bar,
+            "  FINAL-LLM TTFT breakdown (local dispatch vs UPSTREAM provider):",
+            qrow("local dispatch prep (to stream_model)", gen_prep),
+            qrow("provider connect + headers (UPSTREAM)", prov_connect),
+            qrow("provider gen -> first token (UPSTREAM)", prov_ttft),
             row("ack emitted at", "ack_at"),
             row("final LLM TTFT", "final_llm_ttft"),
             row("final LLM wallclock", "final_llm_wallclock"),

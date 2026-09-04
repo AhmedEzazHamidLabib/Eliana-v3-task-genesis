@@ -240,6 +240,39 @@
     return best >= Math.max(2, Math.ceil(cTok.length * 0.8));
   }
 
+  // FUZZY self-echo (2B.6 TASK 2). Live browser STT distorts Eliana's speaker
+  // leakage badly enough that `isEchoOf`'s contiguous run misses it:
+  //   assistant "you poke at continuity"  ->  STT "one in poker continuity"
+  // (word substitution + filler insertion + reorder tolerance). This is a
+  // CONSERVATIVE bag match, length-weighted so the short filler words STT sprays
+  // in ("one", "in", "a", "the") barely count and the real content words
+  // dominate. The CALLER MUST gate this to the echo-danger window (Eliana
+  // speaking, or the ~1.6 s tail) — outside it, a deliberate repeat of her
+  // words is genuine user speech and must pass. A genuinely different barge-in
+  // ("No, stop. That's not what I meant.") shares ~no content tokens -> ~0.
+  function isFuzzyEchoOf(text, reference) {
+    const rTok = _tok(reference), cTok = _tok(text);
+    if (cTok.length < 2 || cTok.length > 12 || rTok.length < 2) return false;
+    if (isEchoOf(text, reference)) return true;   // exact/contiguous already caught
+    const used = new Array(rTok.length).fill(false);
+    let matchedLen = 0, totalLen = 0, contentMatches = 0;
+    for (const c of cTok) {
+      totalLen += c.length;
+      for (let j = 0; j < rTok.length; j++) {
+        if (!used[j] && _tokEq(c, rTok[j])) {
+          used[j] = true; matchedLen += c.length;
+          if (c.length >= 4) contentMatches++;
+          break;
+        }
+      }
+    }
+    if (totalLen === 0) return false;
+    const weighted = matchedLen / totalLen;
+    // need most of the "weight" of the utterance to be Eliana's words AND at
+    // least two real content words (not just shared stopwords).
+    return weighted >= 0.62 && contentMatches >= 2;
+  }
+
   // Shared with ui/app.js (browser Web Speech path) so BOTH voice engines strip
   // synthetic greeting-control text + trailing prosody annotations identically,
   // before anything reaches a preview / the utterance buffer / sendTurn / a
@@ -249,7 +282,7 @@
   const voiceClean = (raw) => stripSelfEcho(cleanTranscript(raw));
   global.ElianaVoiceText = {
     cleanTranscript, stripBootstrap, stripProsody, voiceClean,
-    stripSelfEcho, isEchoOf, registerAssistantSpeech, endAssistantSpeech, echoWindowActive,
+    stripSelfEcho, isEchoOf, isFuzzyEchoOf, registerAssistantSpeech, endAssistantSpeech, echoWindowActive,
     _echoConfig: ECHO,
   };
 

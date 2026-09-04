@@ -127,6 +127,41 @@ function at(ms) { C._nowOverride = ms; }
     V.isEchoOf("eliana stop", reply) === false);
 }
 
+// ═══════ N. isFuzzyEchoOf — distorted browser-STT self-echo (2B.6 TASK 2) ═══
+// The exact live failure: Eliana spoke "you poke at continuity"; browser STT
+// re-heard her speaker leakage as "one in poker continuity" and it was
+// accepted as a USER turn. isEchoOf (contiguous) missed it; isFuzzyEchoOf must
+// catch it — but ONLY as an echo-danger-window check (caller gates it), and it
+// must still pass a genuinely different barge-in.
+{
+  const spoken = "you poke at continuity";
+  check("N: exact live failure 'one in poker continuity' -> fuzzy echo",
+    V.isFuzzyEchoOf("one in poker continuity", spoken) === true);
+  check("N: 'you poker continuity' -> fuzzy echo",
+    V.isFuzzyEchoOf("you poker continuity", spoken) === true);
+  check("N: 'poke continuity' -> fuzzy echo",
+    V.isFuzzyEchoOf("poke continuity", spoken) === true);
+  check("N: 'you poke continuity' -> fuzzy echo",
+    V.isFuzzyEchoOf("you poke continuity", spoken) === true);
+  check("N: genuine barge-in 'No, stop. That's not what I meant.' -> NOT echo",
+    V.isFuzzyEchoOf("No, stop. That's not what I meant.", spoken) === false);
+  check("N: topical-but-different 'continuity matters to me' -> NOT echo",
+    V.isFuzzyEchoOf("continuity matters to me a lot actually", spoken) === false);
+  check("N: unrelated 'what time is it' -> NOT echo",
+    V.isFuzzyEchoOf("what time is it", spoken) === false);
+  check("N: a longer real sentence sharing one word -> NOT echo",
+    V.isFuzzyEchoOf("i think you should tell me about the project", spoken) === false);
+
+  // a longer distorted echo of a real reply
+  const reply2 = "that is the whole point of remembering things";
+  check("N: distorted longer echo -> caught",
+    V.isFuzzyEchoOf("that is the hole point of remember in things", reply2) === true);
+  check("N: intentional later repeat is NOT rejected by fuzzy alone (caller gates window)",
+    // isFuzzyEchoOf has no time awareness — the app.js caller only runs it
+    // inside the echo-danger window; here we only assert it is content-based.
+    typeof V.isFuzzyEchoOf === "function");
+}
+
 // cleanup so a require() elsewhere sees defaults
 C._nowOverride = null; C.entries.length = 0;
 

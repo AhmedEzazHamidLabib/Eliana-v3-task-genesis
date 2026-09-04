@@ -72,5 +72,53 @@ txt = build().render()
 check("render shows the 'PRE-GEN unaccounted' reconciliation line", "PRE-GEN unaccounted" in txt)
 check("render shows the query-embedding sub-row", "query embedding" in txt)
 
+
+# ── 2B.6: threadpool queue wait + local-vs-upstream TTFT split ──────────────
+def build_full(ctx_queue_s=0.20, pa_queue_s=0.0, gen_prep_s=0.0,
+               connect_s=0.15, ttft_s=1.10):
+    t = T.TurnTrace("voice", "hello")
+    t.mark("turn_lock.acquired")
+    t.span_start("intent_detector"); t.span_end("intent_detector", result="CONVERSATIONAL")
+    t.mark("ctx.dispatch")
+    time.sleep(ctx_queue_s)                      # threadpool queue wait
+    t.span_start("context_build", mode="CONVERSATIONAL")
+    t.span_start("ctx.embed"); time.sleep(0.05); t.span_end("ctx.embed")
+    t.span_end("context_build")
+    t.mark("prompt_assembly.dispatch")
+    time.sleep(pa_queue_s)
+    t.span_start("prompt_assembly"); time.sleep(0.02); t.span_end("prompt_assembly")
+    t.span_start("final_llm", streamed=True)     # END of pre-generation
+    t.mark("final_llm.dispatch")
+    time.sleep(gen_prep_s)
+    t.mark("final_llm.provider_dispatch")
+    time.sleep(connect_s)
+    t.mark("final_llm.stream_open")
+    time.sleep(ttft_s)
+    t.mark("final_llm.first_token")
+    return t
+
+
+tf = build_full()
+sf = tf.summary()["stages_ms"]
+check("ctx threadpool queue wait is measured (~200ms)",
+      sf["ctx_threadpool_queue_wait"] is not None and 180 <= sf["ctx_threadpool_queue_wait"] <= 320,
+      str(sf["ctx_threadpool_queue_wait"]))
+check("provider connect (UPSTREAM) is measured (~150ms)",
+      sf["ttft_provider_connect"] is not None and 120 <= sf["ttft_provider_connect"] <= 260,
+      str(sf["ttft_provider_connect"]))
+check("provider -> first token (UPSTREAM) is measured (~1.1s)",
+      sf["ttft_provider_to_first_token"] is not None and sf["ttft_provider_to_first_token"] >= 1000,
+      str(sf["ttft_provider_to_first_token"]))
+ftxt = tf.render()
+check("render splits local dispatch prep vs UPSTREAM provider time",
+      "UPSTREAM" in ftxt and "local dispatch prep" in ftxt and "ctx threadpool queue wait" in ftxt)
+# with the queue wait now named, PRE-GEN unaccounted collapses toward ~0
+acct3 = sum(v for v in (sf["intent_detector_duration"], sf["ctx_threadpool_queue_wait"],
+                        sf["context_build_duration"], sf["ctx_to_prompt_assembly_gap"],
+                        sf["prompt_assembly_duration"], sf["prompt_assembly_to_dispatch_gap"]) if v)
+check("naming the queue wait collapses PRE-GEN unaccounted (< 15ms)",
+      abs(sf["pre_generation_total"] - acct3) < 15,
+      f"pg={sf['pre_generation_total']} accounted={acct3}")
+
 print("\n" + ("ALL PASS" if fails == 0 else f"{fails} FAIL"))
 sys.exit(1 if fails else 0)

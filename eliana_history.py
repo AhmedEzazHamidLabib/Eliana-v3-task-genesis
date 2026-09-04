@@ -116,6 +116,46 @@ def is_revision(prev_norm: str, new_norm: str) -> bool:
     return shorter >= 8 and len(common) >= 0.72 * shorter
 
 
+def _token_set_ratio(a: str, b: str) -> float:
+    ta, tb = set(a.split()), set(b.split())
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+def detect_repetition(current_text: str, prior_user_texts: list[str],
+                      *, window: int = 4, threshold: float = 0.86) -> "Optional[dict]":
+    """Deterministic (no LLM): is `current_text` a substantial repeat of a
+    recent USER utterance? `prior_user_texts` is oldest->newest, NOT including
+    the current one. Returns None, or:
+        {"count": <how many of the last `window` user turns match, incl. this>,
+         "gap":   <turns since the nearest matching one, 1 = immediately prior>,
+         "prior": <the nearest matching prior text>}
+    Used by BOTH the generation prompt (react to the repeat) and the evaluator
+    (penalise a paraphrased-same answer). A near-duplicate that is really a
+    transcript revision is caught by is_revision and excluded."""
+    cur = normalize_turn_text(current_text)
+    if len(cur) < 4:
+        return None
+    recent = [t for t in (prior_user_texts or []) if t][-window:]
+    matches, nearest_gap, nearest_prior = 0, None, None
+    for i, raw in enumerate(reversed(recent)):  # i = 0 -> immediately prior
+        pn = normalize_turn_text(raw)
+        if not pn or is_revision(pn, cur) and pn != cur and cur.startswith(pn):
+            continue  # a fuller continuation, not a repeat
+        same = pn == cur
+        ratio = 1.0 if same else _token_set_ratio(cur, pn)
+        near_prefix = (len(cur) >= 8 and len(pn) >= 8
+                       and len(os.path.commonprefix([cur, pn])) >= 0.8 * min(len(cur), len(pn)))
+        if same or ratio >= threshold or near_prefix:
+            matches += 1
+            if nearest_gap is None:
+                nearest_gap, nearest_prior = i + 1, raw
+    if not matches:
+        return None
+    return {"count": matches + 1, "gap": nearest_gap, "prior": nearest_prior}
+
+
 # ─────────────────────────────────────────────────────────────────────────
 # "Is this a substantive semantic turn?" — used to keep fillers /
 # premature-endpoint fragments / bare acks out of continuity views and out

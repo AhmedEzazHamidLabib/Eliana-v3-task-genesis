@@ -13,7 +13,7 @@ launching games, browsing to URLs, file operations, and (later)
 drafting/monitoring email via MCP connectors. See "Cognitive
 Architecture" below.
 
-## Current Phase: ONE branch (`main`), voice path WORKS end-to-end on real hardware — next is CHECKPOINT 2B.6 (runtime/behavior polish)
+## Current Phase: ONE branch (`main`), voice path WORKS end-to-end on real hardware — CHECKPOINT 2B.6 landed (transcript projection · fuzzy echo · latency attribution · persistence race · repetition · anti-AI evaluator); a live speaker+mic run is the remaining validation. Do NOT begin CHECKPOINT 3.
 
 A Hume EVI voice interface exists (see "Hume Voice Integration"). Typed
 input (`python executor.py`) is fully working. The original prototype goal
@@ -355,6 +355,258 @@ real utterance · greeting / bootstrap suppression (once per session) · Session
 architecture · evaluator OFF-PATH · ONE deduplicated embedding · ONE streamed
 conversational generation call · avatar cp4 / renderer · `main` as the only
 working branch. **Do not push.**
+
+### Done — CHECKPOINT 2B.6: Hume visible transcript projection · ElevenLabs fuzzy self-echo · PRE-GEN latency attributed + off-path thread isolation · relationship.jsonl WinError-5 fix · sharp repetition handling · harsh anti-AI evaluator (2026-09-04)
+
+**`ui/app.js` + `ui/hume-voice.js` + `eliana_memory.py` + `eliana_history.py` +
+`eliana_conversational.py` + `eliana_evaluator.py` + `eliana_trace.py` +
+`executor.py`. NO change to the CLM / websocket / PCM / ngrok / voice-owner
+architecture (all VERIFIED working on real hardware — do not reopen), the JSON
+evaluator schema, affect mechanics, the ONE-deduped-embedding /
+ONE-streamed-generation / evaluator-OFF-PATH invariants, routing, Hume/ElevenLabs
+transport, or the avatar. On `main`. NO new LLM call.**
+
+**1. HUME `You · voice` transcript now appears in the UI (TASK 1 — VIEW ONLY).**
+*Root cause:* `ui/app.js` `HUME_HANDLERS.onUser` only set a `#partial-transcript`
+hint and relied on the canonical WS `state` push to render the user bubble; on
+the Hume path that canonical user bubble was not landing in the visible
+transcript, so the utterance reached cognition + canonical history but the user
+saw nothing. *Fix:* `onUser` now calls `projectHumeUserBubble(text)` — a
+VIEW-ONLY optimistic `.msg.user` node (`data-optimistic="1"`,
+`data-hume-proj="1"`, source `voice`). It **never** calls `/api/chat`, runs
+cognition, or creates a second canonical turn (the mounted CLM
+`/hume/chat/completions` already made the one canonical turn). `renderTranscript`
+retires the projection when the matching canonical `You · voice` turn renders
+(text-matched so an earlier canonical turn loading in can't wrongly clear the
+current one); if that canonical turn never renders, the projection stays so the
+user still sees what was heard. Dedup against **replayed** `user_message`
+(reconnect / partial→final / full-history replay): a same-text guard (20 s) +
+a DOM scan that skips projection when any existing user bubble (projection OR
+canonical) already carries the utterance. Bootstrap / prosody-tail text is
+re-stripped in `onUser` (`ElianaVoiceText.cleanTranscript`) as defense in depth.
+New debug hook `window.__humeHandlers` drives this path without a mic.
+*Verified (browser automation, no mic):* `onUser("Testing visible Hume
+transcription.")` → exactly ONE `You · voice` bubble, `/api/chat` calls = 0;
+replaying it twice + `"Speak your greeting to the user."` + a `{prosody}` tail →
+still one "Testing…" bubble + one "that is wild" bubble, greeting text never
+projected; near-duplicate (case/punctuation) deduped; a genuinely new utterance
+projects. Proof the canonical Hume turn stays exactly once: `_conversation_view`
+reads `state.history` (unchanged); the projection has a non-canonical id and is
+retired, not added, when the canonical turn renders.
+
+**2. ElevenLabs distorted self-echo / barge-in (TASK 2).** *Root cause:* live
+browser STT mangles Eliana's speaker leakage past what the contiguous-run
+`isEchoOf` catches — she spoke `"you poke at continuity"`, STT produced
+`"one in poker continuity"` (word substitution + filler insertion), and that
+distorted fragment was accepted as a USER turn. *Fix:* new
+`ElianaVoiceText.isFuzzyEchoOf(text, reference)` — a **length-weighted fuzzy bag
+match** (each candidate token fuzzy-equal, `_tokEq` = exact or edit-distance-1,
+to some reference token; short STT filler words barely count; requires ≥ 0.62 of
+the utterance "weight" to be her words AND ≥ 2 real content words; utterance
+capped at 12 tokens). Wired into `ui/app.js` `mic-session.submitTurn` **only
+inside the echo-danger window** — `elevenPlayer.isSpeaking()` OR
+`ElianaVoiceText.echoWindowActive()` (the ~1.6 s tail after a spoken segment) —
+so a deliberate repeat of her words AFTER the window is still real user speech.
+Runs BEFORE the visible bubble / `/api/chat` / canonical history / evaluator /
+affect. Browser-STT path ONLY; Hume's server-side STT does not inherit it.
+*Regression:* `test_selfecho.js` section N reproduces the exact live phrase +
+the variants (`"you poker continuity"`, `"poke continuity"`, `"you poke
+continuity"`) → all rejected; `"No, stop. That's not what I meant."`,
+topical-but-different, and unrelated speech → all accepted; a longer distorted
+echo caught. Real barge-in (`elevenPlayer.cancel("barge-in")`) unchanged for
+materially different speech.
+
+**3. PRE-GENERATION "unaccounted" latency — ROOT CAUSE FOUND, not relabelled
+(TASK 3).** *Root cause:* off-path `finalize_turn` (the evaluator LLM call
+blocks ~20-35 s) + consolidation + persistence ran on the **default asyncio loop
+executor** — the SAME pool the critical path's `asyncio.to_thread(_make_context
+/ build_streaming_generation)` uses. After a few rapid turns the default pool
+(`min(32, cpu+4)` workers) had several workers parked in blocked evaluator HTTP
+calls, so the next turn's context-build `to_thread` sat in the run-queue for
+seconds — invisible inside `PRE-GENERATION TOTAL`. *Fix:* a dedicated bounded
+`executor._OFFPATH_EXECUTOR` (`ThreadPoolExecutor(max_workers=4)`,
+`ELIANA_OFFPATH_WORKERS`); all three off-path finalizers (conv / thinking / task)
+now run via `_offpath_to_thread` (a coroutine wrapping
+`loop.run_in_executor(_OFFPATH_EXECUTOR, …)`), so a slow evaluator can never
+occupy a critical-path worker. *Attribution:* `_run_conversational` emits
+`ctx.dispatch` / `prompt_assembly.dispatch` marks around every critical-path
+`to_thread` hop; the pump emits `final_llm.dispatch`. `eliana_trace.render()`
+now prints `ctx threadpool queue wait`, `ctx.end -> prompt assembly`,
+`prompt assembly -> generation dispatch`, and a separate **FINAL-LLM TTFT
+breakdown** (see TASK 5). With the queue wait named, `PRE-GEN unaccounted`
+collapses to ~0 (`test_pregen_trace.py` asserts `< 15 ms`). The realtime
+cognition invariant is unchanged: local intent → ONE deduped embedding → ONE
+streamed generation → deltas straight to transport; evaluator / persistence /
+affect OFF-PATH.
+
+**4. `relationship.jsonl.tmp` `[WinError 5]` persistence race (TASK 4).** *Root
+cause:* (a) EVERY write to a store used the same `<name>.tmp` path, so two
+consecutive off-path finalizers writing the same store could stamp on each
+other's temp file; (b) on Windows `os.replace(tmp, dest)` fails with EACCES
+while ANOTHER handle to `dest` is open without `FILE_SHARE_DELETE` — and reads
+are deliberately unlocked (`_read_jsonl` opens `dest` plain), so an off-path
+retrieval reading `relationship.jsonl` at the moment a finalizer replaced it
+raced. *Fix (`eliana_memory.py`):* `_unique_tmp(path)` = `.<name>.<pid>.<uuid>.tmp`
+(never collides) + `_atomic_replace(tmp, dest)` — bounded retry (8× over ~0.7 s)
+over the transient `WinError 5 / 32 / EACCES` window; on final failure the unique
+tmp is cleaned up. `_read_jsonl` gets a matching short retry for the symmetric
+open-side sharing violation. Applied to `_write_jsonl` + `save_affect_state`;
+`wipe()` now globs the unique-tmp pattern. Still fully atomic, still serialized
+by `_WRITE_LOCK`, off-path work stays genuinely off-path (no next-turn barrier).
+`test_canonical_history.py` still green (its persistence-failure case now shows
+the unique-tmp name).
+
+**5. Terra local-dispatch vs UPSTREAM provider TTFT (TASK 5).**
+`eliana_conversational.stream_model(system, user, max_tokens, tr=None)` records
+`final_llm.provider_dispatch` (just before the HTTP request is issued),
+`final_llm.stream_open` (response object returned — headers in), and
+`final_llm.first_token`. The pump passes its bound trace (defensively — a
+3-arg test double still works). The render splits `local dispatch prep (to
+stream_model)` vs `provider connect + headers (UPSTREAM)` vs `provider gen ->
+first token (UPSTREAM)`. **Result on the checkpoint's own numbers: the multi-
+second TTFT is UPSTREAM** (Terra's own generation latency, API-variable, ~5-6 s
+in the bad turns) — local dispatch prep is ~0. Per TASK 5's rule this is
+**reported, not fake-fixed**: no extra call, no buffering, the ONE streamed
+generation architecture untouched. `summary()["stages_ms"]` exposes
+`ttft_local_dispatch_prep` / `ttft_provider_connect` /
+`ttft_provider_to_first_token` for `window.__voiceTiming()`.
+
+**6. Hume clunkiness (TASK 6).** The trace changes above give the local
+attribution for a Hume turn too (Hume CLM turns go through the identical
+`_run_conversational` path); a dedicated `request_received -> first_hume_audio`
+wall-clock mark already exists (`hume.audio_first`). **Still needs the user's
+live capture** — the local buckets are now all named, so the next real Hume run
+will show immediately whether any local gap exists or the "clunkiness" is
+entirely upstream Terra TTFT + Hume TTS. The working Hume transport was NOT
+restructured.
+
+**7. Repetition changes the conversational move (TASK 7).**
+`eliana_history.detect_repetition(current, prior_user_texts)` — deterministic,
+no LLM: normalized-text match / high token-set overlap / near-prefix against the
+last ~4 user turns, excluding a transcript-revision continuation. Returns
+`{count, gap, prior}`. `eliana_conversational.build_generation_prompt` injects a
+`[REPETITION — deterministic detector]` block when it fires ("do not answer it
+as if new, do not paraphrase your earlier answer; the repeat is itself new
+information — work out why and respond to THAT; usually the natural reply is
+short"). `CONVERSATIONAL_CONTINUITY` ("UNDERSTAND THE MOVE") gains a matching
+one-paragraph clause. The invariant enforced is **repeated input → updated
+interpretation → updated response**, never → paraphrased same response.
+
+**8/9. Harsh anti-AI conversational evaluation (TASKS 8 + 9) —
+`eliana_evaluator.EVALUATOR_PROMPT`, off-path, JSON schema + affect mechanics
+UNCHANGED, NO new evaluator call.**
+- New responsibility **7.C2 ANTI-ASSISTANT SCREEN** — a CORE part of the
+  `agi` / `response_quality` judgment. Screens for: did she respond to the
+  actual MOVE or just the literal words; would a person who lived the prior
+  turns say THIS; over-completeness where brevity was natural; EXHIBITING
+  personhood vs TALKING ABOUT it. Enumerates the serious defects — narrating
+  continuity instead of remembering; reflexive validation/reassurance
+  ("I'm glad you asked", "that makes sense", "it's understandable", "I'm here
+  for you"); assistant-analysis cadence ("what I'm hearing is", "the key thing
+  is"); restating the user; explaining her own social read instead of acting on
+  it; automatic warmth / automatic softening / automatic apology;
+  customer-service or therapist cadence with no such context; the symmetric
+  "acknowledge → explain → reassure" shape; meta-vocabulary ("our conversation",
+  "our rapport", "continuity"); the same strategy two turns running.
+  "Coherence is not personhood. Politeness is not personhood. Empathy phrases
+  are not empathy. Mentioning memory is not continuity." A generic-assistant
+  reply does NOT earn `agi >= 0.70` on coherence/kindness/correctness.
+- **REPETITION AS EVIDENCE** rule: user repeats + Eliana substantially
+  regenerates/paraphrases her prior answer → MAJOR failure, cap `agi` ~0.40-0.50
+  (worse the closer the paraphrase); consecutive occurrences → `agi` may fall
+  below 0.30; `response_quality` heavily penalised; a short pattern-aware reply
+  is the CORRECT move and scores well above the paraphrase. Backed by a
+  deterministic `REPEATED-UTTERANCE FLAG:` line in `_build_evaluator_input`
+  (from `detect_repetition`).
+- **Explicit `agi` bands** added to responsibility 7.F (0.90-1.00 exceptional
+  autonomous … 0.40-0.59 strong AI-assistant signature … 0.00-0.19 severe
+  template reply). A casual reply carrying several unforced assistantisms is
+  "heavily taxed on `agi` even if warm, coherent and correct".
+- **DO NOT OVERCORRECT** guard: the fix is fresh situation-specific judgment,
+  NOT performed edginess — do not reward disagreement / rudeness / sarcasm /
+  swearing / brevity as inherently human; a constant-sass persona is as much a
+  performance as constant-helpfulness. "The failure is not kindness; the failure
+  is AUTOMATIC kindness." The honesty constraint is preserved (never a demand to
+  falsely claim biological humanity).
+- `next_turn_feedback` guidance rewritten to demand SPECIFIC, named,
+  actionable corrections ("you answered the repeated question as if new and
+  reused the warm framing — react to the pattern next turn"), never "be more
+  natural".
+
+**10. Tests (TASK 10).** New `test_repetition_antiai.py` — Part 1 (no API):
+`detect_repetition` behaviour (immediate / N-turns-back / third occurrence /
+non-repeat / continuation-not-a-repeat / near-paraphrase), the `[REPETITION]`
+prompt block wiring, and every new evaluator-prompt string (7.C2, the bands,
+DO NOT OVERCORRECT, the honesty clause, the `REPEATED-UTTERANCE FLAG`, schema
+intact). Part 2 (real `gpt-5.6-terra` evaluator): a repeated-verbatim warm
+answer scores `agi 0.42 / rq 0.40`; the pattern-aware `"You literally just
+asked me that."` scores `agi 0.90 / rq 0.91`; a third consecutive warm
+paraphrase → `agi 0.27`; a therapy-speak stack answering "I'm tired." →
+`agi 0.28` vs a plain `"Then why are you still up?"` → `agi 0.78`; a genuinely
+fitting warm reply to real grief → `agi 0.72` (NOT punished for kindness).
+`test_selfecho.js` +section N (TASK 2). `test_pregen_trace.py` extended with
+the threadpool-queue-wait + local-vs-UPSTREAM-TTFT attribution + the
+"naming the queue wait collapses PRE-GEN unaccounted" reconciliation.
+
+**11. Response variation (TASK 11) — deferred to a live pass.** No randomness
+theatre was added; the evaluator's "same strategy two turns running" penalty
+(7.C2) and the repetition rules are the mechanism. Needs several real
+conversational runs to inspect; the offline behaviour is covered by TASK 10.
+
+**Before / after (real evaluator, this checkpoint):**
+
+| input (history) | reply | agi | rq |
+|---|---|---|---|
+| "Do you want to be my friend?" (asked once already) | "Yeah, I really do. We've already got the beginnings of a friendship here, and I value the continuity we've built up." | **0.42** | 0.40 |
+| same | "You literally just asked me that." | **0.90** | 0.91 |
+| asked 3× | warm paraphrase again | **0.27** | — |
+| "I'm tired." | "That sounds really exhausting, and it's completely understandable that you feel that way. I'm here for you. The key thing is to make sure you're getting enough rest." | **0.28** | — |
+| "I'm tired." | "Then why are you still up?" | **0.78** | — |
+| "My dog died this morning." | "Oh no. I'm sorry — that's a real loss. How old was he?" | **0.72** | — |
+
+**Test results:** JS — `test_selfecho` (incl. N), `test_voicefix`,
+`test_voice_owner`, `test_tts_chunker`, `test_eleven_queue`, `test_hume_startup`,
+`test_mic_intent`, `test_voice_status`, `test_voice_listen_during_tts` — ALL
+PASS. PY — `test_repetition_antiai` (Part 1 + real Part 2), `test_pregen_trace`
+(extended), `test_deterministic`, `test_clm_parse`, `test_canonical_history`,
+`test_consolidation`, `test_affect`, `test_evaluator_model`,
+`test_evaluator_reasoning` (Part 1 + real Part 2), `test_aec_trace_crash`,
+`test_thinking_escalation`, `test_turn_taking`, `test_session_integrity`,
+`test_voicefix`, `test_voice_barge_history`, `test_voice_ownership_server`,
+`test_ui` (58) — ALL PASS. Browser automation (no mic): Hume transcript
+projection + replay dedup + bootstrap/prosody strip + `/api/chat`=0; fuzzy echo
+accept/reject; a normal typed turn still → exactly one canonical user+assistant
+pair with real cognition; 0 console errors.
+
+**Remaining known limitations (need the user's hardware / a live run):**
+- The Hume `You · voice` projection was verified via `window.__humeHandlers`,
+  not a live EVI mic session — the "3 consecutive real spoken turns, one visible
+  bubble each" acceptance still needs the mic + tunnel.
+- Whether the canonical Hume turn ALSO renders (retiring the projection) vs the
+  projection being the only thing shown depends on the live WS `state` push
+  timing — both outcomes are correct (no duplicate either way), but which one
+  happens live is unconfirmed.
+- The PRE-GEN queue-wait fix is validated in the synthetic trace + by moving
+  off-path work to a separate pool; the real multi-turn latency improvement
+  needs a live capture to quantify.
+- Terra TTFT itself (~5-6 s in the bad turns) is UPSTREAM and unchanged.
+- TASK 11 variation inspection needs live runs.
+- One-off: this session's browser check ran a real `"pineapple"` turn through
+  the live UI (`ELIANA_HISTORY_PERSIST=0` + `ELIANA_CONTEXT_NO_MEMORY=1`), which
+  still committed one affect update to `eliana_memory/affect_state.json` +
+  `affect_history.jsonl` + `last_evaluation.json` (gitignored; durable
+  `memories.jsonl` / `user_model.jsonl` / `relationship.jsonl` untouched).
+
+**DO NOT REGRESS (all preserved):** working Hume mic input / transcription /
+`user_message` / CLM / TTS · the 2B.4 readiness gate + watchdogs · one voice
+owner · one `micWantedByUser` · Hume forbids browser STT + ElevenLabs ·
+ElevenLabs browser-STT ownership · pooled `httpx` + prewarm · ordered/complete
+chunk playback · real barge-in · `81b5763` endpointing · `05a45db` self-echo /
+output ownership · canonical history as the single semantic source · exactly ONE
+canonical turn per utterance · greeting/bootstrap suppression · Session & Data ·
+Personality Profile · memory schema · affect architecture · evaluator JSON
+schema · evaluator OFF-PATH · ONE deduped embedding · ONE streamed generation
+call · avatar cp4 / renderer · `main` only. **Do not push.**
 
 ### Done — CHECKPOINT 2B.5: Hume outbound mic-signal audit + Case-C watchdog; ElevenLabs first-audio MEASURED live + conservative chunk-0 tune (2026-09-04)
 

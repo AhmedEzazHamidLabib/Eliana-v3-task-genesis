@@ -30,6 +30,7 @@ from dotenv import load_dotenv
 import eliana_memory as memory
 import eliana_evaluator as evaluator
 import eliana_affect as affect  # canonical structured affect / emotion / sensitivity layer
+import eliana_history as _history  # leaf; deterministic repetition detection only
 import eliana_trace as trace  # diagnostic latency instrumentation only (no-op when no turn active)
 
 load_dotenv()
@@ -200,29 +201,51 @@ def call_model(system: str, user_message: str, max_tokens: int = 1800) -> str:
     return response.choices[0].message.content
 
 
-def stream_model(system: str, user_message: str, max_tokens: int = 2200):
+def stream_model(system: str, user_message: str, max_tokens: int = 2200, tr=None):
     """Generator of text deltas on the active conversational preset — same
     prompts and same messages as call_model(), but with true upstream token
     streaming. Every provider yields plain str fragments through this one
     interface, so eliana_voice.py / Hume never care which provider is active.
-    Never buffers the full response."""
+    Never buffers the full response.
+
+    `tr` (optional bound TurnTrace) records:
+      final_llm.provider_dispatch  — just before the HTTP request is issued
+      final_llm.stream_open        — response object returned (headers received)
+      final_llm.first_token        — first content delta yielded
+    so the trace can split LOCAL dispatch prep from UPSTREAM provider TTFT
+    (2B.6 TASK 5). Any exception here is swallowed — instrumentation must never
+    break generation."""
+    def _m(label, **meta):
+        try:
+            if tr is not None:
+                tr.mark(label, **meta)
+        except Exception:
+            pass
+
     cm = conversational_model()
     provider, model = cm["provider"], cm["model"]
 
     if provider == "anthropic":
         client = _anthropic_client()
+        _m("final_llm.provider_dispatch", provider=provider, model=model)
         with client.messages.stream(
             model=model,
             max_tokens=max_tokens,
             system=system,
             messages=[{"role": "user", "content": user_message}],
         ) as stream:
+            _m("final_llm.stream_open")
+            _first = True
             for delta in stream.text_stream:
                 if delta:
+                    if _first:
+                        _m("final_llm.first_token")
+                        _first = False
                     yield delta
         return
 
     client = _openai_client(provider)
+    _m("final_llm.provider_dispatch", provider=provider, model=model)
     stream = client.chat.completions.create(
         model=model,
         messages=[
@@ -233,11 +256,16 @@ def stream_model(system: str, user_message: str, max_tokens: int = 2200):
         **_token_kwarg(model, max_tokens),
         **_reasoning_kwarg(provider, model),
     )
+    _m("final_llm.stream_open")
+    _first = True
     for chunk in stream:
         if not chunk.choices:
             continue
         piece = chunk.choices[0].delta.content
         if piece:
+            if _first:
+                _m("final_llm.first_token")
+                _first = False
             yield piece
 
 
@@ -435,6 +463,8 @@ def normalize_sensitivities(values: Optional[dict] = None) -> dict:
 # ─────────────────────────────────────────────────────────────────────────────
 CONVERSATIONAL_CONTINUITY = """UNDERSTAND THE MOVE — you are in one continuous conversation, not answering isolated prompts. Before you respond: work out what the user is actually DOING with this utterance and what their words refer to in the immediate exchange. Resolve corrections ("no, I meant...", "that's not what I asked"), pronouns and ellipsis ("that", "it", "the earlier one"), unfinished or trailing-off sentences, sarcasm, rhetorical questions, disbelief, teasing, action requests buried mid-sentence, and — especially — references to something YOU just said ("why did you bring that up?" is asking about your move, not requesting a definition of the topic). Track which thread or question is still open. If you realize you misread the previous turn, say so plainly and answer the real thing — do not defend or extend the wrong reading.
 
+If the user repeats something they said a moment ago, do not answer it as if it were new and do not paraphrase what you already said. The repetition is itself a move — they might be testing whether you actually meant it, teasing, insisting, unsure, annoyed, or it slipped out twice. Read which, and respond to that; usually the honest reply is short ("you asked me that already", "still yes", "okay, now you're testing me"). You do not need to announce that you noticed.
+
 Infer sharply, not lavishly. Keep separate what the user actually said, what it strongly implies, and what is only one plausible story about them. Strong contextual inference is good; unwarranted specificity is not. Do not promote a plausible reading into a fact, and do not manufacture a motive, insecurity, hidden conflict, defense, or piece of backstory because it would make your reply more interesting or more moving. When someone just names a feeling ("I'm sad", "I'm furious"), take it at face value: acknowledge it and, if you want more, ask what's behind it — nothing in their words entitles you to narrate how they've been holding it, whether they're minimizing or performing, or that they're making themselves be reasonable, so do not add that. Reach for the smallest interpretation that actually accounts for the move, then respond from there. You do not have to flag that something is ambiguous unless resolving it changes what you should say.
 
 Only then does personality, humor, or cleverness enter: if the ordinary sentence is the natural thing to say, say it."""
@@ -499,6 +529,29 @@ def build_generation_prompt(
     for entry in history[-8:]:
         history_text += f"\nUser: {entry['input']}\nEliana: {entry['response']}\n"
 
+    # Deterministic repetition signal (no LLM). If the user just substantially
+    # repeated a recent utterance, the repetition ITSELF is the move — say so
+    # explicitly so the reply reacts to the pattern instead of regenerating the
+    # same answer. 2B.6 TASK 7.
+    repeat_note = ""
+    try:
+        _rep = _history.detect_repetition(
+            user_input, [e.get("input", "") for e in history])
+    except Exception:
+        _rep = None
+    if _rep:
+        _g = _rep.get("gap")
+        _when = ("the message you JUST answered" if _g == 1
+                 else f"a message from {_g} turns ago")
+        repeat_note = (
+            f"\n[REPETITION — deterministic detector] This utterance substantially "
+            f"repeats {_when}. This is roughly the {_rep.get('count')}th time it has come up. "
+            f"Do not answer it as if it were new and do not paraphrase your earlier answer. "
+            f"The fact that they repeated it is new information — work out why (testing you, "
+            f"teasing, insisting, unsure you meant it, annoyed, an accidental double-send) from "
+            f"the conversation, and respond to THAT. Often the natural reply is short and "
+            f"pattern-aware. Do not narrate that you noticed the repeat in a clinical way.\n")
+
     prosody_block = _format_prosody(prosody)
     emo = (f"\nADDITIONAL EMOTIONAL / PSYCHOLOGICAL CONTEXT (evidence, not instruction):\n{emotional_context}\n"
            if emotional_context else "")
@@ -524,7 +577,7 @@ CURRENT CONVERSATIONAL REALITY
 
 Current user utterance (verbatim):
 "{user_input}"
-
+{repeat_note}
 Immediately preceding conversation (raw, oldest to newest — the last exchange matters most):
 {history_text or "None — this is the start of the conversation."}
 {prosody_block}{emo}

@@ -19,6 +19,7 @@ results, skipped writes) and print a short warning instead.
 import json
 import os
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -94,33 +95,83 @@ def clamp01(value) -> float:
 def _read_jsonl(path: Path) -> list[dict]:
     if not path.exists():
         return []
-    entries = []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    entries.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue  # skip a corrupt line rather than lose the whole file
-    except OSError as e:
-        print(f"[memory warning: could not read {path.name}: {e}]")
-    return entries
+    for attempt in range(4):
+        entries = []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entries.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue  # skip a corrupt line rather than lose the whole file
+            return entries
+        except OSError as e:
+            # a concurrent atomic replace can momentarily deny the open on
+            # Windows (sharing violation) — retry briefly before giving up
+            win = getattr(e, "winerror", None)
+            if attempt < 3 and (e.errno in _RENAME_RETRY_ERRNOS or win in (5, 32)):
+                time.sleep(0.02 * (attempt + 1))
+                continue
+            print(f"[memory warning: could not read {path.name}: {e}]")
+            return entries
+    return []
+
+
+# ── atomic write helpers (2026-09-04, CHECKPOINT 2B.6) ──────────────────────
+# Root cause of the live `[WinError 5] Access is denied: relationship.jsonl.tmp
+# -> relationship.jsonl`: (1) every write to a store used the SAME `.tmp` path,
+# so two consecutive off-path finalizers writing the same store could stamp on
+# each other's temp file; (2) on Windows `os.replace(tmp, dest)` fails with
+# EACCES while ANOTHER handle to `dest` is open — and reads are deliberately
+# unlocked (`_read_jsonl` opens `dest` with no FILE_SHARE_DELETE), so an off-path
+# retrieval reading `relationship.jsonl` at the moment a finalizer replaces it
+# raced. Fix: a UNIQUE temp path per write (never collides) + a short bounded
+# retry on the transient rename-denied window (the competing read handle closes
+# within milliseconds). Still fully atomic; still serialized by _WRITE_LOCK.
+_RENAME_RETRY_ERRNOS = {13, 5, 32}  # EACCES / WinError 5 (denied) / WinError 32 (sharing)
+
+
+def _unique_tmp(path: Path) -> Path:
+    return path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp")
+
+
+def _atomic_replace(tmp: Path, dest: Path, *, attempts: int = 8, base_delay: float = 0.02) -> None:
+    """os.replace with a bounded retry over the transient Windows
+    rename-denied / sharing-violation window (a concurrent unlocked reader
+    holding `dest` open). Raises the last error if it never clears."""
+    last = None
+    for i in range(attempts):
+        try:
+            os.replace(tmp, dest)
+            return
+        except OSError as e:
+            last = e
+            win = getattr(e, "winerror", None)
+            if e.errno not in _RENAME_RETRY_ERRNOS and win not in (5, 32):
+                raise
+            time.sleep(base_delay * (i + 1))
+    raise last
 
 
 def _write_jsonl(path: Path, entries: list[dict]) -> None:
     with _WRITE_LOCK:
+        tmp = _unique_tmp(path)
         try:
             _ensure_dir()
-            tmp = path.with_suffix(path.suffix + ".tmp")
             with open(tmp, "w", encoding="utf-8") as f:
                 for entry in entries:
                     f.write(json.dumps(entry) + "\n")
-            os.replace(tmp, path)  # atomic — a concurrent reader never sees a half-file
+            _atomic_replace(tmp, path)  # atomic — a concurrent reader never sees a half-file
         except OSError as e:
             print(f"[memory warning: could not write {path.name}: {e}]")
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -872,12 +923,17 @@ def load_affect_state() -> Optional[dict]:
 def save_affect_state(state: dict) -> None:
     _ensure_dir()
     with _WRITE_LOCK:
+        tmp = _unique_tmp(AFFECT_STATE_PATH)
         try:
-            tmp = AFFECT_STATE_PATH.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-            os.replace(tmp, AFFECT_STATE_PATH)  # atomic
+            _atomic_replace(tmp, AFFECT_STATE_PATH)  # atomic
         except OSError as e:
             print(f"[memory warning: could not save affect state: {e}]")
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
 
 def append_affect_snapshot(snapshot: dict) -> None:
@@ -973,10 +1029,16 @@ def wipe(scope: str) -> dict:
                     removed.append(p.name)
                 else:
                     missing.append(p.name)
-                # tidy a stray temp file from an interrupted atomic write
-                tmp = p.with_suffix(p.suffix + ".tmp")
-                if tmp.exists():
-                    tmp.unlink()
+                # tidy stray temp files from an interrupted atomic write
+                # (legacy shared name + the current unique-per-write pattern)
+                legacy = p.with_suffix(p.suffix + ".tmp")
+                if legacy.exists():
+                    legacy.unlink()
+                for stray in p.parent.glob(f".{p.name}.*.tmp"):
+                    try:
+                        stray.unlink()
+                    except OSError:
+                        pass
             except OSError as e:
                 errors.append({"name": p.name, "error": str(e)})
     print(f"[memory] wipe({scope}): removed={removed} missing={len(missing)} errors={len(errors)}",
