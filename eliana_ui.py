@@ -1295,6 +1295,25 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         _set_phase("listening", source="voice", interrupted=True)
         return JSONResponse({"ok": True})
 
+    async def api_voice_owner(request: Request):
+        """The browser reports the authoritative input/output owner for a voice
+        turn. Logged as one [VOICE OWNER] line so a turn's real ownership is
+        unambiguous in the server log next to the trace. No secrets. Never
+        touches cognition / state."""
+        try:
+            b = await request.json()
+        except Exception:
+            b = {}
+        if isinstance(b, dict):
+            print("[VOICE OWNER] "
+                  f"provider={b.get('provider')} input={b.get('input_owner')} "
+                  f"output={b.get('output_owner')} mic_wanted={b.get('mic_wanted')} "
+                  f"hume_running={b.get('hume_running')} hume_state={b.get('hume_state')} "
+                  f"browser_stt_running={b.get('browser_stt_running')} "
+                  f"eleven_speaking={b.get('eleven_speaking')} turn_id={b.get('turn_id')}"
+                  + (f"  note={b.get('note')}" if b.get('note') else ""), flush=True)
+        return JSONResponse({"ok": True})
+
     async def api_voice_interrupt(request: Request):
         """§12 — the browser (ElevenLabs / browser-STT path) fired a real
         barge-in: it abandoned the in-flight /api/chat AND wants the abandoned
@@ -1346,33 +1365,62 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
 
         from starlette.responses import StreamingResponse
 
+        import time as _t
+        _t0 = _t.monotonic()
+        _tag = f"turn={turn_id or '?'} model={eliana_tts.model_id()} fmt={eliana_tts.output_format()} chars={len(text)}"
+        print(f"[TTS] request start   {_tag}", flush=True)
         agen = eliana_tts.synthesize_stream(text)
         # pull the first chunk here so a config/API/network failure becomes a
         # clean JSON error rather than a broken audio stream or a 500.
         try:
             first = await agen.__anext__()
         except eliana_tts.ElevenTTSError as e:
-            print(f"[TTS] ElevenLabs error: {e}", flush=True)
+            # a real ElevenLabs API problem (bad key, 4xx/5xx, config) — the
+            # message already carries the HTTP status when there was one.
+            print(f"[TTS] ElevenLabs API error  {_tag}  after={ (_t.monotonic()-_t0)*1000:.0f}ms  {e}", flush=True)
             return JSONResponse({"error": str(e)}, status_code=502)
         except StopAsyncIteration:
+            print(f"[TTS] ElevenLabs empty stream  {_tag}", flush=True)
             return JSONResponse({"error": "ElevenLabs returned no audio"}, status_code=502)
-        except Exception as e:  # network / DNS / TLS — never a 500
-            print(f"[TTS] ElevenLabs unreachable: {type(e).__name__}: {e}", flush=True)
+        except (asyncio.CancelledError, GeneratorExit):
+            # the BROWSER aborted this request (barge-in / provider switch /
+            # elevenPlayer.cancel) before the first byte — NOT a network failure.
+            print(f"[TTS] request aborted by client (pre-first-byte)  {_tag}  "
+                  f"after={ (_t.monotonic()-_t0)*1000:.0f}ms", flush=True)
+            raise
+        except Exception as e:  # network / DNS / TLS / read
+            cls = type(e).__name__
+            aborted = False
+            with contextlib.suppress(Exception):
+                aborted = await request.is_disconnected()
+            kind = "client disconnected mid-request" if aborted else "outbound network"
+            print(f"[TTS] {cls} ({kind})  {_tag}  after={ (_t.monotonic()-_t0)*1000:.0f}ms  repr={e!r}", flush=True)
+            if aborted:
+                # nothing to send — the caller went away. 499-style; body is moot.
+                return JSONResponse({"error": "client disconnected"}, status_code=499)
             return JSONResponse(
-                {"error": f"ElevenLabs unreachable ({type(e).__name__}). "
+                {"error": f"ElevenLabs unreachable ({cls}). "
                           f"Check outbound network / the ElevenLabs service."},
                 status_code=502)
 
+        _sent = len(first or b"")
+        _first_ms = (_t.monotonic() - _t0) * 1000
+        print(f"[TTS] first byte @ {_first_ms:.0f}ms  {_tag}", flush=True)
+
         async def stream():
+            nonlocal _sent
             yield first
             try:
                 async for chunk in agen:
+                    _sent += len(chunk)
                     yield chunk
+                print(f"[TTS] complete  {_tag}  bytes={_sent}  total={ (_t.monotonic()-_t0)*1000:.0f}ms", flush=True)
+            except (asyncio.CancelledError, GeneratorExit):
+                print(f"[TTS] stream aborted by client (mid-stream)  {_tag}  bytes={_sent}", flush=True)
+                raise
             except Exception as e:  # pragma: no cover
-                print(f"[TTS] ElevenLabs stream ended early: {type(e).__name__}: {e}", flush=True)
+                print(f"[TTS] stream ended early: {type(e).__name__}  {_tag}  bytes={_sent}  repr={e!r}", flush=True)
 
-        print(f"[TTS] ElevenLabs synth turn={turn_id or '?'} "
-              f"model={eliana_tts.model_id()} chars={len(text)}", flush=True)
         return StreamingResponse(
             stream(), media_type=eliana_tts._content_type(),
             headers={"X-Eliana-Turn": turn_id, "X-Eliana-TTS": "elevenlabs",
@@ -1505,6 +1553,7 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         Route("/api/voice/hume/token", api_voice_hume_token, methods=["POST"]),
         Route("/api/voice/interruption", api_voice_interruption, methods=["POST"]),
         Route("/api/voice/interrupt", api_voice_interrupt, methods=["POST"]),
+        Route("/api/voice/owner", api_voice_owner, methods=["POST"]),
         Route("/api/voice/tts", api_voice_tts, methods=["POST"]),
         Route("/api/voice/greeting", api_voice_greeting, methods=["POST"]),
         Route("/api/personality-profile", api_personality_profile),

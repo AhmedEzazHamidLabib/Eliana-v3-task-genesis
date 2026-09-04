@@ -1530,10 +1530,17 @@ def _log_context(bundle, *, extra: str = "") -> None:
 
 
 def _make_context(mode: str, turn: TurnContext, state: ElianaState):
-    """Blocking (retrieval + embedding) — call via asyncio.to_thread."""
-    return eliana_context.build_context(
-        mode, turn.raw_text, state.history, None,
-        prosody=(turn.prosody or None))
+    """Blocking (retrieval + embedding) — call via asyncio.to_thread. Wrapped in
+    a `context_build` span so the whole retrieval/embedding cost is visible in
+    the trace, not hidden inside PRE-GENERATION TOTAL."""
+    tr = trace.bind(turn.trace) if turn.trace else trace
+    tr.span_start("context_build", mode=mode)
+    try:
+        return eliana_context.build_context(
+            mode, turn.raw_text, state.history, None,
+            prosody=(turn.prosody or None))
+    finally:
+        tr.span_end("context_build")
 
 
 async def _pump_conversational(turn: TurnContext, state: ElianaState, system_prompt: str):
@@ -1654,11 +1661,16 @@ async def _run_conversational(turn: TurnContext, state: ElianaState):
     turn.ctx = dict(bundle.retrieved or {})
     turn.ctx["prosody"] = bundle.prosody
     turn.history_snapshot = bundle.history_pairs
-    system_prompt = await asyncio.to_thread(
-        ec.build_streaming_generation, turn.raw_text, bundle.history_pairs,
-        {"memory_section": bundle.memory_section, "last_feedback": bundle.evaluator_feedback},
-        bundle.sensitivities, None, bundle.prosody, bundle.affect,
-    )
+    _tr_pa = trace.bind(turn.trace)
+    _tr_pa.span_start("prompt_assembly")
+    try:
+        system_prompt = await asyncio.to_thread(
+            ec.build_streaming_generation, turn.raw_text, bundle.history_pairs,
+            {"memory_section": bundle.memory_section, "last_feedback": bundle.evaluator_feedback},
+            bundle.sensitivities, None, bundle.prosody, bundle.affect,
+        )
+    finally:
+        _tr_pa.span_end("prompt_assembly")
     if not _committed(turn):
         return
     ec._last_system_prompt = system_prompt

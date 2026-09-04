@@ -130,13 +130,38 @@ def conversational_model() -> dict:
     return {"alias": _conv_alias, **_conv_preset}
 
 
+# Cached provider clients. Building `OpenAI(...)` / `Anthropic(...)` per call
+# re-does DNS + TLS + connection-pool setup every turn (seconds of cold latency
+# on the critical path). A generous per-request timeout still guards a genuine
+# hang without the SDK default of ~10 min. Keyed by api-key so a key change /
+# test monkeypatch still takes effect.
+_CLIENTS: dict = {}
+
+
 def _openai_client(provider: str):
     from openai import OpenAI
     if provider == "openai":
-        return OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-    if provider == "grok":
-        return OpenAI(api_key=os.getenv("XAI_API_KEY"), base_url="https://api.x.ai/v1")
-    raise ValueError(f"unknown OpenAI-compatible conversational provider {provider!r}")
+        key, base = os.getenv("OPENAI_API_KEY") or "", None
+    elif provider == "grok":
+        key, base = os.getenv("XAI_API_KEY") or "", "https://api.x.ai/v1"
+    else:
+        raise ValueError(f"unknown OpenAI-compatible conversational provider {provider!r}")
+    ck = ("openai-compat", provider, key, base)
+    if ck not in _CLIENTS:
+        kwargs = {"api_key": key, "timeout": 60.0, "max_retries": 1}
+        if base:
+            kwargs["base_url"] = base
+        _CLIENTS[ck] = OpenAI(**kwargs)
+    return _CLIENTS[ck]
+
+
+def _anthropic_client():
+    from anthropic import Anthropic
+    key = os.getenv("ANTHROPIC_API_KEY") or ""
+    ck = ("anthropic", key)
+    if ck not in _CLIENTS:
+        _CLIENTS[ck] = Anthropic(api_key=key, timeout=60.0, max_retries=1)
+    return _CLIENTS[ck]
 
 
 def _token_kwarg(model: str, max_tokens: int) -> dict:
@@ -153,8 +178,7 @@ def call_model(system: str, user_message: str, max_tokens: int = 1800) -> str:
     provider, model = cm["provider"], cm["model"]
 
     if provider == "anthropic":
-        from anthropic import Anthropic
-        client = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+        client = _anthropic_client()
         response = client.messages.create(
             model=model,
             max_tokens=max_tokens,
@@ -186,8 +210,7 @@ def stream_model(system: str, user_message: str, max_tokens: int = 2200):
     provider, model = cm["provider"], cm["model"]
 
     if provider == "anthropic":
-        from anthropic import Anthropic
-        client = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+        client = _anthropic_client()
         with client.messages.stream(
             model=model,
             max_tokens=max_tokens,

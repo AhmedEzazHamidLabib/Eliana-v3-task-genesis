@@ -99,6 +99,128 @@ default + crash fallback and must never be deleted. Do NOT continue avatar work
 
 ## Current Work / Status
 
+### Done — CHECKPOINT 2B.3: voice regression archaeology — authoritative turn ownership, Hume default, pre-generation latency root cause (2026-09-04)
+
+**`ui/*` + `eliana_ui.py` + latency instrumentation in `executor.py` /
+`eliana_context.py` / `eliana_memory.py` / `eliana_conversational.py` /
+`eliana_trace.py`. NO cognition / evaluator / memory-schema / session
+consolidation / Personality Profile / SOUL_PROTOCOL / avatar-renderer change.
+On `main`. Preserves `bbcb041` 2B.2 / `d56431b` 2B.1 / `714397b` 2B / `4c438d2`
+2A / `05a45db` / `81b5763`.**
+
+Real-hardware failure: UI showed `HUME · LISTENING` while the server logged
+`[TTS] ElevenLabs unreachable: ReadError` twice for the same turn, `first Hume
+audio: n/a`, `token-by-token into Hume: False` — a Hume-selected turn was
+running through the browser `/api/chat` + ElevenLabs path. Plus ~9 s of
+"unexplained" PRE-GENERATION latency.
+
+- **Archaeology.** Last structurally-simple Hume path: `05a45db` (a single
+  derived `voiceEngine`, Hume auto-selected when available, no ElevenLabs). The
+  ownership confusion entered with `714397b` (2B — the explicit `voiceProvider`
+  selector + ElevenLabs) and was not tightened in `d56431b` / `bbcb041`. Root
+  cause of the invalid turn: `mic-session.submitTurn` → `sendTurn(text,"voice")`
+  and `sendTurn`'s `streamToEleven` had **no guard against `voiceProvider ===
+  "hume"`** — a browser `SpeechRecognition` session that was (or briefly raced
+  into) running while Hume was the provider could submit a `/api/chat` voice
+  turn, which then pulled in ElevenLabs TTS. UI `voiceProvider` and the real
+  input/output engine had drifted apart.
+
+- **ONE authoritative owner — `ui/voice-owner.js`** (new pure UMD).
+  `computeVoiceOwner({provider, micWantedByUser, ttsWanted, hasSR, humeRunning,
+  elevenAvailable, …})` → `{provider, input, output, humeShouldRun, srShouldRun,
+  elevenAllowed}`. Hard invariants:
+  - `provider "hume"` → `input`/`output` = hume (only while the Hume session is
+    genuinely running); **`srShouldRun` always false**, **`elevenAllowed` always
+    false**. Browser STT + ElevenLabs are forbidden under Hume regardless of any
+    stale engine flag.
+  - `provider "elevenlabs"` → `input` = browser_stt, `output` = elevenlabs,
+    `humeShouldRun` always false (Hume resources = zero).
+  - `provider "off"` → `output` = off (browser STT still allowed for a text turn).
+  `ui/app.js`: `voiceOwner()` is the single source of truth; `voiceOutputMode()`
+  now just returns `voiceOwner().output`.
+
+- **Hard gates in `ui/app.js`:**
+  - `sendTurn`: a `source==="voice"` turn with `voiceProvider==="hume"` is
+    **dropped** (logs `[VOICE OWNER] REJECTED browser voice turn`).
+  - `mic-session.submitTurn` callback: no-op + `micSession.disableMic()` when
+    `voiceProvider==="hume"`.
+  - `setVoiceProvider(next)`: switching **to** Hume now unconditionally
+    `micSession.disableMic()` + `disposeEleven()` (not only when the engine
+    "changed"), so a stale recognition / half-torn-down player can never run
+    alongside a Hume session.
+
+- **`[VOICE OWNER]` logging.** `logVoiceOwner(turnId, note)` — one secret-free
+  line (provider / input_owner / output_owner / mic_wanted / hume_running /
+  hume_state / browser_stt_running / eleven_speaking) to the console AND
+  `POST /api/voice/owner` → one server `[VOICE OWNER] …` log line. Emitted on
+  every voice-turn dispatch, provider switch, and rejection. `window.__voiceDebug().voice.owner`
+  exposes the live owner.
+
+- **Hume is the DEFAULT provider.** `loadProvider()` returns a saved
+  `hume|elevenlabs|off` **verbatim** (explicit choice always preserved across
+  reload / session rotation); a missing / invalid / corrupt value falls back to
+  `"hume"`. `initVoiceEngine` only substitutes a working provider when Hume
+  isn't actually configured/supported here, and does **not** persist that
+  substitution. A provider *failure* is still explicit — never a silent
+  fall-back to Hume. Verified live: fresh localStorage → `hume`; saved
+  `elevenlabs`/`off` survive a reload; mic intent survives `hume ↔ elevenlabs`
+  switches.
+
+- **ROOT CAUSE of the ~9 s PRE-GENERATION gap: a cold per-call embedding
+  client.** `eliana_memory.embed_text` built a fresh `OpenAI(...)` on **every**
+  call (DNS + TLS + pool setup) with the SDK default `max_retries=2` +
+  exponential backoff — so one flaky-network embedding became ~9 s of
+  retry+reconnect, entirely hidden inside `PRE-GENERATION TOTAL`. Fix: **one
+  cached module-level client** (`_embed_client()`, keyed by api-key) with
+  `timeout=8.0, max_retries=1`. Same for `eliana_conversational`'s OpenAI /
+  Anthropic clients (`_CLIENTS` cache, `timeout=60, max_retries=1`). Live:
+  cold turn `query embedding` = **2015 ms once per process** (was unbounded on
+  a flaky network); warm turn `query embedding` = **235 ms**, `PRE-GENERATION
+  TOTAL` 235 ms, unaccounted 0 ms.
+
+- **PRE-GENERATION is now fully instrumented + reconciled.** New spans:
+  `context_build` (`executor._make_context`), `ctx.embed` + `ctx.stores`
+  (`eliana_context._retrieve`), `prompt_assembly` (`executor._run_conversational`).
+  `eliana_trace.render()` prints the breakdown — query embedding / memory·user-
+  model·narrative / relationship·self·threads / summed embedding calls / prompt
+  assembly — plus a **`PRE-GEN unaccounted (lock wait / scheduling)`** line that
+  is ~0 when the accounting is complete. `_span_dur_all` sums a repeatable span.
+
+- **ElevenLabs `ReadError` — classified, not mislabelled.** `api_voice_tts`
+  now distinguishes `CancelledError`/`GeneratorExit` (browser abort — barge-in /
+  provider switch / `elevenPlayer.cancel`) from `ElevenTTSError` (real API error
+  → clean 502) from a genuine network `ReadError` (`request.is_disconnected()`
+  check → 499 if the client went away, else 502 "unreachable"). Structured
+  `[TTS]` log lines: `request start` / `first byte @ Nms` / `complete bytes=…` /
+  `request aborted by client` / `<Cls> (outbound network)` with the exception
+  `repr`. Live-confirmed: the ElevenLabs path completes cleanly (2 distinct
+  chunks, no dupes, full audio) when it is the real owner; a `ReadError` on a
+  Hume turn was the browser aborting an ElevenLabs request that should never
+  have been made — now impossible.
+
+- **Live acceptance (isolated server).** Fresh localStorage → provider `hume`,
+  pill "Hume · idle". Mic ON under Hume → `owner.humeShouldRun:true`,
+  `srShouldRun:false`, `elevenAllowed:false`; a forced `__sendTurn(_,"voice")`
+  → `[VOICE OWNER] … REJECTED` (no `/api/chat`, no `/api/voice/tts`). Switch to
+  ElevenLabs → voice turn streams through `/api/chat` → 2 `/api/voice/tts`
+  chunks, `[TTS] first byte @ ~700–970ms`, `complete bytes=…`, no ReadError,
+  Hume resources zero. `hume→elevenlabs→hume` with mic ON → `micWantedByUser`
+  preserved throughout. 0 console errors. **Hume mic→listening still needs the
+  user's real hardware** (automation browser has no mic permission for
+  127.0.0.1); the stage tracker + `[VOICE OWNER]` lines make the boundary
+  unambiguous.
+
+- **Tests.** `test_voice_owner.js` (new — 40+ ownership-invariant checks),
+  `test_pregen_trace.py` (new — the breakdown reconciles; a slow embedding lands
+  in `ctx.embed`, not in unexplained time), `test_voice_ownership_server.py`
+  (new — `/api/voice/owner`; TTS abort ≠ "unreachable"; API error → 502; network
+  ReadError → 502). Green: `test_tts_chunker` · `test_mic_intent` ·
+  `test_voice_listen_during_tts` · `test_voicefix.js/.py` · `test_selfecho` ·
+  `test_eleven_queue` · `test_hume_startup` · `test_voice_status` ·
+  `test_voice_barge_history` · `test_voice_providers` · `test_ui` ·
+  `test_session_integrity` · `test_canonical_history` · `test_consolidation` ·
+  `test_clm_parse` · `test_deterministic` · `test_affect` · `test_turn_taking`.
+
 ### Done — CHECKPOINT 2B.2: real-hardware voice reconciliation — ElevenLabs queue completion, turn-level speaking state, Hume stage diagnostics (2026-09-04)
 
 **`ui/*` + `eliana_ui.py` only. NO backend cognition / evaluator / affect /

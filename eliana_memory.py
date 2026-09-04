@@ -126,6 +126,26 @@ def _write_jsonl(path: Path, entries: list[dict]) -> None:
 # ─────────────────────────────────────────────────────────────────────────
 # Embeddings + scoring
 # ─────────────────────────────────────────────────────────────────────────
+# ONE cached OpenAI client for embeddings. Constructing `OpenAI(...)` per call
+# re-does DNS + TLS + pool setup every time; combined with the SDK's default
+# retry policy (2 retries, exponential backoff) that turned a single flaky
+# embedding into ~8 s of "unexplained" pre-generation latency. Explicit short
+# timeout + one retry keeps a transient failure to ~a few seconds max, and the
+# `embed` span records how long it actually took + whether it fell back.
+_EMBED_CLIENT = None
+_EMBED_CLIENT_KEY = None
+
+
+def _embed_client():
+    global _EMBED_CLIENT, _EMBED_CLIENT_KEY
+    key = os.getenv("OPENAI_API_KEY") or ""
+    if _EMBED_CLIENT is None or _EMBED_CLIENT_KEY != key:
+        from openai import OpenAI
+        _EMBED_CLIENT = OpenAI(api_key=key, timeout=8.0, max_retries=1)
+        _EMBED_CLIENT_KEY = key
+    return _EMBED_CLIENT
+
+
 def embed_text(text: str) -> list[float]:
     """Returns an embedding vector, or [] if embeddings are unavailable.
     Callers must treat [] as 'fall back to lexical matching', not an error."""
@@ -133,14 +153,13 @@ def embed_text(text: str) -> list[float]:
         return []
     trace.span_start("embed", chars=len(text))
     try:
-        from openai import OpenAI
-        client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-        resp = client.embeddings.create(model=EMBEDDING_MODEL, input=text)
+        resp = _embed_client().embeddings.create(model=EMBEDDING_MODEL, input=text)
         trace.span_end("embed", ok=True)
         return resp.data[0].embedding
     except Exception as e:
-        trace.span_end("embed", ok=False)
-        print(f"[memory warning: embedding unavailable, falling back to lexical match: {e}]")
+        trace.span_end("embed", ok=False, err=f"{type(e).__name__}: {str(e)[:120]}")
+        print(f"[memory warning: embedding unavailable, falling back to lexical match: "
+              f"{type(e).__name__}: {e}]", flush=True)
         return []
 
 

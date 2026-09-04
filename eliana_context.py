@@ -28,6 +28,7 @@ from typing import Optional
 import eliana_history
 import eliana_memory as memory
 import eliana_affect  # canonical structured affect / emotion / sensitivity snapshot
+import eliana_trace as _trace  # diagnostic latency spans only (no-op when no turn active)
 
 # per-mode context budgets (number of canonical turns considered). Different
 # budgets, SAME underlying record.
@@ -81,10 +82,15 @@ def _retrieve(current_message: str, *, want_memory: bool = True) -> dict:
     out = dict(_EMPTY_RETRIEVED)
     if not want_memory or _NO_MEMORY:
         return out
+    # ONE query embedding, shared across every store. `emb == []` means embeddings
+    # are unavailable — the retrievals then fall back to lexical match and MUST
+    # NOT each re-embed (that turned one flaky embedding into ~8 s of retries).
+    _trace.span_start("ctx.embed", chars=len(current_message or ""))
     try:
         emb = memory.embed_text(current_message or "")
     except Exception:
         emb = []
+    _trace.span_end("ctx.embed", ok=bool(emb))
     try:
         import eliana_conversational as ec
         base = ec.retrieve_turn_context(current_message or "", query_embedding=emb)
@@ -95,13 +101,17 @@ def _retrieve(current_message: str, *, want_memory: bool = True) -> dict:
                     out[k] = base[k]
     except Exception as e:
         print(f"[CONTEXT] base retrieval failed, continuing: {e}", flush=True)
+    _trace.span_start("ctx.stores")
     for key, fn in (("relationship", memory.retrieve_relationship),
                     ("self_model", memory.retrieve_self_model),
                     ("pending_threads", memory.retrieve_pending_threads)):
         try:
-            out[key] = fn(current_message or "", query_embedding=emb) or []
+            # pass emb even when it is [] so the store does NOT re-embed; a [] just
+            # routes it to lexical scoring.
+            out[key] = fn(current_message or "", query_embedding=(emb or [])) or []
         except Exception:
             out[key] = []
+    _trace.span_end("ctx.stores")
     return out
 
 

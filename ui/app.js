@@ -374,8 +374,18 @@
       text = cleaned;
     }
     if (!text) return;
+    // HARD OWNERSHIP: when Hume is the provider it owns the whole turn (mic ->
+    // Hume STT -> Hume's servers call /hume/chat/completions). A browser voice
+    // turn hitting /api/chat here is architecturally invalid and would wrongly
+    // pull in ElevenLabs — drop it. (Typed turns are always fine.)
+    if (source === "voice" && voiceProvider === "hume") {
+      logVoiceOwner(null, "REJECTED browser voice turn (Hume owns input via CLM)");
+      vlog("[VOICE OWNER] dropped browser voice turn under Hume:", JSON.stringify(text));
+      return;
+    }
     if (sending) cancelCurrentChat("superseded by a new turn");  // barge-in / rapid send
     sending = true; chatSource = source; $("#send-btn").style.opacity = ".4";
+    if (source === "voice") logVoiceOwner(null, "browser voice turn -> /api/chat");
     const myAbort = new AbortController(); chatAbort = myAbort;
     const box = $("#transcript");
 
@@ -493,12 +503,16 @@
   let ttsWanted = true;
 
   const PROVIDERS = ["hume", "elevenlabs", "off"];
+  // Hume is the DEFAULT voice provider — historically the smoothest / lowest-
+  // latency working voice path. An EXPLICIT saved choice (hume | elevenlabs |
+  // off) is always preserved across reloads / session rotation; only a
+  // missing / invalid / corrupt value falls back to Hume.
   function loadProvider() {
     try {
       const v = localStorage.getItem("eliana_voice_provider");
-      if (PROVIDERS.includes(v)) return v;
+      if (PROVIDERS.includes(v)) return v;           // explicit user choice -> preserved
     } catch (_) {}
-    return "off";
+    return "hume";                                    // fresh / corrupt / missing -> Hume
   }
   let voiceProvider = loadProvider();      // user choice — survives session rotation
   let humeAvailable = false;               // from /api/voice/backend
@@ -530,8 +544,13 @@
     try { b = await fetch("/api/voice/backend").then(r => r.json()); } catch {}
     humeAvailable = !!(b && b.providers && b.providers.hume && b.providers.hume.available) || !!(b && b.hume && b.hume.available);
     elevenAvailable = !!(b && b.providers && b.providers.elevenlabs && b.providers.elevenlabs.available);
-    // a provider the user chose earlier but that is no longer configured -> Off
-    if (voiceProvider === "hume" && !(humeOK && humeAvailable)) voiceProvider = "off";
+    // Hume is the default, but if it isn't actually configured/supported here we
+    // can't select it — fall to a WORKING provider WITHOUT persisting the change
+    // (so Hume comes back automatically once it's configured, and an explicit
+    // saved elevenlabs/off choice is never touched).
+    if (voiceProvider === "hume" && !(humeOK && humeAvailable)) {
+      voiceProvider = elevenAvailable ? "elevenlabs" : "off";
+    }
     if (voiceProvider === "elevenlabs" && !elevenAvailable) voiceProvider = "off";
     renderProviderSelector();
     applyProviderState({ userInitiated: false });
@@ -641,16 +660,25 @@
 
     const engineChanged = (prev === "hume") !== (next === "hume");
 
-    // 1. dispose the OUTGOING output; stop the OLD input engine only if the
-    //    input engine actually changes (off<->elevenlabs share browser SR, so
-    //    a running recognition just keeps going). `micWantedByUser` is untouched.
+    // 1. dispose the OUTGOING provider fully, then hard-stop everything the
+    //    INCOMING provider forbids. `micWantedByUser` (the intent) is untouched.
     if (prev === "elevenlabs") disposeEleven("provider switch");
     if (prev === "hume") {
       humeFellBack = false; humeDegraded = false;
       try { window.ElianaHumeVoice && window.ElianaHumeVoice.stop(); } catch (_) {}
+    }
+    if (next === "hume") {
+      // Hume forbids browser SR AND ElevenLabs — stop both unconditionally
+      // (not just when the engine "changed") so a stale recognition or a
+      // half-torn-down player can never run alongside a Hume session.
+      if (micSession) micSession.disableMic();
+      disposeEleven("switch to Hume");
     } else if (engineChanged && micSession) {
+      // hume -> elevenlabs/off: the browser SR session for the new engine is
+      // (re)started by voiceIntent.onProviderChange below; stop the old one.
       micSession.disableMic();
     }
+    logVoiceOwner(null, `provider switch ${prev} -> ${next}`);
 
     // 2. adopt the new provider. Deliberately does NOT reset the per-session
     //    greeting guard — a provider switch must never generate an extra
@@ -829,6 +857,7 @@
     // backend error) so the line can't linger past the exchange.
     onUser(text) {
       vlog("onUser (finalized transcript into the CLM/hint path):", JSON.stringify(text));
+      logVoiceOwner(null, "Hume user_message -> Hume calls /hume/chat/completions");
       voicePending = true;
       setVoiceHint("You: " + text);
       if (voiceHintTimer) clearTimeout(voiceHintTimer);
@@ -997,6 +1026,14 @@
     startRecognition: _startRecognition,
     stopRecognition: _stopRecognition,
     submitTurn: (text) => {
+      // HARD OWNERSHIP: browser SpeechRecognition must never submit a turn when
+      // Hume is the provider — Hume owns the input path. (Recognition should not
+      // even be running here; this is the last line of defense against a race.)
+      if (voiceProvider === "hume") {
+        logVoiceOwner(null, "browser STT submit BLOCKED (Hume owns input)");
+        try { micSession.disableMic(); } catch (_) {}
+        return;
+      }
       // A turn finalized while Eliana is still speaking (ElevenLabs) is EITHER a
       // genuine barge-in OR her own audio the recognizer re-heard (imperfect AEC
       // on speakers). The per-chunk temporal self-echo windows can miss an
@@ -1067,20 +1104,56 @@
     reflectVoiceUI(); refreshVoicePill(); postVoiceState({ tts_on: ttsWanted });
   });
 
-  // ══════════════ voice OUTPUT ownership — exactly one rendition ══════════════
-  // "hume"       a LIVE Hume EVI session speaks the turn (audio_output frames).
-  // "elevenlabs" POST /api/voice/tts streams Mia's audio, played via WebAudio.
-  // "off"        nothing is spoken.
-  // There is NO "browser_tts" production mode — browser speechSynthesis is never
-  // a silent fallback (a dev-only helper is kept at the bottom of this file).
-  function voiceOutputMode() {
-    if (voiceProvider === "hume")
-      return (humeOK && window.ElianaHumeVoice.isRunning()) ? "hume" : "off";
-    if (voiceProvider === "elevenlabs")
-      return (ttsWanted && elevenAvailable) ? "elevenlabs" : "off";
-    return "off";
+  // ══════════════ THE authoritative voice-turn owner ══════════════
+  // ONE source of truth for input_owner + output_owner, from the provider
+  // choice + REAL engine state (ui/voice-owner.js). Every gate reads this — no
+  // decorative UI value ever decides who owns a turn.
+  //   provider hume       -> input/output = hume;  browser STT + ElevenLabs FORBIDDEN
+  //   provider elevenlabs  -> input = browser_stt;  output = elevenlabs;  Hume = zero
+  //   provider off         -> output = off
+  function voiceOwner() {
+    return window.computeVoiceOwner({
+      provider: voiceProvider,
+      micWantedByUser,
+      ttsWanted,
+      hasSR: !!SR,
+      humeRunning: !!(humeOK && window.ElianaHumeVoice && window.ElianaHumeVoice.isRunning()),
+      humeFellBack, humeDegraded,
+      elevenAvailable,
+      humeAvailable: humeOK && humeAvailable,
+    });
   }
+  window.__voiceOwner = voiceOwner;
+
+  // legacy name — the OUTPUT owner only. "hume" | "elevenlabs" | "off".
+  // There is NO "browser_tts" production mode (browser speechSynthesis is never
+  // a silent fallback; a dev-only helper is kept at the bottom of this file).
+  function voiceOutputMode() { return voiceOwner().output; }
   window.__voiceOutputMode = voiceOutputMode;   // debug / tests
+
+  // One concise, secret-free ownership line per voice turn — console + a server
+  // [VOICE OWNER] log line so a turn's real input/output owner is unambiguous.
+  function logVoiceOwner(turnId, note) {
+    const o = voiceOwner();
+    const H = window.ElianaHumeVoice;
+    const rec = {
+      turn_id: turnId || null, note: note || null,
+      provider: o.provider, input_owner: o.input, output_owner: o.output,
+      mic_wanted: micWantedByUser,
+      hume_running: !!(H && H.isRunning()), hume_state: H && H.state,
+      browser_stt_running: !!(micSession && micSession.recognizing),
+      eleven_speaking: elevenPlayer.isSpeaking(),
+    };
+    try { console.log("[VOICE OWNER]", JSON.stringify(rec)); } catch (_) {}
+    try {
+      const body = new Blob([JSON.stringify(rec)], { type: "application/json" });
+      if (navigator.sendBeacon) navigator.sendBeacon("/api/voice/owner", body);
+      else fetch("/api/voice/owner", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(rec), keepalive: true }).catch(() => {});
+    } catch (_) {}
+    return rec;
+  }
+  window.__logVoiceOwner = logVoiceOwner;
 
   // ══════════════ ElevenLabs conversational streaming player ══════════════
   // Terra text stream -> speech-safe chunker -> per-chunk /api/voice/tts ->
@@ -1145,11 +1218,13 @@
       voice: {
         selectedProvider: voiceProvider,
         micWantedByUser,
+        owner: voiceOwner(),                 // { provider, input, output, humeShouldRun, srShouldRun, elevenAllowed }
         inputState: inputState(),
         outputState: outputState(),
         assistantSpeaking: outputState() === "speaking",
         activeAssistantGeneration: elevenPlayer.replyGen(),
         activeOutputProvider: voiceOutputMode(),
+        browserSttRunning: !!(micSession && micSession.recognizing),
         humeFellBack, humeDegraded, humeDegradedMsg,
         ttsWanted,
         engine: voiceEngine,

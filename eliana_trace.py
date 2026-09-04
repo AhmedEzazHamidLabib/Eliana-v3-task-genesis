@@ -99,6 +99,15 @@ class TurnTrace:
             return None
         return e - s
 
+    def _span_dur_all(self, name: str) -> Optional[float]:
+        """Summed duration of EVERY occurrence of a repeatable span (e.g. `embed`
+        may fire once per turn, or several times if retrieval re-embeds)."""
+        starts = [e["t"] for e in self.events if e["label"] == f"{name}.start"]
+        ends = [e["t"] for e in self.events if e["label"] == f"{name}.end"]
+        if not starts or len(ends) != len(starts):
+            return self.span_dur(name)
+        return sum(en - st for st, en in zip(sorted(starts), sorted(ends)))
+
     def meta_of(self, label: str) -> dict:
         for e in self.events:
             if e["label"] == label:
@@ -198,6 +207,12 @@ class TurnTrace:
                 "intent_detector_duration": ms(self.span_dur("intent_detector")),
                 "router_duration": ms(self.span_dur("classifier")),
                 "memory_duration": ms(self.span_dur("memory")),
+                # fine-grained PRE-GENERATION breakdown so no time is hidden
+                "context_build_duration": ms(self.span_dur("context_build")),
+                "ctx_embed_duration": ms(self.span_dur("ctx.embed")),
+                "ctx_stores_duration": ms(self.span_dur("ctx.stores")),
+                "embed_duration_total": ms(self._span_dur_all("embed")),
+                "prompt_assembly_duration": ms(self.span_dur("prompt_assembly")),
                 "pre_generation_total": ms(pre_gen),
                 "ack_at": ms(self.first_t("ack.emitted")),
                 # final_llm_ttft is ONLY reported when a generative LLM ran;
@@ -283,12 +298,26 @@ class TurnTrace:
                 bar,
             ]
             return "\n".join(lines)
+        # reconcile the PRE-GENERATION window: everything from turn_lock.acquired
+        # to final_llm.start should add up to pre_generation_total.
+        pg = g.get("pre_generation_total")
+        acct = sum(v for v in (g.get("intent_detector_duration"),
+                               g.get("context_build_duration"),
+                               g.get("prompt_assembly_duration")) if v)
+        unexplained = None if pg is None else round(pg - acct, 1)
         lines += [
             row("intent detector (local)", "intent_detector_duration"),
             row("router / classifier LLM", "router_duration"),
-            row("memory duration", "memory_duration"),
+            row("context build (retrieval+embed, to_thread)", "context_build_duration"),
+            row("  - query embedding", "ctx_embed_duration"),
+            row("  - memory / user-model / narrative", "memory_duration"),
+            row("  - relationship / self / threads", "ctx_stores_duration"),
+            row("  - embedding calls (summed, all)", "embed_duration_total"),
+            row("prompt assembly (to_thread)", "prompt_assembly_duration"),
             "  internal-state/reflection                folded into final generation call",
             row("PRE-GENERATION TOTAL", "pre_generation_total"),
+            f"  {'PRE-GEN unaccounted (lock wait / scheduling)':<44} "
+            + ("     n/a " if unexplained is None else f"{unexplained:>9.1f}") + " ms",
             row("ack emitted at", "ack_at"),
             row("final LLM TTFT", "final_llm_ttft"),
             row("final LLM wallclock", "final_llm_wallclock"),
