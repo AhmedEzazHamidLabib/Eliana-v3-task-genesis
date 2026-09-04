@@ -111,7 +111,8 @@ check("provider -> first token (UPSTREAM) is measured (~1.1s)",
       str(sf["ttft_provider_to_first_token"]))
 ftxt = tf.render()
 check("render splits local dispatch prep vs UPSTREAM provider time",
-      "UPSTREAM" in ftxt and "local dispatch prep" in ftxt and "ctx threadpool queue wait" in ftxt)
+      "UPSTREAM" in ftxt and "local dispatch prep" in ftxt
+      and ("ctx crit-pool queue wait" in ftxt or "ctx threadpool queue wait" in ftxt))
 # with the queue wait now named, PRE-GEN unaccounted collapses toward ~0
 acct3 = sum(v for v in (sf["intent_detector_duration"], sf["ctx_threadpool_queue_wait"],
                         sf["context_build_duration"], sf["ctx_to_prompt_assembly_gap"],

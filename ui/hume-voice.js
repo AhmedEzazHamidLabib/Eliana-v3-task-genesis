@@ -314,6 +314,11 @@
       this._noAudioWatch = 0;
       this._noAudioMs = 9000;
       this._sawAudioThisTurn = false;
+      // 2B.7 TASK 1 — per-turn user-transcript projection state
+      this._turnUserContent = "";
+      this._turnUserContentRaw = "";
+      this._turnUserEmitted = false;
+      this._lastEmittedNorm = "";
       // startup watchdog: if we don't reach `listening` within this window, the
       // start attempt is declared failed at whatever `_stage` it reached (so it
       // can never hang forever leaving `_starting` stuck true).
@@ -463,6 +468,48 @@
       try { if (VDEBUG) console.log("[hume-diag]", ev, extra === undefined ? "" : extra); } catch (_) {}
     }
 
+    // 2B.7 TASK 1 — one-line marker for the REAL live Hume transcript-projection
+    // boundary. Always on (one per turn, low volume). NEVER logs audio.
+    _uiTx(event, raw, clean, projectionCalled, note) {
+      try {
+        console.log("[HUME UI TRANSCRIPT]",
+          "event=" + event,
+          "raw=" + JSON.stringify((raw || "").slice(0, 120)),
+          "clean=" + JSON.stringify((clean || "").slice(0, 120)),
+          "projection_called=" + !!projectionCalled,
+          "note=" + (note || "none"));
+      } catch (_) {}
+    }
+
+    // Emit the user's finalized utterance to the app exactly ONCE per turn.
+    // Called from the final `user_message` (when Hume sends one) AND — as a
+    // fallback for EVI configs that only stream interim `user_message` events —
+    // from `assistant_message` / the first `audio_output` (Eliana replying
+    // unambiguously means the user's utterance is complete). VIEW ONLY: the
+    // app's onUser just projects a bubble; the canonical turn is made by the
+    // mounted CLM regardless of this.
+    _finalizeUserTranscript(via) {
+      if (this._turnUserEmitted || !this._turnUserContent) return;
+      this._turnUserEmitted = true;
+      this._lastEmittedNorm = (this._turnUserContentRaw || "")
+        .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      this._uiTx(via, this._turnUserContentRaw, this._turnUserContent, true, "finalized via " + via);
+      if (this._diag.firstUserMessageMs == null) {
+        this._diag.firstUserMessageMs = this._t0 ? Math.round(this._nowMs() - this._t0) : null;
+        this._mark("user_message");
+      }
+      this._diag.userMessages++;
+      this._diagLog("user_message", this._turnUserContent.slice(0, 60));
+      try { this.h.onUser && this.h.onUser(this._turnUserContent); } catch (_) {}
+    }
+
+    _resetUserTurn() {
+      this._turnUserContent = "";
+      this._turnUserContentRaw = "";
+      this._turnUserEmitted = false;
+      this._lastEmittedNorm = "";
+    }
+
     _armNoAudioWatch() {
       this._clearNoAudioWatch();
       this._sawAudioThisTurn = false;
@@ -538,11 +585,29 @@
 
         // ── mic (also wants the fresh gesture) ──
         this._mark("getusermedia");
+        const _gumConstraints = {
+          audio: { echoCancellation: true, noiseSuppression: true,
+                   autoGainControl: true, channelCount: 1 },
+        };
         try {
-          this.micStream = await navigator.mediaDevices.getUserMedia({
-            audio: { echoCancellation: true, noiseSuppression: true,
-                     autoGainControl: true, channelCount: 1 },
-          });
+          this.micStream = await navigator.mediaDevices.getUserMedia(_gumConstraints);
+        } catch (e0) {
+          // 2B.7 — on a provider switch (ElevenLabs -> Hume) the browser
+          // SpeechRecognition mic is often still releasing; getUserMedia races
+          // it and throws NotReadableError/AbortError. Retry ONCE after a short
+          // beat before failing.
+          const nm0 = (e0 && e0.name) || "";
+          if (!dead() && (nm0 === "NotReadableError" || nm0 === "TrackStartError"
+                          || nm0 === "AbortError")) {
+            this._diagLog("getusermedia_retry", nm0);
+            await new Promise(r => setTimeout(r, 350));
+            if (dead()) { this._teardown(); return; }
+          }
+        }
+        try {
+          if (!this.micStream) {
+            this.micStream = await navigator.mediaDevices.getUserMedia(_gumConstraints);
+          }
         } catch (e) {
           this._diag.getUserMediaOk = false;
           const nm = (e && e.name) || "Error";
@@ -692,6 +757,18 @@
       this.h.onClose && this.h.onClose(1000, "client stop");
     }
 
+    // 2B.7 — hard reset to a pristine restartable state. Called by startHume()
+    // before a retry so a stuck `_starting` (a getUserMedia/await that never
+    // settled and outran its watchdog) can never permanently wedge Hume.
+    reset() {
+      this._closing = false;
+      this._teardown();
+      this._starting = false;
+      this._epoch += 1;
+      this.state = "idle"; this._stage = "idle"; this._diag.stage = "idle";
+      this._diag.lastError = null;
+    }
+
     isRunning() { return this.running; }
 
     // ── mic → Hume ──
@@ -785,10 +862,22 @@
           break;
         case "user_message": {
           const raw = (m.message && m.message.content) || "";
+          const isFinal = !m.interim;
           // STAGE 1/2 — the raw Hume ASR transcript, verbatim, before any of our
           // handling. `interim:true` = a partial (stage 1); final = stage 2.
-          vlog(m.interim ? "hume user_message PARTIAL (raw):" : "hume user_message FINAL (raw):",
+          vlog(isFinal ? "hume user_message FINAL (raw):" : "hume user_message PARTIAL (raw):",
                JSON.stringify(raw));
+          const _rawNorm = (raw || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+          // If this turn's utterance was ALREADY emitted, a user_message with
+          // the SAME text is a replay (reconnect / Hume retry) — ignore it.
+          // DIFFERENT text after an emit means a new spoken turn started.
+          if (this._turnUserEmitted) {
+            if (_rawNorm && _rawNorm === (this._lastEmittedNorm || "")) {
+              this._uiTx("user_message_replay", raw, "", false, "same as already-emitted turn — ignored");
+              break;
+            }
+            this._resetUserTurn();
+          }
           // bootstrap -> prosody -> self-echo. The self-echo strip here is
           // DISPLAY ONLY — Hume's servers call our CLM directly with their own
           // transcript, so the authoritative echo suppression is server-side in
@@ -796,16 +885,20 @@
           const cleaned = cleanTranscript(raw);
           const content = stripSelfEcho(cleaned);
           if (content !== raw.trim()) vlog("  -> after clean (bootstrap/prosody/echo):", JSON.stringify(content));
-          if (!content) break;   // bootstrap / prosody / self-echo — not novel user speech
-          if (m.interim) { this.h.onPartial && this.h.onPartial(content); break; }
-          this.h.onPartial && this.h.onPartial("");
-          this.h.onUser && this.h.onUser(content);
-          this._diag.userMessages++;
-          if (this._diag.firstUserMessageMs == null) {
-            this._diag.firstUserMessageMs = this._t0 ? Math.round(this._nowMs() - this._t0) : null;
-            this._mark("user_message");   // the pipeline is PROVEN end to end (input side)
+          if (content) {
+            // latest interim OR final wins as the turn's user transcript
+            this._turnUserContent = content;
+            this._turnUserContentRaw = raw;
           }
-          this._diagLog("user_message", content.slice(0, 60));
+          this._uiTx(isFinal ? "user_message_final" : "user_message_interim",
+                     raw, content, false, content ? "stored" : "empty after clean");
+          if (!isFinal) {
+            if (content) this.h.onPartial && this.h.onPartial(content);
+            break;
+          }
+          // final user_message: emit the projection now
+          this.h.onPartial && this.h.onPartial("");
+          this._finalizeUserTranscript("user_message_final");
           // a genuine new user turn — any audio still queued from the PREVIOUS
           // assistant turn is now stale; drop it so a late chunk can't play over
           // (or after) the new exchange.
@@ -819,6 +912,10 @@
         }
         case "assistant_message": {
           const content = (m.message && m.message.content) || "";
+          // Eliana replying => the user's utterance is DEFINITELY complete.
+          // Fallback finalize for EVI configs that only stream interim
+          // user_message events and never send a non-interim one.
+          this._finalizeUserTranscript("assistant_message");
           if (content) {
             this._diag.assistantMessages++;
             this._diagLog("assistant_message", "(CLM reply reached Hume)");
@@ -831,6 +928,7 @@
         case "audio_output":
           this._sawAudioThisTurn = true;
           this._clearNoAudioWatch();
+          this._finalizeUserTranscript("audio_output");   // belt-and-braces fallback
           this._diag.audioChunks++;
           if (this._diag.firstAudioOutputMs == null) {
             this._diag.firstAudioOutputMs = this._t0 ? Math.round(this._nowMs() - this._t0) : null;
@@ -843,12 +941,14 @@
           this._assistantEnded = true;
           this._clearNoAudioWatch();
           this._diagLog("assistant_end");
+          this._resetUserTurn();      // turn over — next user_message is a new utterance
           try { endAssistantSpeech(); } catch (_) {}
           this._maybeFinishSpeaking();
           break;
         case "user_interruption":
           this._outputGen = (this._outputGen || 0) + 1;
           this._clearNoAudioWatch();
+          this._resetUserTurn();      // the barge-in utterance is a fresh turn
           this._flushPlayback();
           try { endAssistantSpeech(); } catch (_) {}
           this._setState("listening");
@@ -976,7 +1076,8 @@
       this._clearNoAudioWatch();
       this._clearStartWatch();
       this._clearMicFlowWatch();
-      cancelAnimationFrame(this._levelRaf); this._levelRaf = 0;
+      try { (global.cancelAnimationFrame || (() => {}))(this._levelRaf); } catch (_) {}
+      this._levelRaf = 0;
       this.h.onLevel && this.h.onLevel(0);
       if (this.ws) {
         try { this.ws.onclose = null; this.ws.onerror = null; this.ws.close(); } catch (_) {}
@@ -989,6 +1090,11 @@
       if (this.micStream) { this.micStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} }); this.micStream = null; }
       if (this.audioCtx) { try { this.audioCtx.close(); } catch (_) {} this.audioCtx = null; }
       this.analyser = null; this.playGain = null; this._liveSources.clear();
+      // teardown is COMPLETE — the object is idle and fully restartable. A
+      // subsequent start() must never be blocked by a stale `_closing` from a
+      // prior stop() (2B.7 "ElevenLabs -> Hume: Hume no longer works").
+      this._closing = false;
+      this._resetUserTurn && this._resetUserTurn();
       if (this.state !== "error") { this.state = "idle"; this._stage = "idle"; this._diag.stage = "idle"; }
     }
   }

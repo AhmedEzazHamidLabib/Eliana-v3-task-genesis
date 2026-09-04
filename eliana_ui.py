@@ -1167,6 +1167,8 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
             return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
 
     async def api_chat(request: Request):
+        import time as _t
+        _req_recv = _t.monotonic()   # 2B.7 — the true "request received" anchor
         try:
             body = await request.json()
         except Exception:
@@ -1177,20 +1179,21 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
             source = "text"
 
         async def stream():
-            import time as _t
             _t0 = _t.monotonic()
+            _stream_start_ms = round((_t0 - _req_recv) * 1000, 1)
             _first_delta_ms = None
             gen = run_chat_turn(text, source)
             try:
                 async for delta in gen:
                     if delta:
                         if _first_delta_ms is None:
-                            _first_delta_ms = round((_t.monotonic() - _t0) * 1000, 1)
+                            _first_delta_ms = round((_t.monotonic() - _req_recv) * 1000, 1)
                         yield {"data": json.dumps({"delta": delta})}
                 done_payload = {"done": True, "turn_id": _LIVE["last_turn_id"],
                                 "server_ms": {
+                                    "req_recv_to_stream_start": _stream_start_ms,
                                     "req_recv_to_first_delta": _first_delta_ms,
-                                    "req_recv_to_done": round((_t.monotonic() - _t0) * 1000, 1)}}
+                                    "req_recv_to_done": round((_t.monotonic() - _req_recv) * 1000, 1)}}
                 with contextlib.suppress(Exception):
                     _tr = trace.active_or_last()
                     if _tr is not None:
@@ -1199,11 +1202,20 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
                             "pre_generation_total": _sm.get("pre_generation_total"),
                             "final_llm_ttft": _sm.get("final_llm_ttft"),
                             "query_embedding": _sm.get("ctx_embed_duration"),
+                            "ctx_pool_queue_wait": _sm.get("ctx_pool_queue_wait"),
+                            "pa_pool_queue_wait": _sm.get("pa_pool_queue_wait"),
+                            "event_loop_lag_max_pregen": _sm.get("event_loop_lag_max_pregen"),
                         })
                 if source == "voice":
+                    _sm2 = done_payload["server_ms"]
                     print(f"[UI TIMING] /api/chat voice turn  "
+                          f"req_recv->stream_start={_stream_start_ms}ms  "
                           f"req_recv->first_delta={_first_delta_ms}ms  "
-                          f"req_recv->done={done_payload['server_ms']['req_recv_to_done']}ms",
+                          f"pre_gen={_sm2.get('pre_generation_total')}ms  "
+                          f"ttft={_sm2.get('final_llm_ttft')}ms  "
+                          f"ctx_pool_wait={_sm2.get('ctx_pool_queue_wait')}ms  "
+                          f"loop_lag={_sm2.get('event_loop_lag_max_pregen')}ms  "
+                          f"req_recv->done={_sm2['req_recv_to_done']}ms",
                           flush=True)
                 yield {"data": json.dumps(done_payload)}
                 yield {"data": "[DONE]"}
@@ -1407,39 +1419,50 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         _t0 = _t.monotonic()
         _tag = f"turn={turn_id or '?'} model={eliana_tts.model_id()} fmt={eliana_tts.output_format()} chars={len(text)}"
         print(f"[TTS] request start   {_tag}", flush=True)
-        agen = eliana_tts.synthesize_stream(text)
-        # pull the first chunk here so a config/API/network failure becomes a
-        # clean JSON error rather than a broken audio stream or a 500.
-        try:
-            first = await agen.__anext__()
-        except eliana_tts.ElevenTTSError as e:
-            # a real ElevenLabs API problem (bad key, 4xx/5xx, config) — the
-            # message already carries the HTTP status when there was one.
-            print(f"[TTS] ElevenLabs API error  {_tag}  after={ (_t.monotonic()-_t0)*1000:.0f}ms  {e}", flush=True)
-            return JSONResponse({"error": str(e)}, status_code=502)
-        except StopAsyncIteration:
-            print(f"[TTS] ElevenLabs empty stream  {_tag}", flush=True)
-            return JSONResponse({"error": "ElevenLabs returned no audio"}, status_code=502)
-        except (asyncio.CancelledError, GeneratorExit):
-            # the BROWSER aborted this request (barge-in / provider switch /
-            # elevenPlayer.cancel) before the first byte — NOT a network failure.
-            print(f"[TTS] request aborted by client (pre-first-byte)  {_tag}  "
-                  f"after={ (_t.monotonic()-_t0)*1000:.0f}ms", flush=True)
-            raise
-        except Exception as e:  # network / DNS / TLS / read
-            cls = type(e).__name__
-            aborted = False
-            with contextlib.suppress(Exception):
-                aborted = await request.is_disconnected()
-            kind = "client disconnected mid-request" if aborted else "outbound network"
-            print(f"[TTS] {cls} ({kind})  {_tag}  after={ (_t.monotonic()-_t0)*1000:.0f}ms  repr={e!r}", flush=True)
-            if aborted:
-                # nothing to send — the caller went away. 499-style; body is moot.
-                return JSONResponse({"error": "client disconnected"}, status_code=499)
-            return JSONResponse(
-                {"error": f"ElevenLabs unreachable ({cls}). "
-                          f"Check outbound network / the ElevenLabs service."},
-                status_code=502)
+
+        async def _open(agen_tag: str):
+            g = eliana_tts.synthesize_stream(text, tag=agen_tag)
+            return g, await g.__anext__()
+
+        agen = first = None
+        # ONE bounded recovery attempt: if the FIRST byte fails with an outbound
+        # network error (a stale pooled connection — the live "ReadError after
+        # 22 s" symptom) and the browser is still there and the turn is current,
+        # refresh the ElevenLabs client (fresh pool) and try once more. Never
+        # loops; never retries an API error, a client abort, or an empty stream.
+        for _attempt in range(2):
+            try:
+                agen, first = await _open("try" + str(_attempt))
+                break
+            except eliana_tts.ElevenTTSError as e:
+                print(f"[TTS] ElevenLabs API error  {_tag}  after={(_t.monotonic()-_t0)*1000:.0f}ms  {e}", flush=True)
+                return JSONResponse({"error": str(e)}, status_code=502)
+            except StopAsyncIteration:
+                print(f"[TTS] ElevenLabs empty stream  {_tag}", flush=True)
+                return JSONResponse({"error": "ElevenLabs returned no audio"}, status_code=502)
+            except (asyncio.CancelledError, GeneratorExit):
+                print(f"[TTS] request aborted by client (pre-first-byte)  {_tag}  "
+                      f"after={(_t.monotonic()-_t0)*1000:.0f}ms", flush=True)
+                raise
+            except Exception as e:  # network / DNS / TLS / read
+                cls = type(e).__name__
+                aborted = False
+                with contextlib.suppress(Exception):
+                    aborted = await request.is_disconnected()
+                if aborted:
+                    print(f"[TTS] {cls} (client disconnected pre-first-byte)  {_tag}", flush=True)
+                    return JSONResponse({"error": "client disconnected"}, status_code=499)
+                if _attempt == 0:
+                    with contextlib.suppress(Exception):
+                        gen = await eliana_tts.refresh_client()
+                        print(f"[TTS] {cls} (outbound) — refreshed client -> gen {gen}, retrying once  {_tag}", flush=True)
+                    continue
+                print(f"[TTS] {cls} (outbound, retry failed)  {_tag}  "
+                      f"after={(_t.monotonic()-_t0)*1000:.0f}ms  repr={e!r}", flush=True)
+                return JSONResponse(
+                    {"error": f"ElevenLabs unreachable ({cls}). "
+                              f"Check outbound network / the ElevenLabs service."},
+                    status_code=502)
 
         _sent = len(first or b"")
         _first_ms = (_t.monotonic() - _t0) * 1000

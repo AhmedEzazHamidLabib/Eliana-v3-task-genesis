@@ -13,7 +13,7 @@ launching games, browsing to URLs, file operations, and (later)
 drafting/monitoring email via MCP connectors. See "Cognitive
 Architecture" below.
 
-## Current Phase: ONE branch (`main`), voice path WORKS end-to-end on real hardware — CHECKPOINT 2B.6 landed (transcript projection · fuzzy echo · latency attribution · persistence race · repetition · anti-AI evaluator); a live speaker+mic run is the remaining validation. Do NOT begin CHECKPOINT 3.
+## Current Phase: ONE branch (`main`), voice path WORKS end-to-end on real hardware — CHECKPOINT 2B.7 landed (real Hume transcript boundary, bounded ElevenLabs TTS + retry, dedicated critical-path thread pool, provider-switch mic/restart fix, corrected timing semantics); a live speaker+mic acceptance run is the remaining validation. Do NOT begin CHECKPOINT 3.
 
 A Hume EVI voice interface exists (see "Hume Voice Integration"). Typed
 input (`python executor.py`) is fully working. The original prototype goal
@@ -355,6 +355,241 @@ real utterance · greeting / bootstrap suppression (once per session) · Session
 architecture · evaluator OFF-PATH · ONE deduplicated embedding · ONE streamed
 conversational generation call · avatar cp4 / renderer · `main` as the only
 working branch. **Do not push.**
+
+### Done — CHECKPOINT 2B.7: real-live-run fixes — Hume transcript boundary, bounded ElevenLabs TTS concurrency + retry, dedicated critical-path pool, provider-switch mic/restart bug, corrected timing semantics (2026-09-04)
+
+**`ui/hume-voice.js` + `ui/app.js` + `ui/eleven-player.js` + `ui/mic-session.js` +
+`eliana_tts.py` + `eliana_ui.py` + `eliana_trace.py` + `executor.py`. NO change
+to conversational personality / evaluator / repetition detector / memory /
+affect semantics / canonical history / Session & Data / Personality Profile /
+avatar / the query-embedding or one-streamed-generation architecture. On
+`main`. Driven by a REAL live speaker+mic acceptance run after 2B.6, which
+proved initial Hume startup now works very well (context build ~1.5s, provider
+connect ~1.3s, request→first-SSE ~4s) and found three concrete remaining bugs.**
+
+**1. Hume `You · voice` transcript — root cause + real fix.** 2B.6 wired
+`HUME_HANDLERS.onUser` to fire on a non-interim `user_message`, verified only
+via `window.__humeHandlers` direct invocation. The live run never showed a
+bubble. Root cause candidates were narrowed by tracing the real EVI event flow
+rather than re-guessing at the projection helper: `_onEviMessage`'s
+`user_message` branch called `onUser` ONLY on `interim:false`; some EVI
+turns/configs can legitimately never send a non-interim `user_message`, so
+`onUser` never fired at all. Fix (`ui/hume-voice.js`): a per-turn
+`_turnUserContent`/`_turnUserEmitted` tracker now records the LATEST
+`user_message` (interim or final) and `_finalizeUserTranscript(via)` emits it
+to `onUser` **exactly once per turn** from whichever boundary proves the
+utterance is complete first — a non-interim `user_message`, OR (fallback)
+`assistant_message`, OR (belt-and-braces) the first `audio_output` chunk —
+since Eliana replying unambiguously means the utterance ended. A replayed
+identical `user_message` within the same turn is ignored (`_lastEmittedNorm`);
+a genuinely new turn (after `assistant_end`/`user_interruption`) always fires
+again. New always-on `[HUME UI TRANSCRIPT] event=... raw=... clean=...
+projection_called=... note=...` marker at every relevant boundary (never logs
+audio). `ui/app.js` `projectHumeUserBubble` dedup bug also fixed: it matched
+`cn.startsWith(t)` against ANY existing user bubble, so a later turn sharing an
+opening word with an earlier one was wrongly suppressed — replaced with exact
+normalized-text dedup. `renderTranscript` retirement is now FIFO-aware
+(`data-hume-seq`): the oldest un-retired Hume projection retires on the next
+canonical user turn, exact-text match preferred, else FIFO (Hume turns are
+strictly sequential, so FIFO is always correct) — a canonical turn whose text
+drifted slightly from the browser's own transcript (ASR/prosody variance) no
+longer leaves a stale duplicate bubble. **Invariant preserved: VIEW ONLY** —
+`onUser`/projection never calls `/api/chat`, never creates a second canonical
+turn, never re-runs cognition/evaluator/affect (the mounted CLM already did all
+of that). New `test_hume_transcript_projection.js` drives `_onEviMessage` with
+the real EVI event shapes (not the debug hook) — final `user_message`,
+interim-only finalized by `assistant_message`, interim-only finalized by
+`audio_output`, three sequential turns, a replayed final, bootstrap/prosody
+text — ALL PASS.
+
+**2. ElevenLabs local cognition latency — root cause found, NOT relabelled.**
+Live logs showed `prompt assembly` up to 5781 ms and `ctx.end -> prompt
+assembly` up to 1641 ms on ElevenLabs turns immediately after a provider
+switch, while the identical code path on a Hume turn was ~0 ms — proving Terra
+itself was fast (confirmed: `provider gen -> first token` was 15-93 ms on the
+same bad turns) and the stall was 100% local. Root cause: `_make_context` and
+`build_streaming_generation` still ran on `asyncio.to_thread`'s **default loop
+executor** — the SAME pool Starlette/uvicorn and any other in-process
+`run_in_executor(None, …)` share — so when the ElevenLabs path's own work
+(now-bounded TTS fan-out, `/api/voice/state` phase POSTs, `prewarm()`) queued
+anything onto that pool, the next turn's context/prompt work queued behind it.
+2B.6 had already isolated *off-path* work into `_OFFPATH_EXECUTOR`; 2B.7 adds a
+**second dedicated pool, `executor._CRIT_EXECUTOR`** (`ELIANA_CRIT_WORKERS`,
+default 4), and routes `_make_context` / `build_streaming_generation` for
+CONVERSATIONAL, TASK, THINKING and GREETING through it (`_crit_to_thread`) —
+now NOTHING else in the process can ever queue behind it. Instrumentation
+added the requested granularity: `context_build.worker_begin/end` and
+`prompt_assembly.worker_begin/end` marks (with `thread=<pool-thread-name>`)
+split **pool queue wait** from **actual worker CPU** from **loop-resume delay**;
+a cheap **event-loop lag monitor** (`_loop_lag_monitor`, a 40 ms heartbeat
+whose overrun is a direct readout of "the event loop itself was blocked")
+reports `event_loop_lag_max_pregen`; `_pool_stats()` snapshots both pools'
+queued/active/max at `ctx.dispatch`. `eliana_trace.render()` now prints `ctx
+crit-pool queue wait`, `ctx worker CPU`, `ctx worker_end -> loop resume`, the
+matching `pa …` rows, the worst pre-gen event-loop lag, and both pools'
+snapshot — a multi-second gap now always has a named owner. Live-verified
+(browser automation, real Terra + real ElevenLabs, one clean turn):
+`ctx_pool_queue_wait=0ms`, `pa_pool_queue_wait=0ms`, `event_loop_lag=0ms`,
+`pre_generation_total=719ms` — the isolation holds. The multi-turn contention
+the user saw needs a live multi-turn capture to quantify the improvement
+(the mechanism removing it is now in place and unit-tested — see TASK 2 in
+`test_executor_isolation.py`: a saturated off-path pool no longer delays a
+`_crit_to_thread` hop, < 250 ms observed vs. unbounded before).
+
+**3. ElevenLabs TTS transport — unhealthy, now bounded + resilient.**
+*Root cause, audited not assumed:* (a) the browser player (`ui/eleven-player.js`
+`drain()`) fired a `POST /api/voice/tts` for **every** chunk the instant the
+chunker emitted it — a multi-sentence reply could open 8-13 simultaneous
+ElevenLabs requests, hitting the account's concurrency limit (the live
+`ReadError after ~22s` and `5-9s` first-byte times). (b) `eliana_tts._client()`
+disposed the outgoing client via the deprecated, sometimes-no-op
+`asyncio.get_event_loop().create_task(...)` and had no `max_connections` cap or
+short keepalive expiry, so a stale/half-dead pooled connection could survive
+indefinitely and be silently reused. Fixes: **(client)** `httpx.Limits(
+max_connections=4, max_keepalive_connections=2, keepalive_expiry=15.0)`,
+HTTP/1.1 explicit (a half-dead h2 connection is harder to detect), a proper
+`refresh_client()` that retires the old client onto a drain list and closes it
+async-safely, `client_gen()` + per-request `[TTS req#N]` logging (created /
+headers @Nms / first byte @Nms / complete @Nms, with `client_gen` and
+`active` count — TASK 3's requested request-lifecycle instrumentation).
+**(retry)** `eliana_ui.api_voice_tts` now makes ONE bounded recovery attempt:
+if the FIRST byte fails with a genuine outbound network error (not an API
+error, not a client abort, not an empty stream) it calls `refresh_client()` and
+retries exactly once before returning a clean 502 — never loops, never retries
+after a client disconnect, never double-delivers audio (verified: exactly one
+chunk body on the successful retry). **(client concurrency)** `ui/eleven-player.js`
+gains a bounded dispatch queue (`MAX_INFLIGHT` = 3, `d.maxInflightTts`): chunk 0
+always dispatches immediately (first-audio priority, unchanged latency); every
+later chunk queues and only the network-fetch phase counts against the limit —
+the slot releases the instant the audio body is downloaded, so a slow local
+decode can never starve the queue. `maybeFinish` was extended to also require
+`synthQueue.length === 0 && ttsInFlight === 0` so turn-completion still can't
+fire early. New `test_tts_retry.py` (real uvicorn, mocked `synthesize_stream`):
+a one-shot `ReadError` → refresh + retry → HTTP 200, exactly one chunk, exactly
+one `refresh_client()` call; a genuine API error → 502, NO retry; a persistent
+network error → exactly 2 attempts then 502 (bounded); no secret in the error
+body. `test_eleven_queue.js` re-verified green (13 cases) after decoupling the
+concurrency limit from decode.
+
+**4. ElevenLabs → Hume provider switch — root cause + fix.** Two independent
+bugs, both found by tracing the exact switch sequence rather than adding
+retries blind: **(a)** `ui/mic-session.js` `disableMic()` — called by
+`setVoiceProvider`/`startHume` as a "stop the other engine's hardware" step —
+also set `S.micWanted = false`, a SECOND, independent mic-intent store from
+`ui/voice-intent.js`'s `micWantedByUser`. A switch INTO Hume therefore silently
+turned the user's own mic intent off at the mic-session layer even though
+`voiceIntent.wanted` (the one the rest of the app reads) stayed true — the
+exact live symptom (`mic_wanted=False` in the server's `[VOICE OWNER]` log) was
+a real second source of truth, not a logging artifact. Fix: new
+`micSession.suspendHardware()` — stops recognition, releases the mic, **never
+touches `S.micWanted`** — used everywhere a provider switch needs to stop the
+outgoing engine's hardware; `disableMic()` (the real user-off action) is
+unchanged. **(b)** `HumeVoice.stop()` → `_teardown()` never reset `this._closing`
+back to `false`, and a start failure left `state="error"` permanently (by
+design, so the UI shows the failure) but nothing ever attempted a clean
+restart. Combined with `getUserMedia` racing the outgoing browser
+`SpeechRecognition`'s asynchronous mic release (a real timing race — the
+outgoing engine's `stop()` returns before the OS actually frees the device),
+Hume's `start()` reliably hit `NotReadableError`/`AbortError` seconds after a
+fast ElevenLabs→Hume switch and then stayed wedged. Fixes: `_teardown()` now
+resets `_closing=false` (a torn-down session is always fully restartable); new
+`HumeVoice.reset()` hard-resets `_starting`/`state`/`_epoch`/diagnostics, called
+by `startHume()` before any attempt when the engine is in `state==="error"`;
+`getUserMedia` retries ONCE after a 350 ms beat on
+`NotReadableError`/`TrackStartError`/`AbortError` before failing; and
+`setVoiceProvider` now waits ~250 ms after suspending the outgoing hardware
+before starting Hume when the mic intent is on. New `[HUME SWITCH]
+prev->next stage=...` marker at every stage (begin / disposed_eleven /
+stopped_hume / suspended_sr_and_eleven / mic_release_wait_done /
+intent_reapplied, the last carrying live `humeRunning`/`humeState`). Verified
+live (browser automation — no real mic, so Hume genuinely fails at
+`getusermedia` with the expected `NotAllowedError`, but the LIFECYCLE is fully
+exercised): `elevenlabs→hume→elevenlabs→hume→elevenlabs→hume`, 6 switches —
+`mic_wanted` stayed `true` in every `[VOICE OWNER]` log across the entire
+sequence (previously would have flipped false on the first switch INTO Hume);
+`[HUME SWITCH] pre-start reset from state=error` fired and cleanly recovered
+every time Hume was re-entered after the (automation-only) permission failure;
+0 console errors; 0 leaked resources (`ws`/`micStream`/`audioCtx` all null after
+each teardown). New `test_provider_lifecycle.js`: `suspendHardware()` preserves
+intent while `disableMic()` still clears it on purpose; a scripted
+hume→eleven→hume→eleven→hume round trip on `voice-intent.js` keeps
+`micWantedByUser` true throughout and starts the correct engine every time;
+`HumeVoice` stop()→start() and a simulated wedge→`reset()` are both provably
+restartable with no leaked handles across 5 repeated cycles.
+
+**5. Timing semantics corrected (`window.__voiceTiming()`).** Root cause of the
+apparently-contradictory numbers (`submit -> /api/chat response = 2792ms` next
+to `/api/chat response -> first Terra delta = 18579ms` while the server
+independently measured `req_recv -> first_delta = 18594ms`, i.e. almost the
+WHOLE server time was hiding inside the client's second segment): the label
+`"/api/chat response"` was fetch()-resolution, i.e. **response HEADERS**, not
+the first SSE token — so `chat_response -> first_delta` was correctly measuring
+nearly the server's entire pre-gen+TTFT window, just under a misleading name.
+Renamed to what each mark actually is:
+`utterance_finalized → api_fetch_started → api_response_headers →
+first_sse_delta → chunk0_emitted → tts_fetch_started → tts_headers →
+tts_body_complete → decode_complete → chunk0_scheduled → playback_started`.
+Server-side, `req_recv` is now captured at the TOP of `api_chat` (before
+`await request.json()`), the SSE `done` payload adds `req_recv_to_stream_start`
++ the new `ctx_pool_queue_wait` / `pa_pool_queue_wait` /
+`event_loop_lag_max_pregen` fields, and the `[UI TIMING]` server log line
+prints all of them. `vtBreakdown()` now returns `{abs, intervals, server,
+reconcile}` — `abs` = every mark's ms-since-utterance_finalized, `intervals` =
+adjacent deltas, and a `reconcile` block that checks client
+`api_response_headers → first_sse_delta` against server `req_recv → first
+SSE delta` and flags `ok:false` if they diverge by > 800 ms. Live-verified: one
+real ElevenLabs turn reconciled to `client=2446ms` vs `server=2469ms`
+(`ok:true`), `req_recv → stream handler start = 0ms` (no server-side staging
+wait was ever the issue). Instrumentation only — no change to when the first
+token is actually sent.
+
+**Optional Hume latency polish — no change made.** The live warm-Hume numbers
+in this checkpoint's brief (context build ~1.5s, connect ~1.3s, ~4s to first
+SSE) show no reproducible, safely-removable LOCAL gap distinct from the
+already-attributed context-build/provider-connect windows; the dominant cost is
+upstream (embedding + Terra TTFT), which TASK 3's own rule says to leave alone.
+The dedicated `_CRIT_EXECUTOR` (TASK 2) benefits Hume turns identically (same
+code path) without any Hume-specific change. **Explicitly: no Hume PCM/turn-
+taking/CLM-streaming change was made.**
+
+**Tests.** New: `test_hume_transcript_projection.js` (14 checks — real EVI
+event shapes), `test_provider_lifecycle.js` (mic-intent + HumeVoice
+restart/reset, 15 checks), `test_tts_retry.py` (bounded retry + no-dup-audio +
+bounded-not-infinite, real uvicorn), `test_executor_isolation.py` (pool
+identity + saturation-doesn't-stall + source-grep that every off-path call site
+uses `_offpath_to_thread` and the conv critical path uses `_crit_to_thread`).
+Extended: `test_pregen_trace.py` (pool-queue-wait + worker-CPU + loop-resume
+split), `test_eleven_queue.js` (still green after decoupling the concurrency
+limit from decode — network-only gating). All ALL PASS, plus full regression
+green: `test_selfecho` (+ 2B.6 §N), `test_voicefix` (js+py), `test_voice_owner`,
+`test_tts_chunker`, `test_hume_startup`, `test_mic_intent`, `test_voice_status`,
+`test_voice_listen_during_tts`, `test_deterministic`, `test_clm_parse`,
+`test_canonical_history`, `test_consolidation`, `test_affect`,
+`test_repetition_antiai` (real-evaluator scores unchanged from 2B.6),
+`test_evaluator_model`, `test_aec_trace_crash`, `test_thinking_escalation`,
+`test_turn_taking`, `test_session_integrity`, `test_voice_ownership_server`,
+`test_voice_barge_history`, `test_voice_providers`, `test_ui` (58) — no
+regressions. Browser automation (no mic): Hume projection + FIFO retirement +
+dedup, a real ElevenLabs turn's timing fully reconciled, a 6-switch
+ElevenLabs↔Hume cycle with mic intent preserved throughout and clean
+error-recovery, 0 console errors.
+
+**Remaining — needs the user's live hardware (see Live Acceptance below):**
+whether the Hume transcript now visibly appears for 3 consecutive real spoken
+turns; whether the multi-turn ElevenLabs local-latency improvement is
+quantitatively confirmed; a real ElevenLabs→Hume switch with actual mic
+permission (automation can only prove the lifecycle, not a successful
+`getUserMedia`); 3 consecutive clean ElevenLabs turns with the new bounded TTS
+concurrency + retry under real network conditions.
+
+**DO NOT REGRESS:** everything listed in 2B.6 DO NOT REGRESS, plus: the
+initial Hume startup path verified fast+smooth on real hardware this round
+(untouched architecturally) · `_OFFPATH_EXECUTOR` (2B.6) · the new
+`_CRIT_EXECUTOR` · bounded ElevenLabs TTS concurrency + the one-shot retry ·
+`suspendHardware()` vs `disableMic()` distinction (provider switches must
+NEVER call `disableMic()`) · `HumeVoice.reset()` restart path · the
+`[HUME SWITCH]` / `[HUME UI TRANSCRIPT]` / `[TTS req#N]` diagnostics. **Do not
+push.**
 
 ### Done — CHECKPOINT 2B.6: Hume visible transcript projection · ElevenLabs fuzzy self-echo · PRE-GEN latency attributed + off-path thread isolation · relationship.jsonl WinError-5 fix · sharp repetition handling · harsh anti-AI evaluator (2026-09-04)
 

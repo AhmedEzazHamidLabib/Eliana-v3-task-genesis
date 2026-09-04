@@ -218,6 +218,18 @@
         change();
       },
       toggleMic() { S.micWanted ? api.disableMic() : api.enableMic(); },
+      // 2B.7 — stop the SpeechRecognition HARDWARE (release the mic) WITHOUT
+      // touching the durable user intent `S.micWanted`. Used on a provider
+      // switch: switching engines must not read as "the user turned the mic
+      // off". The new engine restarts input from the preserved intent.
+      suspendHardware() {
+        clearSilence("suspendHardware"); gen++;
+        buffer = ""; interim = ""; candidateNorm = ""; submittedTurn = false;
+        if (ttsResumeTimer != null) { clearTimer(ttsResumeTimer); ttsResumeTimer = null; }
+        stopRecog();
+        log("suspendHardware", { micWanted: S.micWanted });
+        change();
+      },
       // user explicitly ends the turn (press-hold release): submit what is
       // buffered NOW, skip the grace. keepArmed=false also disables the mic.
       endTurnNow(keepArmed) {

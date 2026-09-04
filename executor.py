@@ -1172,12 +1172,79 @@ _OFFPATH_EXECUTOR = _futures.ThreadPoolExecutor(
     thread_name_prefix="eliana-offpath",
 )
 
+# CHECKPOINT 2B.7 — the critical path (context build + prompt assembly) gets its
+# OWN dedicated pool too. `asyncio.to_thread` uses the loop's DEFAULT executor,
+# which is also used by Starlette/uvicorn for sync route handlers, file ops, and
+# anything else in-process that calls run_in_executor(None, ...). On an
+# ElevenLabs session the browser fires many concurrent /api/voice/tts + phase
+# POSTs; any sync work they trigger on the default pool then queues the next
+# turn's context/prompt to_thread behind it. A dedicated critical pool that
+# NOTHING else touches removes that coupling.
+_CRIT_EXECUTOR = _futures.ThreadPoolExecutor(
+    max_workers=int(os.getenv("ELIANA_CRIT_WORKERS", "4")),
+    thread_name_prefix="eliana-crit",
+)
+
 
 async def _offpath_to_thread(fn, *args):
     """asyncio.to_thread equivalent, pinned to the dedicated off-path pool so
     it can never steal a critical-path worker. A coroutine (not a bare Future)
     so _spawn_bg / create_task accept it exactly like asyncio.to_thread(...)."""
     return await asyncio.get_running_loop().run_in_executor(_OFFPATH_EXECUTOR, fn, *args)
+
+
+async def _crit_to_thread(fn, *args):
+    """asyncio.to_thread for critical-path retrieval/prompt work — dedicated
+    pool, isolated from the loop default executor and from off-path work."""
+    return await asyncio.get_running_loop().run_in_executor(_CRIT_EXECUTOR, fn, *args)
+
+
+def _pool_stats(ex: "_futures.ThreadPoolExecutor") -> dict:
+    """Best-effort snapshot of a ThreadPoolExecutor's saturation (CPython
+    internals; guarded)."""
+    try:
+        qsize = ex._work_queue.qsize()
+    except Exception:
+        qsize = -1
+    try:
+        threads = len(ex._threads)
+    except Exception:
+        threads = -1
+    return {"queued": qsize, "threads": threads, "max": getattr(ex, "_max_workers", -1)}
+
+
+# ── event-loop lag monitor (2B.7) ─────────────────────────────────────────
+# A cheap heartbeat: schedule a callback every 40 ms and measure how late it
+# actually fires. `lag_ms` is the worst overrun since the last read — a direct
+# readout of "the event loop was blocked" (sync CPU work on the loop, a
+# call_soon storm, GC). Started lazily on the first turn.
+_LOOP_LAG = {"max": 0.0, "last": 0.0, "task": None}
+
+
+async def _loop_lag_monitor():
+    import time as _t
+    period = 0.04
+    while True:
+        t0 = _t.monotonic()
+        await asyncio.sleep(period)
+        over = (_t.monotonic() - t0 - period) * 1000.0
+        _LOOP_LAG["last"] = over
+        if over > _LOOP_LAG["max"]:
+            _LOOP_LAG["max"] = over
+
+
+def _ensure_loop_monitor():
+    if _LOOP_LAG["task"] is None or _LOOP_LAG["task"].done():
+        try:
+            _LOOP_LAG["task"] = asyncio.get_running_loop().create_task(_loop_lag_monitor())
+        except RuntimeError:
+            pass
+
+
+def _loop_lag_read_reset() -> float:
+    v = _LOOP_LAG["max"]
+    _LOOP_LAG["max"] = 0.0
+    return round(v, 1)
 
 
 def _spawn_bg(coro, name: str) -> asyncio.Task:
@@ -1214,7 +1281,7 @@ async def run_task_turn(turn: "TurnContext", session: Session, state: "ElianaSta
     """
     text = turn.raw_text
     _tr = trace.get()
-    bundle = await asyncio.to_thread(_make_context, "TASK", turn, state)
+    bundle = await _crit_to_thread(_make_context, "TASK", turn, state)
     _log_context(bundle)
     src_ids = [i for i in (turn.canonical_user_id,) if i]
     try:
@@ -1399,11 +1466,14 @@ async def rotate_session(state: ElianaState) -> dict:
     consolidation: dict = {"applied": [], "skipped": [], "errors": [], "capsule_ok": False,
                            "op_count": 0, "ran": False}
     try:
-        result = await asyncio.to_thread(
-            eliana_consolidation.run_session_consolidation, frozen, session_id=old_id)
-        applied = await asyncio.to_thread(
+        # session-close (user idle) — heavy LLM call; keep it OFF the default
+        # loop executor. functools.partial: run_in_executor takes no kwargs.
+        import functools as _ft
+        result = await _offpath_to_thread(_ft.partial(
+            eliana_consolidation.run_session_consolidation, frozen, session_id=old_id))
+        applied = await _offpath_to_thread(_ft.partial(
             eliana_consolidation.apply_operations, result,
-            session_id=old_id, source_turn_ids=frozen_ids)
+            session_id=old_id, source_turn_ids=frozen_ids))
         consolidation = {**applied, "ran": True,
                          "call_error": result.get("error"),
                          "skipped_reason": result.get("skipped_reason")}
@@ -1554,10 +1624,13 @@ def _log_context(bundle, *, extra: str = "") -> None:
 
 
 def _make_context(mode: str, turn: TurnContext, state: ElianaState):
-    """Blocking (retrieval + embedding) — call via asyncio.to_thread. Wrapped in
+    """Blocking (retrieval + embedding) — call via _crit_to_thread. Wrapped in
     a `context_build` span so the whole retrieval/embedding cost is visible in
-    the trace, not hidden inside PRE-GENERATION TOTAL."""
+    the trace, not hidden inside PRE-GENERATION TOTAL. `context_build.worker_*`
+    marks bound the ACTUAL CPU window inside the pool thread (2B.7), separating
+    it from pool queue wait + loop-resume delay."""
     tr = trace.bind(turn.trace) if turn.trace else trace
+    tr.mark("context_build.worker_begin", thread=threading.current_thread().name)
     tr.span_start("context_build", mode=mode)
     try:
         return eliana_context.build_context(
@@ -1565,6 +1638,17 @@ def _make_context(mode: str, turn: TurnContext, state: ElianaState):
             prosody=(turn.prosody or None))
     finally:
         tr.span_end("context_build")
+        tr.mark("context_build.worker_end")
+
+
+def _assemble_prompt(tr, *args):
+    """build_streaming_generation on the critical pool, with worker-window
+    marks (2B.7)."""
+    tr.mark("prompt_assembly.worker_begin", thread=threading.current_thread().name)
+    try:
+        return eliana_conversational.build_streaming_generation(*args)
+    finally:
+        tr.mark("prompt_assembly.worker_end")
 
 
 async def _pump_conversational(turn: TurnContext, state: ElianaState, system_prompt: str):
@@ -1682,12 +1766,19 @@ async def _run_conversational(turn: TurnContext, state: ElianaState):
 
     turn.route = "CONVERSATIONAL"
     trace.mark("route.forced", mode="CONVERSATIONAL")
+    _ensure_loop_monitor()
+    _tr = trace.bind(turn.trace)
+    _loop_lag_read_reset()   # start a fresh lag window for this turn's pre-gen
 
     # dispatch marks bracket every critical-path to_thread hop so the trace can
-    # attribute threadpool queue wait (dispatch -> span .start) separately from
-    # the work itself — this is where the old "PRE-GEN unaccounted" time hid.
-    trace.bind(turn.trace).mark("ctx.dispatch")
-    bundle = await asyncio.to_thread(_make_context, "CONVERSATIONAL", turn, state)
+    # attribute pool queue wait (dispatch -> worker_begin), worker CPU
+    # (worker_begin -> worker_end) and loop-resume delay (worker_end -> next
+    # loop mark) separately — 2B.7.
+    _tr.mark("ctx.dispatch", crit_pool=_pool_stats(_CRIT_EXECUTOR),
+             offpath_pool=_pool_stats(_OFFPATH_EXECUTOR),
+             threads=threading.active_count())
+    bundle = await _crit_to_thread(_make_context, "CONVERSATIONAL", turn, state)
+    _tr.mark("ctx.resumed", loop_lag_ms=_loop_lag_read_reset())
     if not _committed(turn):     # superseded during retrieval -> leave no trace
         return
     _commit_user_turn(turn, state, mode="CONVERSATIONAL")
@@ -1698,16 +1789,19 @@ async def _run_conversational(turn: TurnContext, state: ElianaState):
     turn.ctx["prosody"] = bundle.prosody
     turn.history_snapshot = bundle.history_pairs
     _tr_pa = trace.bind(turn.trace)
-    _tr_pa.mark("prompt_assembly.dispatch")
+    _tr_pa.mark("prompt_assembly.dispatch", crit_pool=_pool_stats(_CRIT_EXECUTOR),
+                offpath_pool=_pool_stats(_OFFPATH_EXECUTOR))
     _tr_pa.span_start("prompt_assembly")
     try:
-        system_prompt = await asyncio.to_thread(
-            ec.build_streaming_generation, turn.raw_text, bundle.history_pairs,
+        system_prompt = await _crit_to_thread(
+            _assemble_prompt, _tr_pa,
+            turn.raw_text, bundle.history_pairs,
             {"memory_section": bundle.memory_section, "last_feedback": bundle.evaluator_feedback},
             bundle.sensitivities, None, bundle.prosody, bundle.affect,
         )
     finally:
         _tr_pa.span_end("prompt_assembly")
+    _tr_pa.mark("prompt_assembly.resumed", loop_lag_ms=_loop_lag_read_reset())
     if not _committed(turn):
         return
     ec._last_system_prompt = system_prompt
@@ -1790,12 +1884,12 @@ async def _run_greeting(turn: TurnContext, state: ElianaState):
     ec = eliana_conversational
     turn.route = "GREETING"
     trace.mark("route.forced", mode="GREETING")
-    bundle = await asyncio.to_thread(
+    bundle = await _crit_to_thread(
         eliana_context.build_context, "GREETING", "", state.history, None)
     _log_context(bundle)
     seed = ("[The voice session just started. Greet the user naturally as Eliana — "
             "warm, brief, in your own voice, one or two sentences, no menu of options.]")
-    system_prompt = await asyncio.to_thread(
+    system_prompt = await _crit_to_thread(
         ec.build_streaming_generation, seed, bundle.history_pairs,
         {"memory_section": bundle.memory_section, "last_feedback": bundle.evaluator_feedback},
         bundle.sensitivities, None, None, bundle.affect,
@@ -1851,7 +1945,7 @@ async def _run_thinking(turn: TurnContext, state: ElianaState, ack: bool,
     if not _committed(turn):
         return
 
-    bundle = await asyncio.to_thread(_make_context, "THINKING", turn, state)
+    bundle = await _crit_to_thread(_make_context, "THINKING", turn, state)
     if not _committed(turn):
         return
 

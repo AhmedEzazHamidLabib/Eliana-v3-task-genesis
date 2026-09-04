@@ -126,16 +126,51 @@
     }
     function clearFirstWait() { if (firstWaitTimer) { clearTimer(firstWaitTimer); firstWaitTimer = null; } }
 
+    // 2B.7 — bounded TTS concurrency. Firing a fetch for EVERY chunk the moment
+    // the chunker emits it put 8-13 simultaneous POST /api/voice/tts in flight,
+    // which hit the ElevenLabs account concurrency limit and stalled (ReadError
+    // after ~20 s, 5 s+ first-byte). chunk 0 is always dispatched immediately
+    // (first-audio priority); the rest queue and run at most MAX_INFLIGHT at a
+    // time, in order, so a small prefetch stays ahead of playback without
+    // fanning out.
+    // The in-flight limit gates the NETWORK request only (that is what the
+    // ElevenLabs account concurrency limit cares about). The slot is released
+    // as soon as the audio body is downloaded / the request fails — local
+    // decode + scheduling are unbounded and never block the pipeline.
+    const MAX_INFLIGHT = d.maxInflightTts != null ? d.maxInflightTts : 3;
+    let ttsInFlight = 0;
+    const synthQueue = [];   // [{gen, idx, text}] pending dispatch
+    function _dispatch(job) {
+      if (job.gen !== curGen) { pumpSynth(); return; }
+      ttsInFlight++;
+      let released = false;
+      const releaseNet = () => {
+        if (released) return;
+        released = true;
+        ttsInFlight = Math.max(0, ttsInFlight - 1);
+        pumpSynth();
+      };
+      synth(job.gen, job.idx, job.text, releaseNet).catch(() => {}).finally(releaseNet);
+    }
+    function pumpSynth() {
+      while (ttsInFlight < MAX_INFLIGHT && synthQueue.length) {
+        _dispatch(synthQueue.shift());
+      }
+    }
+
     function drain(force) {
       for (const c of chunker.drain(force)) {
         clearFirstWait();
         const idx = chunkIdx++;
         if (idx === 0) onMark("chunk0_emitted", { chars: c.length });
-        synth(curGen, idx, c);
+        // chunk 0 jumps the queue (first-audio priority); the rest are ordered.
+        if (idx === 0) _dispatch({ gen: curGen, idx, text: c });
+        else { synthQueue.push({ gen: curGen, idx, text: c }); pumpSynth(); }
       }
     }
 
-    async function synth(gen, idx, text) {
+    async function synth(gen, idx, text, releaseNet) {
+      releaseNet = releaseNet || (() => {});
       const ctrl = new AbortCtrl(); controllers.add(ctrl);
       let arr;
       if (idx === 0) onMark("chunk0_tts_fetch_start", { chars: text.length });
@@ -145,17 +180,20 @@
           body: JSON.stringify({ text, turn_id: gen + "." + idx }), signal: ctrl.signal,
         });
         controllers.delete(ctrl);
-        if (gen !== curGen) return;
+        if (gen !== curGen) { releaseNet(); return; }
         if (idx === 0) onMark("chunk0_tts_response", { status: r.status });
         if (!r.ok) {
           let msg = "HTTP " + r.status;
           try { const j = await r.json(); if (j && j.error) msg = j.error; } catch (_) {}
+          releaseNet();
           return chunkFail(gen, idx, msg);
         }
         arr = await r.arrayBuffer();
         if (idx === 0) onMark("chunk0_body_complete", { bytes: arr.byteLength });
+        releaseNet();                       // network slot free — decode is local
       } catch (e) {
         controllers.delete(ctrl);
+        releaseNet();
         if ((e && e.name === "AbortError") || gen !== curGen) return;
         return chunkFail(gen, idx, "request failed: " + ((e && e.message) || e));
       }
@@ -227,6 +265,7 @@
       // (nextToSchedule)". Without this the turn settled early and later chunks
       // "disappeared" (the real-hardware "only the first chunk speaks" bug).
       if (ended && chunker.length === 0 && controllers.size === 0
+          && synthQueue.length === 0 && ttsInFlight === 0
           && nextToSchedule >= chunkIdx
           && decoded.size === 0 && scheduled.size === 0) {
         speaking = false;
@@ -243,6 +282,7 @@
     function cancel(why) {
       for (const ctrl of controllers) { try { ctrl.abort(); } catch (_) {} }
       controllers.clear();
+      synthQueue.length = 0; ttsInFlight = 0;   // 2B.7 — drop queued TTS jobs
       for (const src of scheduled) { try { src.onended = null; src.stop(); } catch (_) {} }
       scheduled.clear();
       decoded.clear();
@@ -274,6 +314,7 @@
         chunkerLength: chunker.length,
         chunksCreated: chunkIdx,
         ttsRequestsInFlight: controllers.size,
+        ttsInFlight, ttsQueued: synthQueue.length, maxInflight: MAX_INFLIGHT,
         decodedIndexes: [...decoded.keys()].sort((a, b) => a - b),
         scheduledIndexes: [...scheduled].map(s => s._idx).sort((a, b) => a - b),
         currentlyPlaying: [...scheduled].map(s => s._idx).sort((a, b) => a - b)[0] ?? null,
@@ -310,7 +351,12 @@
         ended = true;
         drain(true);                     // flush every remaining speakable chunk
         const tail = (chunker.flush ? chunker.flush() : "").trim();
-        if (tail) { clearFirstWait(); synth(curGen, chunkIdx++, tail); }
+        if (tail) {
+          clearFirstWait();
+          const idx = chunkIdx++;
+          if (idx === 0) { onMark("chunk0_emitted", { chars: tail.length }); _dispatch({ gen: curGen, idx, text: tail }); }
+          else { synthQueue.push({ gen: curGen, idx, text: tail }); pumpSynth(); }
+        }
         maybeFinish(gen);
       },
       speakOneShot(text) {

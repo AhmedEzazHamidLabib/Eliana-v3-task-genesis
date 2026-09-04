@@ -81,7 +81,7 @@ def _fake_eval(**kw):
 _TTS = {"mode": "ok", "calls": 0, "last_text": None}
 
 
-async def _fake_synth(text, *, voice_settings=None, timeout=30.0):
+async def _fake_synth(text, *, voice_settings=None, timeout=30.0, tag=""):
     _TTS["calls"] += 1
     _TTS["last_text"] = text
     if _TTS["mode"] == "error":

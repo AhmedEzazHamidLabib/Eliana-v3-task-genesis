@@ -41,46 +41,78 @@ _MAX_TEXT_CHARS = 5000            # one conversational chunk/reply; guard runawa
 
 _CLIENT = None            # cached module-level httpx.AsyncClient (warm TLS + pool)
 _CLIENT_KEY = None         # the api-key the cached client was built for
+_CLIENT_GEN = 0            # bumped every time a fresh client is built (diagnostics)
+_STALE_CLIENTS: list = []  # old clients awaiting close (closed lazily off the hot path)
+
+
+def client_gen() -> int:
+    return _CLIENT_GEN
+
+
+def _build_client():
+    import httpx
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(30.0, connect=6.0, read=20.0, write=10.0),
+        # 2B.7: CAP concurrent connections. The browser player fans chunks out;
+        # without a cap, 8-13 simultaneous requests hit the ElevenLabs account
+        # concurrency limit and stall (ReadError after ~20 s). keepalive kept
+        # small + a SHORT expiry so a connection can't sit half-dead for long.
+        limits=httpx.Limits(max_connections=4, max_keepalive_connections=2,
+                            keepalive_expiry=15.0),
+        http2=False,   # HTTP/1.1 — a half-dead h2 connection is worse to detect
+    )
 
 
 def _client():
     """ONE cached httpx.AsyncClient for the process.
 
     A fresh `httpx.AsyncClient()` per call means a cold DNS + TLS handshake to
-    api.elevenlabs.io on EVERY TTS chunk — ~150-400 ms of pure setup latency on
-    the first (and every) chunk of a reply, entirely hidden inside "first byte".
-    This is the exact shape of the 2B.3 embedding-client regression. Keeping one
-    warm client with a live connection pool removes that setup cost from chunk 0
-    (and keeps the pool warm for the rest of the reply)."""
-    global _CLIENT, _CLIENT_KEY
-    import httpx
-
+    api.elevenlabs.io on EVERY TTS chunk. Keeping one warm client removes that
+    setup cost. 2B.7: the client is capped (max_connections=4), keepalive
+    expires fast (15 s) so a stale pooled connection can't linger, and
+    `refresh_client()` gives the retry path a guaranteed-fresh pool."""
+    global _CLIENT, _CLIENT_KEY, _CLIENT_GEN
     key = _api_key()
     if _CLIENT is None or _CLIENT_KEY != key:
         if _CLIENT is not None:
-            try:
-                import asyncio
-                asyncio.get_event_loop().create_task(_CLIENT.aclose())
-            except Exception:
-                pass
-        _CLIENT = httpx.AsyncClient(
-            timeout=httpx.Timeout(30.0, connect=8.0),
-            limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=120.0),
-        )
+            _STALE_CLIENTS.append(_CLIENT)
+        _CLIENT = _build_client()
         _CLIENT_KEY = key
+        _CLIENT_GEN += 1
     return _CLIENT
+
+
+async def refresh_client() -> int:
+    """Discard the cached client + its (possibly stale) pool and build a fresh
+    one. Used by the ONE bounded TTS retry after an outbound network error.
+    Returns the new client generation."""
+    global _CLIENT, _CLIENT_KEY
+    if _CLIENT is not None:
+        _STALE_CLIENTS.append(_CLIENT)
+        _CLIENT = None
+        _CLIENT_KEY = None
+    _client()                      # rebuild now so the retry reuses it
+    await _drain_stale_clients()
+    return _CLIENT_GEN
+
+
+async def _drain_stale_clients() -> None:
+    while _STALE_CLIENTS:
+        c = _STALE_CLIENTS.pop()
+        try:
+            await c.aclose()
+        except Exception:
+            pass
 
 
 async def aclose_client() -> None:
     """Close the cached client (UI lifespan shutdown / tests)."""
     global _CLIENT, _CLIENT_KEY
     if _CLIENT is not None:
-        try:
-            await _CLIENT.aclose()
-        except Exception:
-            pass
+        _STALE_CLIENTS.append(_CLIENT)
         _CLIENT = None
         _CLIENT_KEY = None
+    await _drain_stale_clients()
 
 
 async def prewarm() -> bool:
@@ -161,15 +193,32 @@ class ElevenTTSError(RuntimeError):
     message is safe to surface to the UI (no secret)."""
 
 
+_ACTIVE_TTS = 0          # requests currently streaming from ElevenLabs
+_TTS_SEQ = 0             # monotonic per-request id (diagnostics)
+
+
+def active_requests() -> int:
+    return _ACTIVE_TTS
+
+
 async def synthesize_stream(text: str, *, voice_settings: dict | None = None,
-                            timeout: float = 30.0) -> AsyncIterator[bytes]:
+                            timeout: float = 30.0, tag: str = "") -> AsyncIterator[bytes]:
     """Async generator of audio bytes for `text`, streamed from ElevenLabs.
 
     Raises ElevenTTSError before yielding anything on a config/API problem so a
     caller can return a clean HTTP error. Once bytes start flowing, a mid-stream
     drop just ends the iterator.
+
+    2B.7: logs the request lifecycle — created / headers / first byte / complete
+    — with the cached-client generation + concurrent-request count, so a stale
+    pooled connection or an account-concurrency stall is visible.
     """
     import httpx
+    import time as _t
+    global _ACTIVE_TTS, _TTS_SEQ
+    _TTS_SEQ += 1
+    _rid = _TTS_SEQ
+    _q0 = _t.monotonic()
 
     text = (text or "").strip()
     if not text:
@@ -198,19 +247,33 @@ async def synthesize_stream(text: str, *, voice_settings: dict | None = None,
                "content-type": "application/json"}
 
     client = _client()      # cached, warm TLS + connection pool (see _client())
-    async with client.stream("POST", url, params=params, json=body,
-                             headers=headers, timeout=timeout) as resp:
-        if resp.status_code != 200:
-            # read the (small) error body for a useful message; never echo the key
-            detail = ""
-            try:
-                raw = await resp.aread()
-                detail = raw.decode("utf-8", "replace")[:300]
-            except Exception:
-                pass
-            raise ElevenTTSError(
-                f"ElevenLabs TTS HTTP {resp.status_code}"
-                + (f": {detail}" if detail else ""))
-        async for chunk in resp.aiter_bytes():
-            if chunk:
-                yield chunk
+    _ACTIVE_TTS += 1
+    _pfx = f"[TTS req#{_rid} {tag}]" if tag else f"[TTS req#{_rid}]"
+    print(f"{_pfx} created  client_gen={_CLIENT_GEN}  active={_ACTIVE_TTS}  chars={len(text)}", flush=True)
+    _first_byte = True
+    try:
+        async with client.stream("POST", url, params=params, json=body,
+                                 headers=headers, timeout=timeout) as resp:
+            _hdr_ms = (_t.monotonic() - _q0) * 1000
+            print(f"{_pfx} headers @ {_hdr_ms:.0f}ms  status={resp.status_code}", flush=True)
+            if resp.status_code != 200:
+                detail = ""
+                try:
+                    raw = await resp.aread()
+                    detail = raw.decode("utf-8", "replace")[:300]
+                except Exception:
+                    pass
+                raise ElevenTTSError(
+                    f"ElevenLabs TTS HTTP {resp.status_code}"
+                    + (f": {detail}" if detail else ""))
+            _n = 0
+            async for chunk in resp.aiter_bytes():
+                if chunk:
+                    if _first_byte:
+                        _first_byte = False
+                        print(f"{_pfx} first byte @ {(_t.monotonic()-_q0)*1000:.0f}ms", flush=True)
+                    _n += len(chunk)
+                    yield chunk
+            print(f"{_pfx} complete @ {(_t.monotonic()-_q0)*1000:.0f}ms  bytes={_n}", flush=True)
+    finally:
+        _ACTIVE_TTS = max(0, _ACTIVE_TTS - 1)

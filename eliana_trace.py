@@ -114,6 +114,16 @@ class TurnTrace:
                 return e["meta"]
         return {}
 
+    def _gap_s(self, a: str, b: str) -> Optional[float]:
+        ta, tb = self.first_t(a), self.first_t(b)
+        return None if (ta is None or tb is None) else (tb - ta)
+
+    def _pregen_loop_lag(self) -> Optional[float]:
+        vals = [v for v in ((self.meta_of("ctx.resumed") or {}).get("loop_lag_ms"),
+                            (self.meta_of("prompt_assembly.resumed") or {}).get("loop_lag_ms"))
+                if v is not None]
+        return max(vals) if vals else None
+
     # ── output ──────────────────────────────────────────────────────────
     def summary(self) -> dict:
         def ms(x: Optional[float]) -> Optional[float]:
@@ -213,6 +223,14 @@ class TurnTrace:
                 "ctx_stores_duration": ms(self.span_dur("ctx.stores")),
                 "embed_duration_total": ms(self._span_dur_all("embed")),
                 "prompt_assembly_duration": ms(self.span_dur("prompt_assembly")),
+                # 2B.7 pool-hop split
+                "ctx_pool_queue_wait": ms(self._gap_s("ctx.dispatch", "context_build.worker_begin")),
+                "ctx_worker_cpu": ms(self._gap_s("context_build.worker_begin", "context_build.worker_end")),
+                "ctx_loop_resume": ms(self._gap_s("context_build.worker_end", "ctx.resumed")),
+                "pa_pool_queue_wait": ms(self._gap_s("prompt_assembly.dispatch", "prompt_assembly.worker_begin")),
+                "pa_worker_cpu": ms(self._gap_s("prompt_assembly.worker_begin", "prompt_assembly.worker_end")),
+                "pa_loop_resume": ms(self._gap_s("prompt_assembly.worker_end", "prompt_assembly.resumed")),
+                "event_loop_lag_max_pregen": self._pregen_loop_lag(),
                 # 2B.6 fine-grained PRE-GEN + TTFT attribution
                 "ctx_threadpool_queue_wait": ms(
                     (self.first_t("context_build.start") or 0) - (self.first_t("ctx.dispatch") or 0)
@@ -339,6 +357,21 @@ class TurnTrace:
         ctx_queue = gap("ctx.dispatch", "context_build.start")
         ctx_to_pa = gap("context_build.end", "prompt_assembly.start")
         pa_to_gen = gap("prompt_assembly.end", "final_llm.start")
+        # 2B.7 — split the pool hop into: queue wait (dispatch -> worker_begin),
+        # actual CPU in the worker (worker_begin -> worker_end), loop-resume
+        # delay (worker_end -> the next loop-side mark). A multi-second gap in
+        # any of these has a NAMED owner now.
+        ctx_pool_wait = gap("ctx.dispatch", "context_build.worker_begin")
+        ctx_cpu = gap("context_build.worker_begin", "context_build.worker_end")
+        ctx_resume = gap("context_build.worker_end", "ctx.resumed")
+        pa_pool_wait = gap("prompt_assembly.dispatch", "prompt_assembly.worker_begin")
+        pa_cpu = gap("prompt_assembly.worker_begin", "prompt_assembly.worker_end")
+        pa_resume = gap("prompt_assembly.worker_end", "prompt_assembly.resumed")
+        ctx_lag = (self.meta_of("ctx.resumed") or {}).get("loop_lag_ms")
+        pa_lag = (self.meta_of("prompt_assembly.resumed") or {}).get("loop_lag_ms")
+        crit_pool = (self.meta_of("ctx.dispatch") or {}).get("crit_pool")
+        offpath_pool = (self.meta_of("ctx.dispatch") or {}).get("offpath_pool")
+        ctx_thread = (self.meta_of("context_build.worker_begin") or {}).get("thread")
         # TTFT breakdown — these are AFTER final_llm.start, i.e. inside
         # final_llm_ttft, not inside pre_generation_total.
         gen_prep = gap("final_llm.dispatch", "final_llm.provider_dispatch")
@@ -356,15 +389,24 @@ class TurnTrace:
         lines += [
             row("intent detector (local)", "intent_detector_duration"),
             row("router / classifier LLM", "router_duration"),
-            qrow("ctx threadpool queue wait", ctx_queue),
-            row("context build (retrieval+embed, to_thread)", "context_build_duration"),
+            qrow("ctx crit-pool queue wait", ctx_pool_wait if ctx_pool_wait is not None else ctx_queue),
+            qrow("ctx worker CPU (retrieval+embed)", ctx_cpu),
+            qrow("ctx worker_end -> loop resume", ctx_resume),
+            row("  context build span (queue+cpu+resume)", "context_build_duration"),
             row("  - query embedding", "ctx_embed_duration"),
             row("  - memory / user-model / narrative", "memory_duration"),
             row("  - relationship / self / threads", "ctx_stores_duration"),
             row("  - embedding calls (summed, all)", "embed_duration_total"),
-            qrow("ctx.end -> prompt assembly (loop + pa queue)", ctx_to_pa),
-            row("prompt assembly (to_thread)", "prompt_assembly_duration"),
+            qrow("ctx.end -> prompt assembly (loop sync)", ctx_to_pa),
+            qrow("pa crit-pool queue wait", pa_pool_wait),
+            qrow("pa worker CPU (string build)", pa_cpu),
+            qrow("pa worker_end -> loop resume", pa_resume),
+            row("  prompt assembly span (queue+cpu+resume)", "prompt_assembly_duration"),
             qrow("prompt assembly -> generation dispatch", pa_to_gen),
+            f"  {'event-loop lag (worst, pre-gen window)':<44} "
+            + (f"{max(x for x in (ctx_lag, pa_lag) if x is not None):>9.1f} ms"
+               if any(x is not None for x in (ctx_lag, pa_lag)) else "     n/a  ms"),
+            f"  crit-pool@dispatch: {crit_pool}   offpath-pool: {offpath_pool}",
             "  internal-state/reflection                folded into final generation call",
             row("PRE-GENERATION TOTAL", "pre_generation_total"),
             f"  {'PRE-GEN unaccounted (loop jitter, residual)':<44} "

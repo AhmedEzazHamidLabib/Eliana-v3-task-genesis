@@ -304,22 +304,28 @@
       if (VDEBUG && m.role === "user")   // STAGE 6 — canonical text as rendered
         vlog("canonical user turn rendered:", JSON.stringify(m.text), "id=" + m.id);
       // the canonical turn has arrived — retire the optimistic bubble(s) it
-      // replaces. Text-path bubbles (sendTurn pair) always retire. A Hume
-      // VIEW projection (data-hume-proj) retires only when THIS canonical text
-      // is the utterance it was projecting — so an earlier canonical turn
-      // loading in can't wrongly clear the current spoken turn's projection.
+      // replaces. Text-path bubbles (sendTurn pair) always retire. Hume turns
+      // are strictly sequential (one utterance at a time, no pipelining), so a
+      // canonical USER turn retires the OLDEST-seq unretired Hume projection —
+      // by exact text if it matches, else FIFO (covers ASR/prosody drift
+      // between the browser transcript and the CLM's own transcript).
       const _canonNorm = (m.text || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-      box.querySelectorAll(`.msg.${m.role}[data-optimistic="1"]`).forEach(n => {
-        if (n.dataset.humeProj === "1") {
-          const pn = (n.dataset.humeText || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-          if (m.role === "user" && _canonNorm && pn
-              && (_canonNorm === pn || _canonNorm.startsWith(pn) || pn.startsWith(_canonNorm))) {
-            n.remove();
-          }
-          return;
+      box.querySelectorAll(`.msg.${m.role}[data-optimistic="1"]:not([data-hume-proj])`)
+        .forEach(n => n.remove());
+      if (m.role === "user") {
+        const projs = [...box.querySelectorAll('.msg.user[data-hume-proj="1"]')]
+          .sort((a, b) => (+a.dataset.humeSeq || 0) - (+b.dataset.humeSeq || 0));
+        let retired = null;
+        const exact = projs.find(n =>
+          (n.dataset.humeText || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim() === _canonNorm);
+        if (exact) retired = exact;
+        else if (projs.length) retired = projs[0];   // FIFO
+        if (retired) {
+          vlog("[HUME UI TRANSCRIPT] projection_retired seq=" + retired.dataset.humeSeq
+            + " reason=" + (exact ? "canonical_text_match" : "fifo_canonical_user_turn"));
+          retired.remove();
         }
-        n.remove();
-      });
+      }
       // a canonical USER turn means the spoken utterance is now on screen —
       // drop the Hume "You: …" hint line.
       if (m.role === "user" && voicePending) clearVoiceHint();
@@ -419,8 +425,8 @@
     const streamToEleven = source === "voice" && voiceOutputMode() === "elevenlabs";
     let turnGen = -1;
     if (streamToEleven) {
-      vtStart(text);            // wall-clock 0 = the finalized utterance is submitted
-      vtMark("submit", {});
+      vtStart(text);            // wall-clock 0 = utterance_finalized (this call)
+      vtMark("utterance_finalized", {});
       turnGen = elevenPlayer.startTurn();
       micSession.ttsStarted();          // clean "her turn" handoff for the mic
       refreshVoicePill();
@@ -429,11 +435,12 @@
 
     let acc = "";
     try {
+      if (streamToEleven) vtMark("api_fetch_started", {});
       const resp = await fetch("/api/chat", {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ text, source }), signal: myAbort.signal,
       });
-      if (streamToEleven) vtMark("chat_response", {});
+      if (streamToEleven) vtMark("api_response_headers", {});   // fetch() resolved = HEADERS, not body
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = "";
@@ -449,7 +456,7 @@
           if (data === "[DONE]") continue;
           let obj; try { obj = JSON.parse(data); } catch { continue; }
           if (obj.delta) {
-            if (streamToEleven) vtMark("first_delta", {});
+            if (streamToEleven) vtMark("first_sse_delta", {});
             acc += obj.delta; bodyTextNode.nodeValue = acc; stickBottom(box);
             if (streamToEleven) elevenPlayer.pushText(turnGen, obj.delta);
           }
@@ -681,24 +688,30 @@
     if (next === prev) { renderProviderSelector(); return; }
 
     const engineChanged = (prev === "hume") !== (next === "hume");
+    const sw = (stage, extra) => { try { console.log("[HUME SWITCH]", prev + "->" + next,
+      "stage=" + stage + (extra ? " " + JSON.stringify(extra) : "")); } catch (_) {} };
+    sw("begin", { micWantedByUser, engineChanged });
 
-    // 1. dispose the OUTGOING provider fully, then hard-stop everything the
-    //    INCOMING provider forbids. `micWantedByUser` (the intent) is untouched.
-    if (prev === "elevenlabs") disposeEleven("provider switch");
+    // 1. dispose the OUTGOING provider fully, then stop everything the INCOMING
+    //    provider forbids — as HARDWARE stops only. `micWantedByUser` (the ONE
+    //    durable intent, in voiceIntent) is NEVER touched by a provider switch.
+    if (prev === "elevenlabs") { disposeEleven("provider switch"); sw("disposed_eleven"); }
     if (prev === "hume") {
       humeFellBack = false; humeDegraded = false;
       try { window.ElianaHumeVoice && window.ElianaHumeVoice.stop(); } catch (_) {}
+      sw("stopped_hume");
     }
     if (next === "hume") {
-      // Hume forbids browser SR AND ElevenLabs — stop both unconditionally
-      // (not just when the engine "changed") so a stale recognition or a
-      // half-torn-down player can never run alongside a Hume session.
-      if (micSession) micSession.disableMic();
+      // Hume forbids browser SR AND ElevenLabs. suspendHardware() releases the
+      // mic WITHOUT clearing the user's intent (disableMic() would clear it —
+      // that was the 2B.7 "switch = mic off" bug).
+      if (micSession) micSession.suspendHardware();
       disposeEleven("switch to Hume");
+      sw("suspended_sr_and_eleven");
     } else if (engineChanged && micSession) {
-      // hume -> elevenlabs/off: the browser SR session for the new engine is
-      // (re)started by voiceIntent.onProviderChange below; stop the old one.
-      micSession.disableMic();
+      // hume -> elevenlabs/off: stop the old SR; the new engine's SR is
+      // (re)started by voiceIntent.onProviderChange below from the intent.
+      micSession.suspendHardware();
     }
     logVoiceOwner(null, `provider switch ${prev} -> ${next}`);
 
@@ -710,10 +723,18 @@
     applyProviderState({ userInitiated });
     renderProviderSelector();
 
-    // 3. carry the listening intent to the NEW input engine (starts Hume, or
-    //    (re)starts browser SR, iff micWantedByUser). off<->elevenlabs with the
-    //    mic already running is a no-op here.
+    // 3. carry the listening intent to the NEW input engine. Switching TO Hume,
+    //    give the browser SR mic a beat to actually release before Hume calls
+    //    getUserMedia (SpeechRecognition.stop() frees the device asynchronously;
+    //    Hume grabbing it too soon -> NotReadableError -> HUME · ERROR — the
+    //    2B.7 "ElevenLabs -> Hume breaks Hume" bug).
+    if (next === "hume" && micWantedByUser) {
+      await new Promise(r => setTimeout(r, 250));
+      sw("mic_release_wait_done");
+    }
     voiceIntent.onProviderChange({ engineChanged });
+    sw("intent_reapplied", { humeRunning: !!(window.ElianaHumeVoice && window.ElianaHumeVoice.isRunning()),
+                             humeState: window.ElianaHumeVoice && window.ElianaHumeVoice.state });
   }
   window.__setVoiceProvider = setVoiceProvider;   // debug / tests
 
@@ -866,28 +887,33 @@
   // retires it the instant the canonical `You · voice` turn lands (one utterance
   // -> exactly one visible bubble). If that canonical turn never renders (the
   // pre-2B.6 bug), the projection stays so the user still sees what was heard.
-  let lastHumeUserText = "", lastHumeUserAt = 0;
+  let lastHumeUserText = "", lastHumeUserAt = 0, humeProjSeq = 0;
+  const _humeNorm = (s) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
   function projectHumeUserBubble(text) {
     const clean = (text || "").trim();
-    if (!clean) return;
+    if (!clean) { vlog("[HUME UI TRANSCRIPT] projection_skipped reason=empty"); return; }
     const box = $("#transcript");
-    const norm = (s) => (s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-    const cn = norm(clean);
-    // never double-project the same utterance (Hume replays user_message on
-    // reconnect; partial->final; full-history replay). Skip if a projection OR
-    // an already-rendered canonical user bubble carries this text.
+    const cn = _humeNorm(clean);
+    // never double-project the SAME utterance. Match is EXACT normalized only
+    // (a prefix/startsWith match wrongly suppressed a later turn that happened
+    // to share an opening — 2B.7 bug). A canonical user bubble already carrying
+    // this exact text also suppresses (the WS push beat us).
     for (const n of box.querySelectorAll(".msg.user")) {
       const bodyText = n.querySelector(".msg-body")?.firstChild?.textContent || "";
-      const t = norm(n.dataset.humeText || bodyText);
-      if (t && cn && (t === cn || t.startsWith(cn) || cn.startsWith(t))) return;
+      if (_humeNorm(n.dataset.humeText || bodyText) === cn) {
+        vlog("[HUME UI TRANSCRIPT] projection_skipped reason=already_on_screen");
+        return;
+      }
     }
-    const node = msgNode({ id: "hume-proj-" + Date.now(), role: "user", text: clean,
-                           source: "voice", status: "final", ts: null });
+    const node = msgNode({ id: "hume-proj-" + Date.now() + "-" + (++humeProjSeq),
+                           role: "user", text: clean, source: "voice", status: "final", ts: null });
     node.dataset.optimistic = "1";
     node.dataset.humeProj = "1";
+    node.dataset.humeSeq = String(humeProjSeq);
     node.dataset.humeText = clean;
     box.appendChild(node);
     stickBottom(box);
+    vlog("[HUME UI TRANSCRIPT] projection_rendered seq=" + humeProjSeq, JSON.stringify(clean.slice(0, 80)));
   }
 
   const HUME_HANDLERS = {
@@ -915,18 +941,20 @@
       // bubble can never show control text or a prosody tail.
       const V = window.ElianaVoiceText;
       const clean = ((V && V.cleanTranscript ? V.cleanTranscript(text) : (text || "")) || "").trim();
-      vlog("onUser (Hume real transcript):", JSON.stringify(clean));
       logVoiceOwner(null, "Hume user_message -> Hume calls /hume/chat/completions");
-      if (!clean) return;
+      if (!clean) { console.log("[HUME UI TRANSCRIPT] event=onUser projection_called=false note=empty"); return; }
       // dedup a replayed user_message (reconnect / partial->final / state replay)
       const now = Date.now();
       if (clean === lastHumeUserText && (now - lastHumeUserAt) < 20000) {
-        vlog("onUser: duplicate Hume user_message ignored (replay guard)");
+        console.log("[HUME UI TRANSCRIPT] event=onUser projection_called=false note=replay_guard "
+          + JSON.stringify(clean.slice(0, 80)));
         return;
       }
       lastHumeUserText = clean; lastHumeUserAt = now;
       voicePending = true;
       setVoiceHint("");                    // the real bubble replaces the interim hint
+      console.log("[HUME UI TRANSCRIPT] event=onUser projection_called=true "
+        + JSON.stringify(clean.slice(0, 80)));
       projectHumeUserBubble(clean);        // VIEW ONLY — canonical turn already exists
       if (voiceHintTimer) clearTimeout(voiceHintTimer);
       voiceHintTimer = setTimeout(() => { voicePending = false; }, 15000);
@@ -987,13 +1015,18 @@
   let humeBusy = false;   // re-entrancy guard around start()
   async function startHume() {
     if (voiceProvider !== "hume" || !humeOK) return;
-    if (humeBusy || window.ElianaHumeVoice.isRunning()
-        || window.ElianaHumeVoice.state === "connecting") return;
+    const H = window.ElianaHumeVoice;
+    if (humeBusy || H.isRunning() || H.state === "connecting") return;
+    // a prior attempt left the engine in error (or a stuck starting state) —
+    // hard-reset before retrying so it can never permanently wedge (2B.7).
+    if (H.state === "error" || H.state === "idle" && H._starting) {
+      try { console.log("[HUME SWITCH] pre-start reset from state=" + H.state); H.reset(); } catch (_) {}
+    }
     humeBusy = true;
     humeFellBack = false; humeDegraded = false; humeDegradedMsg = "";
-    // Hume owns mic + output — stand the browser SR session down and stop any
-    // ElevenLabs playback so nothing runs alongside Hume.
-    if (micSession) micSession.disableMic();
+    // Hume owns mic + output — stand the browser SR session down (HARDWARE only,
+    // keep the user's mic intent) and stop any ElevenLabs playback.
+    if (micSession) micSession.suspendHardware();
     disposeEleven("hume start");
     voiceEngine = "hume_evi_browser";
     $("#voice-note").textContent = "Starting Hume EVI (mic → session → listening)…";
@@ -1267,27 +1300,63 @@
       marks: {}, meta: {}, server_ms: null, done: false,
     };
   }
+  // 2B.7 — unambiguous monotonic anchors. Every mark is ms since
+  // utterance_finalized (=0). `abs` = absolute marks; `intervals` = adjacent
+  // deltas that must reconcile with the abs timeline. Client marks measure
+  // exactly what their names say (api_response_headers = fetch() resolution =
+  // HEADERS, NOT the first SSE token); server marks come from the SSE `done`.
   function vtBreakdown() {
     if (!voiceTiming) return null;
     const m = voiceTiming.marks, s = voiceTiming.server_ms || {};
+    const at = (k) => (m[k] != null ? +m[k].toFixed(0) : null);
     const seg = (a, b) => (m[a] != null && m[b] != null) ? +(m[b] - m[a]).toFixed(0) : null;
-    return {
-      "utterance finalized -> submit":            m.submit ?? 0,
-      "submit -> /api/chat response":             seg("submit", "chat_response"),
-      "/api/chat response -> first Terra delta":  seg("chat_response", "first_delta"),
-      "  (server: req_recv -> first delta)":      s.req_recv_to_first_delta ?? null,
-      "  (server: pre-generation total)":         s.pre_generation_total ?? null,
-      "  (server: query embedding)":              s.query_embedding ?? null,
-      "  (server: final LLM TTFT)":               s.final_llm_ttft ?? null,
-      "first delta -> chunk0 emitted (chunker)":  seg("first_delta", "chunk0_emitted"),
-      "chunk0 emitted -> TTS fetch start":        seg("chunk0_emitted", "chunk0_tts_fetch_start"),
-      "TTS fetch -> response headers":            seg("chunk0_tts_fetch_start", "chunk0_tts_response"),
-      "response -> full body downloaded":         seg("chunk0_tts_response", "chunk0_body_complete"),
-      "body -> decoded":                          seg("chunk0_body_complete", "chunk0_decoded"),
-      "decoded -> scheduled":                     seg("chunk0_decoded", "chunk0_scheduled"),
-      "scheduled -> ACTUAL playback start":       seg("chunk0_scheduled", "first_audio"),
-      "TOTAL utterance finalized -> first audio": m.first_audio ?? null,
+    const CH = "chunk0_";
+    const abs = {
+      utterance_finalized: 0,
+      api_fetch_started: at("api_fetch_started"),
+      api_response_headers: at("api_response_headers"),
+      first_sse_delta: at("first_sse_delta"),
+      chunk0_emitted: at("chunk0_emitted"),
+      tts_fetch_started: at(CH + "tts_fetch_start"),
+      tts_headers: at(CH + "tts_response"),
+      tts_body_complete: at(CH + "body_complete"),
+      decode_complete: at(CH + "decoded"),
+      chunk0_scheduled: at(CH + "scheduled"),
+      playback_started: at("first_audio"),
     };
+    const intervals = {
+      "utterance_finalized -> api_fetch_started":     seg("utterance_finalized", "api_fetch_started"),
+      "api_fetch_started -> api_response_headers":    seg("api_fetch_started", "api_response_headers"),
+      "api_response_headers -> first_sse_delta":      seg("api_response_headers", "first_sse_delta"),
+      "first_sse_delta -> chunk0_emitted":            seg("first_sse_delta", "chunk0_emitted"),
+      "chunk0_emitted -> tts_fetch_started":          seg("chunk0_emitted", CH + "tts_fetch_start"),
+      "tts_fetch_started -> tts_headers":             seg(CH + "tts_fetch_start", CH + "tts_response"),
+      "tts_headers -> tts_body_complete":             seg(CH + "tts_response", CH + "body_complete"),
+      "tts_body_complete -> decode_complete":         seg(CH + "body_complete", CH + "decoded"),
+      "decode_complete -> chunk0_scheduled":          seg(CH + "decoded", CH + "scheduled"),
+      "chunk0_scheduled -> playback_started":         seg(CH + "scheduled", "first_audio"),
+    };
+    const server = {
+      "req_recv -> stream handler start":   s.req_recv_to_stream_start ?? null,
+      "req_recv -> first SSE delta":        s.req_recv_to_first_delta ?? null,
+      "  of which pre-generation total":    s.pre_generation_total ?? null,
+      "  of which query embedding":         s.query_embedding ?? null,
+      "  of which final LLM TTFT":          s.final_llm_ttft ?? null,
+      "  of which ctx pool queue wait":     s.ctx_pool_queue_wait ?? null,
+      "  of which prompt-assembly pool wait": s.pa_pool_queue_wait ?? null,
+      "  of which event-loop lag (worst)":  s.event_loop_lag_max_pregen ?? null,
+    };
+    // reconcile: client (api_response_headers -> first_sse_delta) should ≈
+    // server (req_recv -> first SSE delta), within network slop.
+    const clientHdrToDelta = intervals["api_response_headers -> first_sse_delta"];
+    const svrRecvToDelta = s.req_recv_to_first_delta;
+    const reconcile = (clientHdrToDelta != null && svrRecvToDelta != null)
+      ? { client_headers_to_delta: clientHdrToDelta, server_recv_to_delta: svrRecvToDelta,
+          delta: +(clientHdrToDelta - svrRecvToDelta).toFixed(0),
+          ok: Math.abs(clientHdrToDelta - svrRecvToDelta) < 800 }
+      : null;
+    return { abs, intervals, server, reconcile,
+             total_to_first_audio: at("first_audio") };
   }
   function vtFinish() {
     if (!voiceTiming || voiceTiming._audioLogged) return;
