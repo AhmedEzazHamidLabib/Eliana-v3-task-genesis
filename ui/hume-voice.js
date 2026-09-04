@@ -218,6 +218,28 @@
     return remainder;
   }
 
+  // Is `text` substantially just a contiguous run of `reference` (Eliana's own
+  // words)? Used by the ElevenLabs barge-in guard: while Mia is mid-reply the
+  // browser recognizer routinely re-hears her audio (imperfect AEC on speakers)
+  // and the per-chunk temporal self-echo windows can miss an ASR-mangled version
+  // OR text from a chunk not yet started. This checks the WHOLE assistant turn
+  // text so an echo can never be mistaken for a real barge-in that cancels the
+  // remaining queue. A genuine barge-in has words that are NOT Eliana's, so its
+  // longest contiguous echo run stays well under the 80% bar.
+  function isEchoOf(text, reference) {
+    const rTok = _tok(reference), cTok = _tok(text);
+    if (cTok.length < 2 || rTok.length < 2) return false;
+    let best = 0;
+    for (let cs = 0; cs < cTok.length && cTok.length - cs > best; cs++) {
+      for (let rs = 0; rs < rTok.length; rs++) {
+        let k = 0;
+        while (cs + k < cTok.length && rs + k < rTok.length && _tokEq(cTok[cs + k], rTok[rs + k])) k++;
+        if (k > best) best = k;
+      }
+    }
+    return best >= Math.max(2, Math.ceil(cTok.length * 0.8));
+  }
+
   // Shared with ui/app.js (browser Web Speech path) so BOTH voice engines strip
   // synthetic greeting-control text + trailing prosody annotations identically,
   // before anything reaches a preview / the utterance buffer / sendTurn / a
@@ -227,7 +249,7 @@
   const voiceClean = (raw) => stripSelfEcho(cleanTranscript(raw));
   global.ElianaVoiceText = {
     cleanTranscript, stripBootstrap, stripProsody, voiceClean,
-    stripSelfEcho, registerAssistantSpeech, endAssistantSpeech, echoWindowActive,
+    stripSelfEcho, isEchoOf, registerAssistantSpeech, endAssistantSpeech, echoWindowActive,
     _echoConfig: ECHO,
   };
 
@@ -265,11 +287,29 @@
       this._startWatch = 0;
       this._startMs = 12000;
       this._stage = "idle";
+      this._epoch = 0;             // bumped on every teardown — voids an in-flight start()
       this._diag = { connectedAt: 0, userMessages: 0, assistantMessages: 0,
-                     audioChunks: 0, playbackStarts: 0, degradedFired: false, stage: "idle" };
+                     audioChunks: 0, playbackStarts: 0, degradedFired: false, stage: "idle",
+                     getUserMediaOk: null, liveTrackCount: 0, audioCtxState: "none",
+                     workletAttached: false, tokenOk: null, wsReadyState: null,
+                     wsOpenCount: 0, sessionSettingsSent: false, lastError: null };
     }
 
-    diagnostics() { return { ...this._diag, stage: this._stage, state: this.state, running: this.running }; }
+    // Compact, secret-free runtime snapshot — the exact failing boundary for the
+    // stage tracker + the live counters. Surfaced through window.__voiceDebug().
+    diagnostics() {
+      return {
+        ...this._diag,
+        stage: this._stage, state: this.state, running: this.running, starting: this._starting,
+        audioCtxState: this.audioCtx ? this.audioCtx.state : "none",
+        wsReadyState: this.ws ? this.ws.readyState : null,
+        liveTrackCount: this.micStream
+          ? this.micStream.getAudioTracks().filter(t => t.readyState === "live").length : 0,
+        micTrackStates: this.micStream
+          ? this.micStream.getAudioTracks().map(t => t.readyState + (t.enabled ? "" : "/disabled")) : [],
+        workletAttached: !!this.workletNode,
+      };
+    }
 
     _mark(stage) {
       this._stage = stage; this._diag.stage = stage;
@@ -320,8 +360,18 @@
       // bootstrap greeting on each.
       if (this.running || this._starting) return;
       this._starting = true;
+      this._epoch += 1;
+      const epoch = this._epoch;
+      // true once this attempt has been superseded (watchdog fired -> _fail ->
+      // _teardown bumps _epoch) or the caller stopped it. Every await checks it
+      // so a stage failure ALWAYS clears _starting and never continues a dead
+      // attempt (§7 "each startup stage failure clears `_starting`").
+      const dead = () => this._closing || epoch !== this._epoch;
       this.h = handlers || {};
       this._closing = false;
+      this._diag.getUserMediaOk = null; this._diag.tokenOk = null;
+      this._diag.workletAttached = false; this._diag.sessionSettingsSent = false;
+      this._diag.lastError = null; this._diag.wsReadyState = null;
       this._mark("start");
       this._setState("connecting");
       this._armStartWatch();
@@ -336,7 +386,9 @@
         this._mark("audiocontext");
         const AC = global.AudioContext || global.webkitAudioContext;
         this.audioCtx = new AC();
-        this.audioCtx.resume().catch(() => {});
+        this._diag.audioCtxState = this.audioCtx.state;
+        this.audioCtx.resume().then(() => { this._diag.audioCtxState = this.audioCtx && this.audioCtx.state; })
+          .catch(() => {});
         this.playGain = this.audioCtx.createGain();
         this.analyser = this.audioCtx.createAnalyser();
         this.analyser.fftSize = 512;
@@ -353,14 +405,29 @@
                      autoGainControl: true, channelCount: 1 },
           });
         } catch (e) {
-          this._fail("microphone " + (e && e.name === "NotAllowedError"
-            ? "permission denied — allow the mic for this site and try again"
-            : "unavailable: " + (e && e.message || e)));
+          this._diag.getUserMediaOk = false;
+          const nm = (e && e.name) || "Error";
+          const detail =
+            nm === "NotAllowedError" || nm === "SecurityError"
+              ? "permission denied — allow the mic for this site and try again"
+            : nm === "NotFoundError" || nm === "DevicesNotFoundError"
+              ? "no microphone device found"
+            : nm === "NotReadableError" || nm === "TrackStartError"
+              ? "the microphone is held by another application (close it and retry)"
+            : nm === "OverconstrainedError"
+              ? "no microphone satisfies the requested audio format"
+            : "unavailable: " + (e && e.message || e);
+          this._fail("microphone " + detail + " [" + nm + "]");
           return;
         }
+        if (dead()) { this._teardown(); return; }
+        this._diag.getUserMediaOk = true;
         this._mark("mic_stream");
-        if (!this.micStream.getAudioTracks().some(t => t.readyState === "live" && t.enabled)) {
-          this._fail("microphone produced no live audio track");
+        const liveTracks = this.micStream.getAudioTracks().filter(t => t.readyState === "live" && t.enabled);
+        this._diag.liveTrackCount = liveTracks.length;
+        if (!liveTracks.length) {
+          this._fail("microphone produced no live audio track (tracks: "
+            + JSON.stringify(this.micStream.getAudioTracks().map(t => t.readyState)) + ")");
           return;
         }
 
@@ -371,6 +438,7 @@
           const blobUrl = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "application/javascript" }));
           await this.audioCtx.audioWorklet.addModule(blobUrl);
           URL.revokeObjectURL(blobUrl);
+          if (dead()) { this._teardown(); return; }
           this.srcNode = this.audioCtx.createMediaStreamSource(this.micStream);
           this.workletNode = new AudioWorkletNode(this.audioCtx, "eliana-mic", {
             processorOptions: { frameSize: 2048 },
@@ -381,25 +449,30 @@
           sink.gain.value = 0;
           this.workletNode.connect(sink);
           sink.connect(this.audioCtx.destination);
+          this._diag.workletAttached = true;
         } catch (e) {
           this._fail("audio worklet failed: " + (e && e.message || e));
           return;
         }
 
-        if (this._closing) { this._teardown(); return; }
+        if (dead()) { this._teardown(); return; }
 
         // ── access token (secret stays server-side) ──
         this._mark("token");
         let info;
         try {
-          info = await fetch("/api/voice/hume/token", { method: "POST" }).then(r => r.json());
-          if (!info || !info.access_token) throw new Error(info && info.error || "no access token");
+          const tr = await fetch("/api/voice/hume/token", { method: "POST" });
+          info = await tr.json().catch(() => null);
+          if (!tr.ok) throw new Error((info && info.error) || ("HTTP " + tr.status));
+          if (!info || !info.access_token) throw new Error((info && info.error) || "no access token in response");
         } catch (e) {
+          this._diag.tokenOk = false;
           this._fail("Hume token endpoint failed: " + (e && e.message || e));
           return;
         }
+        if (dead()) { this._teardown(); return; }
+        this._diag.tokenOk = true;
         this.voiceName = info.voice_name || null;
-        if (this._closing) { this._teardown(); return; }
 
         // ── EVI websocket ──
         this._mark("websocket");
@@ -419,8 +492,10 @@
 
     _wireSocket(info, sampleRate) {
       this.ws.onopen = () => {
+        this._diag.wsReadyState = this.ws ? this.ws.readyState : null;
         if (this._closing) { try { this.ws.close(); } catch (_) {} return; }
         this._starting = false;
+        this._diag.wsOpenCount = (this._diag.wsOpenCount || 0) + 1;
         this._mark("ws_open");
         // pin the wardrobe voice + declare the mic audio format
         this._send({
@@ -428,6 +503,7 @@
           audio: { encoding: "linear16", sample_rate: sampleRate, channels: 1 },
           ...(info.voice_id ? { voice_id: info.voice_id } : {}),
         });
+        this._diag.sessionSettingsSent = true;
         this._mark("session_settings_sent");
         this.running = true;
         this.micOn = true;
@@ -444,16 +520,18 @@
       };
       this.ws.onmessage = (ev) => this._onEviMessage(ev);
       this.ws.onerror = () => {
+        this._diag.wsReadyState = this.ws ? this.ws.readyState : null;
         if (this._closing) return;
         // a ws error before `listening` is a start failure; after, a drop.
         if (!this.running) this._fail("Hume websocket error before the session opened");
         else this.h.onError && this.h.onError("Hume websocket error");
       };
       this.ws.onclose = (ev) => {
+        this._diag.wsReadyState = this.ws ? this.ws.readyState : null;
         if (this._closing) return;
         if (!this.running) {
           this._fail("Hume websocket closed before opening"
-            + (ev && ev.code ? " (code " + ev.code + ")" : ""));
+            + (ev && ev.code ? " (code " + ev.code + (ev.reason ? " " + ev.reason : "") + ")" : ""));
           return;
         }
         this._teardown();
@@ -554,6 +632,7 @@
           break;
         case "error":
           this._clearNoAudioWatch();
+          this._diag.lastError = "evi error: " + (m.message || m.code || "unknown");
           this._diagLog("hume_error", (m.message || m.code || "unknown"));
           this.h.onError && this.h.onError("Hume: " + (m.message || m.code || "unknown error"));
           break;
@@ -657,6 +736,8 @@
       }
     }
     _fail(msg) {
+      this._diag.lastError = "[" + this._stage + "] " + msg;
+      try { if (VDEBUG) console.log("[hume-start] FAIL at", this._stage, "-", msg); } catch (_) {}
       this.state = "error";
       this.h.onError && this.h.onError(msg);
       this._teardown();
@@ -664,6 +745,7 @@
     _teardown() {
       this.running = false;
       this._starting = false;
+      this._epoch += 1;   // void any await still pending in a superseded start()
       this.micOn = false;
       this._clearNoAudioWatch();
       this._clearStartWatch();
@@ -687,8 +769,9 @@
   if (supported || typeof window !== "undefined") global.ElianaHumeVoice = new HumeVoice();
 
   // Node: expose the pure voice-text helpers (bootstrap / prosody / self-echo)
-  // for test_selfecho.js. The browser path uses `global.ElianaVoiceText`.
+  // for test_selfecho.js, plus the HumeVoice class for test_hume_startup.js
+  // (which injects fake browser globals to drive the startup stage machine).
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = global.ElianaVoiceText;
+    module.exports = Object.assign({}, global.ElianaVoiceText, { HumeVoice });
   }
 })(typeof window !== "undefined" ? window : globalThis);

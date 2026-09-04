@@ -108,6 +108,25 @@ function at(ms) { C._nowOverride = ms; }
   check("within the tail -> still dropped", V.stripSelfEcho("persist and keep going") === "");
 }
 
+// ═══════ isEchoOf — the ElevenLabs barge-in guard (whole-turn echo check) ═══════
+{
+  const reply = "Nine times nine is eighty-one. That is a perfect square.";
+  check("echoOf: exact chunk-0 echo -> true",
+    V.isEchoOf("nine times nine is eighty one", reply) === true);
+  check("echoOf: ASR-mangled echo (typos, dropped hyphen) -> true",
+    V.isEchoOf("nine times nine is eightyone", reply) === true);
+  check("echoOf: echo of a later part of the reply -> true",
+    V.isEchoOf("that is a perfect square", reply) === true);
+  check("echoOf: a real barge-in (her words + new intent) -> false",
+    V.isEchoOf("wait that is wrong it is not eighty one", reply) === false);
+  check("echoOf: completely different speech -> false",
+    V.isEchoOf("actually let's talk about something else", reply) === false);
+  check("echoOf: one-word fragment -> false (too short to be sure)",
+    V.isEchoOf("square", reply) === false);
+  check("echoOf: 'Eliana stop' during playback -> false (real command)",
+    V.isEchoOf("eliana stop", reply) === false);
+}
+
 // cleanup so a require() elsewhere sees defaults
 C._nowOverride = null; C.entries.length = 0;
 

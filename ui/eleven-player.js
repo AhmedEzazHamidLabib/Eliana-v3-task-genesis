@@ -1,0 +1,306 @@
+/* ELIANA V-Model — ElevenLabs conversational streaming player.
+ *
+ * Terra text stream ─▶ speech-safe chunker ─▶ per-chunk POST /api/voice/tts
+ *   ─▶ parallel decode ─▶ ORDERED, gapless WebAudio playback queue.
+ *
+ * ONE WebAudio graph, ONE active turn generation. First audio starts on the
+ * first speakable phrase while the rest of the reply is still generating.
+ *
+ * SPEAKING is a TURN-level concept, not a chunk-level one: the turn is done
+ * ONLY when Terra has ended AND the chunker is drained AND no TTS fetch is in
+ * flight AND nothing is waiting to be scheduled AND no source is
+ * scheduled/playing. A single BufferSource `onended` never settles the turn.
+ *
+ *   const p = createElevenPlayer({ fetch, AudioContext, createChunker,
+ *     registerAssistantSpeech, endAssistantSpeech, setAudioLevel, onNote, log });
+ *   p.setOnDone(fn);
+ *   const g = p.startTurn();          // allocates + starts a generation
+ *   p.pushText(g, deltaText); ...     // stream deltas
+ *   p.endTurn(g);                     // Terra finished — flush the tail
+ *   p.cancel("barge-in");             // stop everything (queue + fetches + sources)
+ *   p.speakOneShot(fullText);         // greeting / any complete string
+ *
+ * Loaded before ui/app.js; require()-able in Node for test_eleven_queue.js
+ * (inject a fake AudioContext + fetch + timers).
+ */
+(function (root) {
+  "use strict";
+
+  function createElevenPlayer(deps) {
+    const d = deps || {};
+    const fetchFn = d.fetch || ((...a) => root.fetch(...a));
+    const AC = d.AudioContext || root.AudioContext || root.webkitAudioContext;
+    const AbortCtrl = d.AbortController || root.AbortController;
+    const registerAssistantSpeech = d.registerAssistantSpeech || (() => {});
+    const endAssistantSpeech = d.endAssistantSpeech || (() => {});
+    const setAudioLevel = d.setAudioLevel || (() => {});
+    const onNote = d.onNote || (() => {});
+    const log = d.log || (() => {});
+    const setTimer = d.setTimer || ((fn, ms) => setTimeout(fn, ms));
+    const clearTimer = d.clearTimer || ((id) => clearTimeout(id));
+    const raf = d.raf || root.requestAnimationFrame || ((fn) => setTimer(fn, 16));
+    const caf = d.caf || root.cancelAnimationFrame || ((id) => clearTimer(id));
+    const FIRST_WAIT_MS = d.firstWaitMs != null ? d.firstWaitMs : 1400;
+    const ttsUrl = d.ttsUrl || "/api/voice/tts";
+    const mkChunker = d.createChunker || root.createSpeechChunker || (() => {
+      let p = "";
+      return { push(t) { p += t || ""; },
+        drain(f) { const t = p.trim(); p = ""; return f && t ? [t] : []; },
+        flush() { const t = p.trim(); p = ""; return t; },
+        peek() { return p; }, get length() { return p.length; } };
+    });
+
+    let replyGen = 0;
+    let ctx = null, analyser = null, aBuf = null, ctxResumeErr = null;
+    let chunker = mkChunker();
+    let curGen = -1, chunkIdx = 0, nextToSchedule = 0, playCursor = 0;
+    let ended = false, speaking = false, levelRaf = 0, firstWaitTimer = null;
+    let turnText = "";                  // the FULL assistant reply text this turn
+    let lastError = null;
+    let suspendWatch = 0;
+    const decoded = new Map();          // idx -> { buf, text }
+    const controllers = new Set();      // in-flight fetch AbortControllers
+    const scheduled = new Set();        // BufferSources scheduled / playing
+    const completed = new Set();        // chunk idx whose playback ended / was skipped
+    let onDone = () => {};
+
+    function ensureCtx() {
+      if (!ctx || ctx.state === "closed") {
+        ctx = new AC();
+        ctxResumeErr = null;
+        analyser = ctx.createAnalyser(); analyser.fftSize = 512;
+        aBuf = new Float32Array(analyser.fftSize);
+        analyser.connect(ctx.destination);
+        playCursor = ctx.currentTime;   // a fresh context — never carry a stale cursor
+        ctx.onstatechange = () => {
+          if (ctx && ctx.state === "running" && curGen >= 0) {
+            ctxResumeErr = null; scheduleReady(curGen);
+          }
+        };
+      }
+      if (ctx.state === "suspended") {
+        try {
+          const pr = ctx.resume();
+          if (pr && pr.then) pr.then(() => { ctxResumeErr = null; })
+            .catch((e) => { ctxResumeErr = String((e && e.message) || e); });
+        } catch (e) { ctxResumeErr = String((e && e.message) || e); }
+      }
+      return ctx;
+    }
+
+    function armSuspendWatch(gen) {
+      if (suspendWatch) return;
+      suspendWatch = setTimer(() => {
+        suspendWatch = 0;
+        if (gen !== curGen || !speaking) return;
+        if (ctx && ctx.state !== "running" && scheduled.size > 0) {
+          lastError = "AudioContext stuck '" + ctx.state + "'"
+            + (ctxResumeErr ? " (" + ctxResumeErr + ")" : "");
+          onNote("⚠ ElevenLabs audio is blocked — the browser suspended the audio "
+            + "context (autoplay policy). Click anywhere on the page, then speak again.");
+          try { const pr = ctx.resume(); if (pr && pr.catch) pr.catch(() => {}); } catch (_) {}
+          armSuspendWatch(gen);
+        }
+      }, 3000);
+    }
+    function clearSuspendWatch() { if (suspendWatch) { clearTimer(suspendWatch); suspendWatch = 0; } }
+
+    function levelTick() {
+      if (!speaking || !analyser) { setAudioLevel(0); levelRaf = 0; return; }
+      try {
+        analyser.getFloatTimeDomainData(aBuf);
+        let s = 0; for (let i = 0; i < aBuf.length; i++) s += aBuf[i] * aBuf[i];
+        setAudioLevel(Math.min(1, Math.sqrt(s / aBuf.length) * 2.4));
+      } catch (_) {}
+      levelRaf = raf(levelTick);
+    }
+    function clearFirstWait() { if (firstWaitTimer) { clearTimer(firstWaitTimer); firstWaitTimer = null; } }
+
+    function drain(force) {
+      for (const c of chunker.drain(force)) { clearFirstWait(); synth(curGen, chunkIdx++, c); }
+    }
+
+    async function synth(gen, idx, text) {
+      const ctrl = new AbortCtrl(); controllers.add(ctrl);
+      let arr;
+      try {
+        const r = await fetchFn(ttsUrl, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text, turn_id: gen + "." + idx }), signal: ctrl.signal,
+        });
+        controllers.delete(ctrl);
+        if (gen !== curGen) return;
+        if (!r.ok) {
+          let msg = "HTTP " + r.status;
+          try { const j = await r.json(); if (j && j.error) msg = j.error; } catch (_) {}
+          return chunkFail(gen, idx, msg);
+        }
+        arr = await r.arrayBuffer();
+      } catch (e) {
+        controllers.delete(ctrl);
+        if ((e && e.name === "AbortError") || gen !== curGen) return;
+        return chunkFail(gen, idx, "request failed: " + ((e && e.message) || e));
+      }
+      if (gen !== curGen) return;
+      let buf;
+      try { buf = await ensureCtx().decodeAudioData(arr.slice ? arr.slice(0) : arr); }
+      catch (e) { if (gen !== curGen) return; return chunkFail(gen, idx, "decode failed"); }
+      if (gen !== curGen) return;
+      decoded.set(idx, { buf, text });
+      scheduleReady(gen);
+    }
+
+    function chunkFail(gen, idx, msg) {
+      if (gen !== curGen) return;
+      lastError = "chunk " + idx + ": " + msg;
+      if (idx === 0 && nextToSchedule === 0) {
+        onNote("⚠ ElevenLabs voice error — " + msg
+          + ". Spoken reply skipped; the text is unaffected.");
+        cancel("first-chunk error");
+        onDone();
+        return;
+      }
+      log("chunk " + idx + " failed: " + msg + " (skipped)");
+      decoded.set(idx, { buf: null, text: "" });
+      scheduleReady(gen);
+    }
+
+    function scheduleReady(gen) {
+      if (gen !== curGen) return;
+      const c = ensureCtx();
+      while (decoded.has(nextToSchedule)) {
+        const { buf, text } = decoded.get(nextToSchedule);
+        decoded.delete(nextToSchedule);
+        const idx = nextToSchedule++;
+        if (!buf) { completed.add(idx); maybeFinish(gen); continue; }   // skipped chunk
+        const src = c.createBufferSource();
+        src.buffer = buf; src.connect(analyser);
+        const startAt = Math.max(c.currentTime + 0.02, playCursor);
+        src.start(startAt);
+        playCursor = startAt + buf.duration;
+        src._idx = idx;
+        scheduled.add(src);
+        // register the CUMULATIVE turn text (not just this chunk) for the
+        // self-echo guard as the chunk begins — the recognizer re-hears her
+        // whole reply, so the guard must cover it all.
+        const delayMs = Math.max(0, (startAt - c.currentTime) * 1000);
+        const echoText = turnText || text;
+        setTimer(() => {
+          if (gen === curGen) { try { registerAssistantSpeech(echoText); } catch (_) {} }
+        }, delayMs);
+        if (!levelRaf) levelRaf = raf(levelTick);
+        if (c.state !== "running") armSuspendWatch(gen);
+        src.onended = () => { scheduled.delete(src); completed.add(src._idx); maybeFinish(gen); };
+      }
+      maybeFinish(gen);
+    }
+
+    function maybeFinish(gen) {
+      if (gen !== curGen) return;
+      // TURN-LEVEL completion. `nextToSchedule >= chunkIdx` is the key guard: a
+      // chunk whose fetch has resolved but whose decode is still in flight is
+      // NOT in `controllers` and NOT yet in `decoded` — it is only visible as
+      // "requested (chunkIdx) but not yet consumed by the ordered queue
+      // (nextToSchedule)". Without this the turn settled early and later chunks
+      // "disappeared" (the real-hardware "only the first chunk speaks" bug).
+      if (ended && chunker.length === 0 && controllers.size === 0
+          && nextToSchedule >= chunkIdx
+          && decoded.size === 0 && scheduled.size === 0) {
+        speaking = false;
+        clearFirstWait();
+        clearSuspendWatch();
+        if (levelRaf) { caf(levelRaf); levelRaf = 0; }
+        setAudioLevel(0);
+        try { endAssistantSpeech(); } catch (_) {}
+        curGen = -1;
+        onDone();
+      }
+    }
+
+    function cancel(why) {
+      for (const ctrl of controllers) { try { ctrl.abort(); } catch (_) {} }
+      controllers.clear();
+      for (const src of scheduled) { try { src.onended = null; src.stop(); } catch (_) {} }
+      scheduled.clear();
+      decoded.clear();
+      completed.clear();
+      clearFirstWait();
+      clearSuspendWatch();
+      if (levelRaf) { caf(levelRaf); levelRaf = 0; }
+      if (speaking) { speaking = false; try { endAssistantSpeech(); } catch (_) {} }
+      setAudioLevel(0);
+      chunker = mkChunker(); chunkIdx = 0; nextToSchedule = 0; ended = false; curGen = -1; turnText = "";
+      if (why) log("cancelled: " + why);
+    }
+    function releaseCtx() {
+      cancel("release");
+      if (ctx && ctx.state !== "closed") { try { ctx.close(); } catch (_) {} }
+      ctx = null; analyser = null;
+    }
+
+    const api = {
+      setOnDone(fn) { onDone = fn || (() => {}); },
+      isSpeaking: () => speaking,
+      gen: () => curGen,
+      replyGen: () => replyGen,
+      turnText: () => turnText,
+      debug: () => ({
+        generation: curGen, replyGen,
+        generationEnded: ended, speaking,
+        chunkerRemaining: (chunker.peek ? chunker.peek() : "").slice(0, 160),
+        chunkerLength: chunker.length,
+        chunksCreated: chunkIdx,
+        ttsRequestsInFlight: controllers.size,
+        decodedIndexes: [...decoded.keys()].sort((a, b) => a - b),
+        scheduledIndexes: [...scheduled].map(s => s._idx).sort((a, b) => a - b),
+        currentlyPlaying: [...scheduled].map(s => s._idx).sort((a, b) => a - b)[0] ?? null,
+        completedIndexes: [...completed].sort((a, b) => a - b),
+        nextToSchedule, playCursor: +Number(playCursor).toFixed(3),
+        audioContextState: ctx ? ctx.state : "none",
+        audioContextResumeError: ctxResumeErr,
+        lastError,
+        turnChars: turnText.length,
+      }),
+      startTurn() {
+        cancel("new turn");
+        const g = ++replyGen;
+        curGen = g; chunkIdx = 0; nextToSchedule = 0; ended = false;
+        chunker = mkChunker(); speaking = true; turnText = ""; lastError = null;
+        completed.clear();
+        playCursor = ensureCtx().currentTime;
+        return g;
+      },
+      pushText(gen, delta) {
+        if (gen !== curGen) return;
+        turnText += (delta || "");
+        chunker.push(delta);
+        if (chunkIdx === 0 && !firstWaitTimer && chunker.length > 0) {
+          firstWaitTimer = setTimer(() => {
+            firstWaitTimer = null;
+            if (curGen === gen && chunkIdx === 0 && chunker.length >= 12) drain(true);
+          }, FIRST_WAIT_MS);
+        }
+        drain(false);
+      },
+      endTurn(gen) {
+        if (gen !== curGen) return;
+        ended = true;
+        drain(true);                     // flush every remaining speakable chunk
+        const tail = (chunker.flush ? chunker.flush() : "").trim();
+        if (tail) { clearFirstWait(); synth(curGen, chunkIdx++, tail); }
+        maybeFinish(gen);
+      },
+      speakOneShot(text) {
+        const g = api.startTurn();
+        api.pushText(g, text || "");
+        api.endTurn(g);
+        return g;
+      },
+      cancel, releaseCtx,
+    };
+    return api;
+  }
+
+  if (typeof module !== "undefined" && module.exports) module.exports = { createElevenPlayer };
+  else root.createElevenPlayer = createElevenPlayer;
+})(typeof window !== "undefined" ? window : globalThis);

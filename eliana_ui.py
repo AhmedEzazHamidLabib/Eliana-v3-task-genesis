@@ -299,6 +299,10 @@ _LIVE = {
     #   "elevenlabs" — browser STT in, ElevenLabs (Mia) out
     #   "off"        — no spoken output (text + optional browser STT still work)
     "voice_provider": "off",
+    # §12 — the TurnContext of the voice /api/chat turn currently generating, so a
+    # real browser barge-in (POST /api/voice/interrupt) can drop it before its
+    # detachable pump commits a stale full assistant turn.
+    "_active_voice_turn": None,
 }
 
 _STATUS_LABEL = {
@@ -936,6 +940,12 @@ async def run_chat_turn(text: str, source: str, *, bootstrap: bool = False):
     _TURN_SOURCE[turn.request_id] = "voice" if source == "voice" else "text"
     win = _TurnWindow(turn, RECORDER._seq)
 
+    # §12 — a real browser barge-in on the ElevenLabs path POSTs /api/voice/interrupt
+    # to DROP this generation so its detachable pump never commits a stale full
+    # assistant turn to canonical history after the replacement reply.
+    if source == "voice" and not bootstrap:
+        _LIVE["_active_voice_turn"] = turn
+
     _LIVE["last_error"] = None
     _set_phase("thinking" if pre_route == "THINKING" else "generating",
                source=("voice" if source == "voice" else "text"),
@@ -965,6 +975,11 @@ async def run_chat_turn(text: str, source: str, *, bootstrap: bool = False):
         raise
     finally:
         _LIVE["streaming"] = False
+        # NB: _active_voice_turn is deliberately NOT cleared here — the detachable
+        # pump is still running after this generator's finally, and a barge-in
+        # beacon (/api/voice/interrupt) must still be able to reach the turn to
+        # stop that pump from committing. _finalize_turn_view clears it once the
+        # pump has settled.
         if source == "voice" and first is False:
             # response streamed; the browser client now owns the SPEAKING ->
             # listening/idle transition (only it knows when the TTS audio
@@ -988,6 +1003,10 @@ async def _finalize_turn_view(turn, win: "_TurnWindow", st: "executor.ElianaStat
     if pump is not None:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(asyncio.shield(pump), timeout=45)
+    # the pump has settled (committed or dropped) — a late barge-in beacon can no
+    # longer usefully target this turn.
+    if _LIVE.get("_active_voice_turn") is turn:
+        _LIVE["_active_voice_turn"] = None
     win.close(turn, RECORDER._seq)
     _remember_window(win)
     turn.response = turn.response or win.response
@@ -1276,6 +1295,32 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         _set_phase("listening", source="voice", interrupted=True)
         return JSONResponse({"ok": True})
 
+    async def api_voice_interrupt(request: Request):
+        """§12 — the browser (ElevenLabs / browser-STT path) fired a real
+        barge-in: it abandoned the in-flight /api/chat AND wants the abandoned
+        generation DROPPED so its detachable pump does not later commit a full
+        stale assistant turn to canonical history after the replacement reply.
+        Marks the active voice turn `superseded` (the pump checks status between
+        deltas and after completion -> it will not commit) and cancels its
+        pump / pending evaluator. If the turn already committed, this is a no-op
+        — the reply stands, matching a plain network drop."""
+        turn = _LIVE.get("_active_voice_turn")
+        dropped = False
+        if turn is not None and not getattr(turn, "committed", False):
+            turn.status = "superseded"
+            for attr in ("pump", "pending_eval"):
+                task = getattr(turn, attr, None)
+                if task is not None and not task.done():
+                    task.cancel()
+            dropped = True
+            try:
+                reason = (await request.json()).get("reason", "barge-in")
+            except Exception:
+                reason = "barge-in"
+            print(f"[UI] voice barge-in - dropped abandoned generation "
+                  f"({turn.request_id}): {reason}", flush=True)
+        return JSONResponse({"ok": True, "dropped": dropped})
+
     async def api_voice_tts(request: Request):
         """ElevenLabs TTS for the ElevenLabs provider. Takes Eliana's ALREADY-
         GENERATED reply text and streams Mia's audio straight back. The API key
@@ -1459,6 +1504,7 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         Route("/api/voice/backend", api_voice_backend),
         Route("/api/voice/hume/token", api_voice_hume_token, methods=["POST"]),
         Route("/api/voice/interruption", api_voice_interruption, methods=["POST"]),
+        Route("/api/voice/interrupt", api_voice_interrupt, methods=["POST"]),
         Route("/api/voice/tts", api_voice_tts, methods=["POST"]),
         Route("/api/voice/greeting", api_voice_greeting, methods=["POST"]),
         Route("/api/personality-profile", api_personality_profile),

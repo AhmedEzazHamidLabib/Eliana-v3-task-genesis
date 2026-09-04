@@ -138,6 +138,7 @@
       micWanted: S.micWanted, recognizing: S.recognizing, ttsSpeaking: S.ttsSpeaking,
       buffering: !!candidate() || silence != null, interim, buffer, submits,
       micStalled: now() < cooldownUntil,
+      everStarted: activation > 0,        // a recognition session has run at least once
     });
     const change = () => { if (d.onChange) d.onChange(snap()); };
     const canRun = () => S.micWanted && !S.recognizing

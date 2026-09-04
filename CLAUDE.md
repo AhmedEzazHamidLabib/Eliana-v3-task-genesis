@@ -99,6 +99,134 @@ default + crash fallback and must never be deleted. Do NOT continue avatar work
 
 ## Current Work / Status
 
+### Done — CHECKPOINT 2B.2: real-hardware voice reconciliation — ElevenLabs queue completion, turn-level speaking state, Hume stage diagnostics (2026-09-04)
+
+**`ui/*` + `eliana_ui.py` only. NO backend cognition / evaluator / affect /
+memory-schema / SOUL_PROTOCOL / avatar-renderer change. On `main`. Preserves
+`d56431b` 2B.1 / `714397b` 2B / `4c438d2` 2A / `05a45db` / `81b5763`.**
+
+Real-hardware findings from 2B.1: (1) ElevenLabs sometimes spoke only the first
+chunk; UI showed `ELEVENLABS · STARTING` while status said `Speaking`. (2) Hume
+now hits an explicit ERROR (not the old silent `_starting` hang) with no working
+mic input.
+
+- **`window.__voiceDebug()`** (`ui/app.js`) — ONE DevTools command returns a
+  compact, secret-free snapshot: `voice` (selectedProvider / micWantedByUser /
+  inputState / outputState / assistantSpeaking / activeAssistantGeneration /
+  activeOutputProvider), `hume` (startupStage / getUserMedia / liveMicTracks /
+  audioContext / workletAttached / tokenOk / websocketReadyState / wsOpenCount /
+  sessionSettingsSent / user·assistant·audio·playback counters / lastError),
+  `elevenlabs` (`elevenPlayer.debug()` — generation / generationEnded /
+  chunkerRemaining / chunksCreated / ttsRequestsInFlight / decoded·scheduled·
+  completed indexes / nextToSchedule / playCursor / audioContextState /
+  audioContextResumeError / lastError). No keys/tokens.
+
+- **ElevenLabs player extracted to `ui/eleven-player.js`** (dependency-injected
+  UMD, like the chunker / mic-session / voice-intent). `createElevenPlayer({
+  fetch, AudioContext, createChunker, registerAssistantSpeech,
+  endAssistantSpeech, setAudioLevel, onNote, log, setTimer })`. app.js wires the
+  real deps; `test_eleven_queue.js` drives it with a fake AudioContext.
+
+- **ROOT CAUSE of "only the first chunk speaks" — a false barge-in from
+  self-echo.** With the ElevenLabs provider `keepListeningDuringTts` is true, so
+  `SpeechRecognition` resumes ~550 ms into playback and re-hears Mia's own audio
+  on speakers. The per-chunk temporal self-echo windows missed an ASR-mangled
+  version (or text from a chunk not yet started), so `mic-session.submitTurn`
+  fired and `elevenPlayer.cancel("barge-in")` killed chunks 1..N. Fixes:
+  - `ui/eleven-player.js` registers the **CUMULATIVE turn text** for the
+    self-echo guard as each chunk begins (not just that chunk), so the guard
+    covers the whole reply incl. words about to be spoken.
+  - new `ElianaVoiceText.isEchoOf(text, reference)` (`ui/hume-voice.js`) —
+    longest contiguous token run; the `submitTurn` guard drops an incoming
+    finalized transcript that is ≥80% a contiguous echo of `elevenPlayer.
+    turnText()` **without cancelling the queue**; only materially different
+    speech is a real barge-in.
+
+- **SECOND ROOT CAUSE — early turn settle: a chunk mid-decode was invisible to
+  `maybeFinish`.** After a chunk's fetch resolved, its `AbortController` left
+  `controllers`; until `decodeAudioData` resolved it was in neither
+  `controllers` nor `decoded`. If Terra had ended and the earlier chunks had
+  finished, `maybeFinish` settled the turn and the mid-decode chunk was dropped
+  (`if (gen !== curGen) return`). Fix: `maybeFinish` now also requires
+  `nextToSchedule >= chunkIdx` (every REQUESTED chunk has flowed through the
+  ordered queue). SPEAKING is a **turn-level** concept — done only when Terra
+  ended + chunker drained + no fetch in flight + `nextToSchedule >= chunkIdx` +
+  no decoded waiting + no scheduled/playing source. A single `BufferSource.
+  onended` never settles the turn.
+
+- **Final-text flush guaranteed** — `endTurn` runs `drain(true)` then, belt-and-
+  suspenders, `synth(chunker.flush())` for any surviving non-whitespace tail.
+  `test_eleven_queue.js` checks period / no-punctuation / em-dash / quote /
+  short-final-phrase — spoken concatenation == full reply.
+
+- **AudioContext robustness** (`ui/eleven-player.js`) — `ensureCtx()` resets
+  `playCursor` on a fresh context, attaches `onstatechange` that re-enters
+  `scheduleReady` when the context returns to `running`, and records
+  `ctxResumeError`. A `suspendWatch` (3 s) surfaces `#voice-note` ("click
+  anywhere then speak again") and keeps retrying `resume()` when the context is
+  stuck suspended with sources scheduled — it does NOT falsely finish. One
+  context per provider session, closed only on provider switch / disposal.
+
+- **INPUT vs OUTPUT state cleanly separated** (§6). `ui/voice-status.js` —
+  pure `voicePill({provider, micWanted, input, output})`. OUTPUT
+  (`off|idle|generating|speaking|error`) WINS the pill label whenever Eliana is
+  generating/speaking, so a recognizer restart can never relabel it "· starting"
+  mid-reply. `inputState()` for browser-webspeech no longer returns a spurious
+  "starting" between recognition cycles or during the TTS handoff.
+  `window.__outputState()` added.
+
+- **§12 — abandoned barge-in generation no longer commits a stale history turn.**
+  `cancelCurrentChat` fires `POST /api/voice/interrupt` for a voice turn;
+  `eliana_ui.api_voice_interrupt` marks the active voice turn `superseded` and
+  cancels its pump + pending evaluator (reusing the existing executor
+  supersession semantics — `_pump_conversational` checks `turn.status` between
+  deltas and after completion, so it will not commit). If the turn already
+  committed, no-op (matches a plain network drop). `_LIVE["_active_voice_turn"]`
+  is held until `_finalize_turn_view` (after the pump settles), not the SSE
+  generator's finally. `test_voice_barge_history.py` (real UI server, mocked
+  slow generator).
+
+- **Hume startup (§7) — stage tracker made retrievable + hardened.** Each `start()`
+  await now checks a `_epoch` guard (bumped on `_teardown`), so a watchdog fire
+  mid-`await fetch(token)` cleanly aborts the continuation (no stale websocket).
+  `getUserMedia` failures are classified by DOMException name (NotAllowedError /
+  NotFoundError / NotReadableError / OverconstrainedError). `_diag` gained
+  `getUserMediaOk / liveTrackCount / audioCtxState / workletAttached / tokenOk /
+  wsReadyState / wsOpenCount / sessionSettingsSent / lastError`; `_fail` records
+  `[<stage>] <msg>`. Every stage failure clears `_starting` — verified a retry
+  after an error succeeds. `test_hume_startup.js` (fake browser globals, all
+  stages).
+
+- **Live acceptance (isolated server, real ElevenLabs `eleven_flash_v2_5` + real
+  gpt-5.6-terra).** 4-sentence reply (305 ch) → 4 chunks / 4 TTS requests / all 4
+  played / single settle; first `/api/voice/tts` **350 ms after first Terra
+  delta**; first audio ≈ **3.3 s** from turn start (vs ≈10-15 s before). 8-sentence
+  reply (946 ch) → 13 chunks; Terra full generation 11.5 s but first audio ≈3.4 s
+  — **~8 s before generation finished**; a transient `chunk 10 HTTP 502` from
+  ElevenLabs was skipped, the queue kept playing. **Automation browser: no
+  microphone permission for 127.0.0.1 and no trusted user gesture** (AudioContext
+  stays `suspended`) — Hume stops at `getusermedia`/`NotAllowedError`, ElevenLabs
+  decodes+schedules every chunk but the watchdog reports the blocked context. On
+  the user's real hardware there is always a gesture; the `live_eleven.js` harness
+  (running context) played every chunk to completion. **The user runs
+  `window.__voiceDebug()` in DevTools** to read the exact Hume failing stage.
+
+- **ngrok / Custom-LM (§8): NOT reached.** Still gated behind local Hume input
+  succeeding (PHASE A), which needs the user's mic. `hume.clm_diagnostics.
+  clm_requests_seen` unchanged.
+
+- **Tests:** `test_eleven_queue.js` (new — 1/3+/out-of-order-decode/forced-tail/
+  first-source-ends-early/suspended-then-resumed/no-early-settle/barge-in-cancels/
+  provider-switch/skip-failed-chunk/echo-not-barge-in), `test_hume_startup.js`
+  (new — stage progression, each failure clears `_starting`, retry, ws-close,
+  watchdog voids in-flight), `test_voice_status.js` (new — input/output pill),
+  `test_voice_barge_history.py` (new — §12), `test_selfecho.js` (+ `isEchoOf`).
+  Green: `test_tts_chunker` · `test_mic_intent` · `test_voice_listen_during_tts` ·
+  `test_voicefix.js` · `test_selfecho` · `test_voicefix.py` · `test_voice_providers` ·
+  `test_ui` · `test_session_integrity` · `test_canonical_history` ·
+  `test_consolidation` · `test_clm_parse` · `test_deterministic` · `test_affect` ·
+  `test_turn_taking`.
+
 ### Done — CHECKPOINT 2B.1: real-hardware voice stabilization — mic intent, Hume startup, ElevenLabs streaming (2026-09-03)
 
 **`ui/*` + `eliana_tts.py`. NO backend cognition / evaluator / affect /

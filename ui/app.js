@@ -340,12 +340,25 @@
   // ─────────────────────────── chat (SSE) ───────────────────────────
   let sending = false;
   let chatAbort = null;          // AbortController for the in-flight /api/chat
+  let chatSource = null;         // "voice" | "text" — source of the in-flight turn
   // A barge-in (or an explicit stop) abandons the current turn's generation so
   // the next turn can start immediately. The abandoned SSE ends via AbortError;
   // its finally-block is generation-guarded so it can't touch the new turn.
+  // For a VOICE turn we also tell the server to DROP the abandoned generation
+  // (§12) so its detachable pump can't later commit a full stale assistant turn
+  // to canonical history AFTER the replacement reply.
   function cancelCurrentChat(why) {
+    const wasVoice = chatSource === "voice" && sending;
     if (chatAbort) { try { chatAbort.abort(); } catch (_) {} chatAbort = null; }
     sending = false;
+    if (wasVoice) {
+      try {
+        const body = new Blob([JSON.stringify({ reason: why || "barge-in" })], { type: "application/json" });
+        if (navigator.sendBeacon) navigator.sendBeacon("/api/voice/interrupt", body);
+        else fetch("/api/voice/interrupt", { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ reason: why || "barge-in" }), keepalive: true }).catch(() => {});
+      } catch (_) {}
+    }
     if (why) vlog("[chat] cancelled current turn:", why);
   }
   window.__cancelCurrentChat = cancelCurrentChat;
@@ -362,7 +375,7 @@
     }
     if (!text) return;
     if (sending) cancelCurrentChat("superseded by a new turn");  // barge-in / rapid send
-    sending = true; $("#send-btn").style.opacity = ".4";
+    sending = true; chatSource = source; $("#send-btn").style.opacity = ".4";
     const myAbort = new AbortController(); chatAbort = myAbort;
     const box = $("#transcript");
 
@@ -380,9 +393,9 @@
     // speaking the first sentence while Terra is still generating the rest —
     // ONE semantic assistant turn, many transport TTS chunks.
     const streamToEleven = source === "voice" && voiceOutputMode() === "elevenlabs";
-    const turnGen = streamToEleven ? ++replyGen : replyGen;
+    let turnGen = -1;
     if (streamToEleven) {
-      elevenPlayer.startTurn(turnGen);
+      turnGen = elevenPlayer.startTurn();
       micSession.ttsStarted();          // clean "her turn" handoff for the mic
       refreshVoicePill();
       app.dataset.phase = "speaking"; $("#tb-status").textContent = "Speaking"; pushAvatar("speaking");
@@ -418,7 +431,7 @@
       if (!(e && e.name === "AbortError"))
         bodyTextNode.nodeValue = acc || "[connection lost — Eliana kept the turn; it will appear on refresh]";
     } finally {
-      if (chatAbort === myAbort) { chatAbort = null; sending = false; $("#send-btn").style.opacity = ""; }
+      if (chatAbort === myAbort) { chatAbort = null; sending = false; chatSource = null; $("#send-btn").style.opacity = ""; }
       sNode.classList.remove("streaming");
       sNode.querySelector(".msg-body").dataset.streaming = "0";
       setTimeout(() => {
@@ -690,42 +703,71 @@
   window.__setMicIntent = setMicIntent;
   window.__voiceIntent = voiceIntent;
 
-  // ── input state (distinct from output provider / assistantSpeaking) ──────
+  // ── INPUT state — the microphone / recognizer only. Completely separate from
+  // OUTPUT (what Eliana is doing) and from the provider choice.
   //   off | starting | listening | error
   function inputState() {
     if (!micWantedByUser) return "off";
     if (voiceProvider === "hume") {
-      const st = window.ElianaHumeVoice && window.ElianaHumeVoice.state;
-      if (window.ElianaHumeVoice && window.ElianaHumeVoice.isRunning()) return "listening";
-      if (st === "connecting") return "starting";
+      const H = window.ElianaHumeVoice;
+      const st = H && H.state;
+      if (H && H.isRunning()) return "listening";
       if (st === "error" || humeFellBack || humeDegraded) return "error";
+      if (st === "connecting" || (H && H.diagnostics && H.diagnostics().starting)) return "starting";
       return "starting";
     }
     if (!SR) return "error";
     const snap = micSession && micSession.snapshot ? micSession.snapshot() : {};
     if (snap.micStalled) return "error";
-    if (snap.recognizing || snap.buffering) return "listening";
-    return "starting";
+    // browser SpeechRecognition starts in well under a second and cycles
+    // continuously; a transient gap between cycles, or the deliberate pause
+    // while Eliana speaks, is NOT "starting" — the listening INTENT is held.
+    if (snap.recognizing || snap.buffering || snap.ttsSpeaking) return "listening";
+    return snap.everStarted ? "listening" : "starting";
   }
   window.__inputState = inputState;
 
-  // The pill ALWAYS shows the real active provider + real input state.
-  //   mic engaged: "HUME · LISTENING", "ELEVENLABS · LISTENING", "HUME · STARTING", "HUME · ERROR"
-  //   mic off:     the output-provider label ("ElevenLabs", "Hume · idle", "voice off")
+  // ── OUTPUT state — what Eliana's voice is doing. Separate from INPUT so a
+  // recognizer restart can never overwrite "speaking".
+  //   off | idle | generating | speaking | error
+  function outputState() {
+    if (voiceProvider === "off") return "off";
+    if (voiceProvider === "hume") {
+      const H = window.ElianaHumeVoice;
+      if (humeFellBack || humeDegraded || (H && H.state === "error")) return "error";
+      if (!(H && H.isRunning())) return "idle";
+      if (H.state === "speaking") return "speaking";
+      if (H.state === "generating") return "generating";
+      return "idle";
+    }
+    // elevenlabs
+    if (elevenPlayer.isSpeaking()) return "speaking";
+    if (sending && chatSource === "voice") return "generating";
+    const d = elevenPlayer.debug ? elevenPlayer.debug() : {};
+    if (d.lastError) return "error";
+    return "idle";
+  }
+  window.__outputState = outputState;
+
+  // The pill shows the real active provider + real state. OUTPUT wins the label
+  // whenever Eliana is generating/speaking (a recognizer restart must never make
+  // it read "· starting" while she is audibly talking — §6); otherwise it shows
+  // INPUT state when the mic is engaged.
   function refreshVoicePill() {
     const txt = $("#voice-pill-text"), pill = $("#voice-pill");
     if (!txt) return;
     pill.classList.remove("hume-live", "hume-cfg", "eleven-live", "prov-off", "prov-degraded");
-    const provName = { hume: "Hume", elevenlabs: "ElevenLabs", off: "Off" }[voiceProvider];
-    const ist = inputState();
-    let label, title, cls = "";
-
-    if (micWantedByUser && voiceProvider !== "off") {
-      const stName = { starting: "starting", listening: "listening", error: "error", off: "off" }[ist];
-      label = provName + " · " + stName;
-      cls = ist === "listening"
-        ? (voiceProvider === "hume" ? "hume-live" : "eleven-live")
-        : ist === "error" ? "prov-degraded" : "hume-cfg";
+    const ist = inputState(), ost = outputState();
+    // pure label/cls decision — OUTPUT wins while Eliana speaks (ui/voice-status.js)
+    const { label, cls, kind } = window.voicePill({
+      provider: voiceProvider, micWanted: micWantedByUser, input: ist, output: ost,
+    });
+    let title;
+    if (kind === "output") {
+      title = ost === "speaking" ? "Eliana is speaking."
+        : ost === "generating" ? "Eliana is generating a reply."
+        : (humeDegradedMsg || "Hume EVI dropped. Tap the mic to reconnect, or pick ElevenLabs / Off.");
+    } else if (kind === "input") {
       title = ist === "error"
         ? (humeDegradedMsg || "Voice input error — see the note below the composer.")
         : ist === "starting" ? "Starting the microphone / session…"
@@ -733,16 +775,11 @@
             ? "Live Hume EVI — real STT / VAD / prosody / wardrobe voice."
             : "Browser mic in, ElevenLabs (Mia) out. Key stays server-side.");
     } else if (voiceProvider === "hume") {
-      if (humeDegraded) { label = "Hume ⚠"; cls = "prov-degraded"; title = humeDegradedMsg; }
-      else if (humeFellBack) { label = "Hume ✕"; cls = "prov-degraded";
-        title = "Hume EVI dropped. Tap the mic to reconnect, or pick ElevenLabs / Off."; }
-      else { label = "Hume · idle"; cls = "hume-cfg"; title = "Hume selected. Tap the mic to open the session."; }
+      title = humeDegraded ? humeDegradedMsg
+        : "Hume selected. Tap the mic to open the session.";
     } else if (voiceProvider === "elevenlabs") {
-      label = elevenPlayer.isSpeaking() ? "ElevenLabs ▶" : "ElevenLabs";
-      cls = elevenPlayer.isSpeaking() ? "eleven-live" : "hume-cfg";
       title = "Browser mic in, ElevenLabs (Mia) out. Tap the mic to talk.";
     } else {
-      label = "voice off"; cls = "prov-off";
       title = "Spoken replies off. Text + (optional) browser voice input still work.";
     }
     txt.textContent = label; if (cls) pill.classList.add(cls); pill.title = title;
@@ -819,9 +856,14 @@
       // "Hume · error" and a mic tap RETRIES. NO silent fallback, NO auto-reconnect.
       $("#voice-note").textContent = "⚠ Hume EVI error — " + msg
         + ". Tap the mic to retry, or pick ElevenLabs / Off in Settings.";
+      // an errored engine is neither speaking nor listening — settle the phase
+      // (the pill + note carry the error; the mic intent is unchanged so a tap
+      // retries).
+      app.dataset.phase = "idle"; $("#phase-label").textContent = "idle";
+      setTextFlash($("#tb-status"), "Ready"); setAudioLevel(0); pushAvatar("idle");
       reflectVoiceUI(); refreshVoicePill(); clearVoiceHint();
       try { window.ElianaVoiceText && window.ElianaVoiceText.endAssistantSpeech(); } catch (_) {}
-      postVoiceState({ engine: null });
+      postVoiceState({ engine: null, phase: "idle" });
     },
     onClose(code, reason) {
       if (code && code !== 1000) {
@@ -833,8 +875,11 @@
       clearVoiceHint();
       reflectVoiceUI(); refreshVoicePill(); setAudioLevel(0);
       try { window.ElianaVoiceText && window.ElianaVoiceText.endAssistantSpeech(); } catch (_) {}
-      if (!micWantedByUser) { app.dataset.phase = "idle"; $("#phase-label").textContent = "idle"; setTextFlash($("#tb-status"), "Ready"); }
-      postVoiceState({ engine: null, phase: micWantedByUser ? "listening" : "idle" });
+      // a clean stop OR a drop: the engine is not running, so settle the phase.
+      // (On a drop the mic intent is still on — a tap reconnects.)
+      app.dataset.phase = "idle"; $("#phase-label").textContent = "idle";
+      setTextFlash($("#tb-status"), "Ready"); pushAvatar("idle");
+      postVoiceState({ engine: null, phase: "idle" });
     },
     onMeta() {},
   };
@@ -952,10 +997,19 @@
     startRecognition: _startRecognition,
     stopRecognition: _stopRecognition,
     submitTurn: (text) => {
-      // a turn finalized while Eliana is still speaking (ElevenLabs) is a
-      // genuine BARGE-IN — the self-echo guard already dropped pure echo, so
-      // this is materially different speech: stop the old audio, submit it.
+      // A turn finalized while Eliana is still speaking (ElevenLabs) is EITHER a
+      // genuine barge-in OR her own audio the recognizer re-heard (imperfect AEC
+      // on speakers). The per-chunk temporal self-echo windows can miss an
+      // ASR-mangled version, so check the WHOLE assistant turn text here: if the
+      // candidate is substantially just a contiguous run of Eliana's own words,
+      // it is echo — DROP it and keep the queue playing. Only materially
+      // different speech is a real barge-in that cancels the queue.
       if (elevenPlayer.isSpeaking()) {
+        const V = window.ElianaVoiceText;
+        if (V && V.isEchoOf && V.isEchoOf(text, elevenPlayer.turnText())) {
+          vlog("[mic] assistant echo during playback — NOT a barge-in, queue continues:", JSON.stringify(text));
+          return;
+        }
         vlog("[mic] barge-in during ElevenLabs playback — cancelling queue + in-flight TTS");
         elevenPlayer.cancel("barge-in");
       }
@@ -1028,193 +1082,27 @@
   }
   window.__voiceOutputMode = voiceOutputMode;   // debug / tests
 
-  let replyGen = 0;                     // bumped once per assistant rendition (turn)
-
   // ══════════════ ElevenLabs conversational streaming player ══════════════
   // Terra text stream -> speech-safe chunker -> per-chunk /api/voice/tts ->
-  // ordered, gapless WebAudio playback queue. One WebAudio graph; one active
-  // turn generation. First audio starts on the FIRST speakable phrase, while
-  // the rest is still being generated.
-  const elevenPlayer = (() => {
-    const FIRST_WAIT_MS = 1400;   // ceiling on time-to-first-chunk for a long run-on
-    const mkChunker = window.createSpeechChunker || (() => {
-      let p = ""; return { push(t) { p += t || ""; }, drain(f) { const t = p.trim(); p = ""; return f && t ? [t] : []; },
-        flush() { const t = p.trim(); p = ""; return t; }, get length() { return p.length; } };
-    });
-
-    let ctx = null, analyser = null, aBuf = null;
-    let chunker = mkChunker();
-    let curGen = -1, chunkIdx = 0, nextToSchedule = 0, playCursor = 0;
-    let ended = false, speaking = false, levelRaf = 0, firstWaitTimer = null;
-    const decoded = new Map();          // idx -> { buf, text }
-    const controllers = new Set();      // in-flight fetch AbortControllers
-    const scheduled = new Set();        // BufferSources scheduled / playing
-    let onDone = () => {};              // set by consumer
-
-    function ensureCtx() {
-      if (!ctx || ctx.state === "closed") {
-        const AC = window.AudioContext || window.webkitAudioContext;
-        ctx = new AC();
-        analyser = ctx.createAnalyser(); analyser.fftSize = 512;
-        aBuf = new Float32Array(analyser.fftSize);
-        analyser.connect(ctx.destination);
-      }
-      if (ctx.state === "suspended") ctx.resume().catch(() => {});
-      return ctx;
-    }
-    function levelTick() {
-      if (!speaking || !analyser) { setAudioLevel(0); levelRaf = 0; return; }
-      analyser.getFloatTimeDomainData(aBuf);
-      let s = 0; for (let i = 0; i < aBuf.length; i++) s += aBuf[i] * aBuf[i];
-      setAudioLevel(Math.min(1, Math.sqrt(s / aBuf.length) * 2.4));
-      levelRaf = requestAnimationFrame(levelTick);
-    }
-    function clearFirstWait() { if (firstWaitTimer) { clearTimeout(firstWaitTimer); firstWaitTimer = null; } }
-
-    function drain(force) {
-      for (const c of chunker.drain(force)) { clearFirstWait(); synth(curGen, chunkIdx++, c); }
-    }
-
-    async function synth(gen, idx, text) {
-      const ctrl = new AbortController(); controllers.add(ctrl);
-      let arr;
-      try {
-        const r = await fetch("/api/voice/tts", {
-          method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ text, turn_id: gen + "." + idx }), signal: ctrl.signal,
-        });
-        controllers.delete(ctrl);
-        if (gen !== curGen) return;
-        if (!r.ok) {
-          let msg = "HTTP " + r.status;
-          try { const j = await r.json(); if (j && j.error) msg = j.error; } catch (_) {}
-          return chunkFail(gen, idx, msg);
-        }
-        arr = await r.arrayBuffer();
-      } catch (e) {
-        controllers.delete(ctrl);
-        if ((e && e.name === "AbortError") || gen !== curGen) return;
-        return chunkFail(gen, idx, "request failed: " + (e && e.message || e));
-      }
-      if (gen !== curGen) return;
-      let buf;
-      try { buf = await ensureCtx().decodeAudioData(arr.slice(0)); }
-      catch (e) { if (gen !== curGen) return; return chunkFail(gen, idx, "decode failed"); }
-      if (gen !== curGen) return;
-      decoded.set(idx, { buf, text });
-      scheduleReady(gen);
-    }
-    function chunkFail(gen, idx, msg) {
-      if (gen !== curGen) return;
-      if (idx === 0 && nextToSchedule === 0) {
-        // the very first chunk failed -> the user hears nothing; surface it
-        $("#voice-note").textContent = "⚠ ElevenLabs voice error — " + msg
-          + ". Spoken reply skipped; the text is unaffected. Pick another provider in Settings if this persists.";
-        cancel("first-chunk error");
-        onDone();
-        return;
-      }
-      // a later chunk failed -> skip it, keep the ordered queue moving
-      vlog("[eleven] chunk", idx, "failed:", msg, "(skipped)");
-      decoded.set(idx, { buf: null, text: "" });
-      scheduleReady(gen);
-    }
-
-    function scheduleReady(gen) {
-      while (decoded.has(nextToSchedule)) {
-        const { buf, text } = decoded.get(nextToSchedule);
-        decoded.delete(nextToSchedule);
-        const idx = nextToSchedule++;
-        if (!buf) { maybeFinish(gen); continue; }          // skipped chunk
-        const c = ensureCtx();
-        const src = c.createBufferSource();
-        src.buffer = buf; src.connect(analyser);
-        const startAt = Math.max(c.currentTime + 0.02, playCursor);
-        src.start(startAt);
-        playCursor = startAt + buf.duration;
-        scheduled.add(src);
-        // register THIS spoken chunk for the self-echo guard, timed to when it
-        // actually starts (registerAssistantSpeech merges consecutive calls).
-        const delayMs = Math.max(0, (startAt - c.currentTime) * 1000);
-        setTimeout(() => {
-          if (gen === curGen) { try { window.ElianaVoiceText && window.ElianaVoiceText.registerAssistantSpeech(text); } catch (_) {} }
-        }, delayMs);
-        if (!levelRaf) levelRaf = requestAnimationFrame(levelTick);
-        src.onended = () => { scheduled.delete(src); maybeFinish(gen); };
-      }
-      maybeFinish(gen);
-    }
-    function maybeFinish(gen) {
-      if (gen !== curGen) return;
-      if (ended && chunker.length === 0 && controllers.size === 0
-          && decoded.size === 0 && scheduled.size === 0) {
-        speaking = false;
-        clearFirstWait();
-        if (levelRaf) { cancelAnimationFrame(levelRaf); levelRaf = 0; }
-        setAudioLevel(0);
-        try { window.ElianaVoiceText && window.ElianaVoiceText.endAssistantSpeech(); } catch (_) {}
-        curGen = -1;
-        onDone();
-      }
-    }
-
-    function cancel(why) {
-      for (const ctrl of controllers) { try { ctrl.abort(); } catch (_) {} }
-      controllers.clear();
-      for (const src of scheduled) { try { src.onended = null; src.stop(); } catch (_) {} }
-      scheduled.clear();
-      decoded.clear();
-      clearFirstWait();
-      if (levelRaf) { cancelAnimationFrame(levelRaf); levelRaf = 0; }
-      if (speaking) { speaking = false; try { window.ElianaVoiceText && window.ElianaVoiceText.endAssistantSpeech(); } catch (_) {} }
-      setAudioLevel(0);
-      chunker = mkChunker(); chunkIdx = 0; nextToSchedule = 0; ended = false; curGen = -1;
-      if (why) vlog("[eleven] cancelled:", why);
-    }
-    function releaseCtx() {
-      cancel("release");
-      if (ctx && ctx.state !== "closed") { try { ctx.close(); } catch (_) {} }
-      ctx = null; analyser = null;
-    }
-
-    return {
-      setOnDone(fn) { onDone = fn || (() => {}); },
-      isSpeaking: () => speaking,
-      gen: () => curGen,
-      startTurn(gen) {
-        cancel("new turn");
-        curGen = gen; chunkIdx = 0; nextToSchedule = 0; ended = false;
-        chunker = mkChunker(); speaking = true;
-        playCursor = ensureCtx().currentTime;
-      },
-      pushText(gen, delta) {
-        if (gen !== curGen) return;
-        chunker.push(delta);
-        // arm the first-audio ceiling on the FIRST text (not turn start — Terra's
-        // TTFT would eat the budget). If no speakable boundary appears within
-        // FIRST_WAIT_MS of text starting, force a word-bounded first chunk.
-        if (chunkIdx === 0 && !firstWaitTimer && chunker.length > 0) {
-          firstWaitTimer = setTimeout(() => {
-            firstWaitTimer = null;
-            if (curGen === gen && chunkIdx === 0 && chunker.length >= 12) drain(true);
-          }, FIRST_WAIT_MS);
-        }
-        drain(false);
-      },
-      endTurn(gen) {
-        if (gen !== curGen) return;
-        ended = true;
-        drain(true);              // flush the tail as a final chunk
-        maybeFinish(gen);
-      },
-      speakOneShot(text) {        // greeting / any full-string case
-        const g = ++replyGen;
-        this.startTurn(g); this.pushText(g, text || ""); this.endTurn(g);
-        return g;
-      },
-      cancel, releaseCtx,
-    };
-  })();
+  // ordered, gapless WebAudio playback. ONE turn generation; SPEAKING is a
+  // TURN-level concept (done only when Terra ended + chunker drained + no fetch
+  // in flight + nothing to schedule + no source playing). Implemented in
+  // ui/eleven-player.js — dependency-injected so test_eleven_queue.js drives it
+  // with a fake AudioContext + fetch + timers.
+  const elevenPlayer = window.createElevenPlayer({
+    fetch: (...a) => fetch(...a),
+    AudioContext: window.AudioContext || window.webkitAudioContext,
+    createChunker: window.createSpeechChunker,
+    registerAssistantSpeech: (t) => {
+      try { window.ElianaVoiceText && window.ElianaVoiceText.registerAssistantSpeech(t); } catch (_) {}
+    },
+    endAssistantSpeech: () => {
+      try { window.ElianaVoiceText && window.ElianaVoiceText.endAssistantSpeech(); } catch (_) {}
+    },
+    setAudioLevel,
+    onNote: (msg) => { const n = $("#voice-note"); if (n) n.textContent = msg; },
+    log: (m) => vlog("[eleven]", m),
+  });
 
   // legacy name kept: fully stop ElevenLabs synthesis + playback (+ release the
   // AudioContext when we're no longer the ElevenLabs provider).
@@ -1223,7 +1111,7 @@
     if (voiceProvider !== "elevenlabs") elevenPlayer.releaseCtx();
   }
   window.__disposeEleven = disposeEleven;
-  window.__elevenState = () => ({ speaking: elevenPlayer.isSpeaking(), gen: replyGen,
+  window.__elevenState = () => ({ speaking: elevenPlayer.isSpeaking(), gen: elevenPlayer.replyGen(),
                                   playerGen: elevenPlayer.gen() });
 
   // resolve the SPEAKING -> listening/idle phase after any spoken rendition
@@ -1246,6 +1134,49 @@
     settleAfterSpeak();
   }
   window.__speakReply = speakReply;
+
+  // ── ONE DevTools command for a full, secret-free voice snapshot ──
+  // Real-hardware debugging: `window.__voiceDebug()` in the browser console.
+  // No API keys / tokens / prompts — runtime state only.
+  window.__voiceDebug = function () {
+    const H = window.ElianaHumeVoice;
+    const hd = (H && H.diagnostics && H.diagnostics()) || {};
+    return {
+      voice: {
+        selectedProvider: voiceProvider,
+        micWantedByUser,
+        inputState: inputState(),
+        outputState: outputState(),
+        assistantSpeaking: outputState() === "speaking",
+        activeAssistantGeneration: elevenPlayer.replyGen(),
+        activeOutputProvider: voiceOutputMode(),
+        humeFellBack, humeDegraded, humeDegradedMsg,
+        ttsWanted,
+        engine: voiceEngine,
+        phase: app.dataset.phase,
+      },
+      hume: {
+        startupStage: hd.stage,
+        state: hd.state, running: hd.running, starting: hd.starting,
+        getUserMedia: hd.getUserMediaOk,
+        liveMicTracks: hd.liveTrackCount, micTrackStates: hd.micTrackStates,
+        audioContext: hd.audioCtxState,
+        workletAttached: hd.workletAttached,
+        tokenOk: hd.tokenOk,
+        websocketReadyState: hd.wsReadyState,   // 0 CONNECTING · 1 OPEN · 2 CLOSING · 3 CLOSED
+        wsOpenCount: hd.wsOpenCount,
+        sessionSettingsSent: hd.sessionSettingsSent,
+        userMessages: hd.userMessages,
+        assistantMessages: hd.assistantMessages,
+        audioOutputChunks: hd.audioChunks,
+        playbackStarts: hd.playbackStarts,
+        degradedFired: hd.degradedFired,
+        lastError: hd.lastError,
+      },
+      elevenlabs: elevenPlayer.debug(),
+    };
+  };
+  window.__voiceDebugString = () => JSON.stringify(window.__voiceDebug(), null, 2);
 
   // DEV-ONLY: browser speechSynthesis. NOT wired into any production path
   // (see CHECKPOINT 2B — no silent browser-TTS fallback). Kept for local
