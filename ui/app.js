@@ -1150,7 +1150,11 @@
   };
 
   micSession = createMicSession({
-    graceMs: 1000,                    // silence grace before a spoken turn submits — tune here
+    graceMs: 1500,                    // silence grace before a spoken turn submits — tune here
+                                       // (2026-09-05: 1000ms was cutting off live turns early —
+                                       // "Can you.", "I want to talk about." — mid-sentence
+                                       // pauses were eating most of the budget before the real
+                                       // end-of-turn silence even started; bumped to 1500ms)
     keepListeningDuringTts: voiceProvider === "elevenlabs",  // barge-in during Mia playback
     startRecognition: _startRecognition,
     stopRecognition: _stopRecognition,
