@@ -2,9 +2,9 @@
 
 > Purpose: concise operational context for Claude Code. This file intentionally omits most historical checkpoint narration while preserving the current architecture, invariants, verified behavior, active risks, commands, and durable lessons.
 >
-> Source condensed from the 417k-character CLAUDE.md snapshot dated 2026-09-05.
+> Source condensed from the 417k-character CLAUDE.md snapshot dated 2026-09-05; re-trimmed 2026-09-05 after voice was frozen and Genesis started.
 >
-> **Canonical branch: `main`. Do not recreate old feature branches. Do not push unless explicitly asked.**
+> **Branch map (2026-09-05, commit `798171e`):** `main` = stable integration branch, frozen at the tested voice state, do not develop on it directly. `voice-working` / `voice-backup` = permanent snapshots of that same tested commit — do not modify either without explicit instruction. `genesis` = the active development branch; all new commits go here unless told otherwise. See §25 for the full policy and the exact commands. Do not push any branch unless explicitly asked.
 
 ---
 
@@ -20,36 +20,24 @@ Core pipelines:
 - `eliana_task.py` — machine-facing task planning.
 - `executor.py` — central router/executor and the **only component with hands**; it is the only layer that invokes Claude Agent/Claude Code for machine actions.
 
-### Current checkpoint: 2B.8 landed (2026-09-05)
+### Voice: FROZEN and verified on real hardware (2026-09-05)
 
-Latest work fixed or hardened:
-- real event-loop starvation caused by synchronous JSON/embedding-heavy UI reads;
-- bootstrap control-string stripping, centralized around `eliana_history.strip_bootstrap`;
-- exactly-once **session-level** Hume greeting semantics;
-- browser mic suspension/provider-switch race;
-- Hume transcript projection diagnostics;
-- lightweight memory loaders for UI hot paths;
-- event-loop block watchdog.
+Checkpoint 2B.8 landed, then a live real-hardware pass confirmed, end-to-end, with a real mic/speaker:
+- Hume EVI voice (STT, transcript bubble, spoken reply) — working.
+- ElevenLabs voice (browser STT + TTS) — working, fast.
+- Hume / ElevenLabs / Off provider transitions — working.
+- Self-echo filtering on both providers — working, correctly distinguishes echo from real barge-in.
+- Personality/memory continuity through voice turns — working.
+- Browser SR endpointing `graceMs`: raised **1000ms → 1500ms** (1000ms was firing on incomplete phrases — "Can you.", "I want to talk about."); retested and confirmed good at 1500ms.
 
-Automated/browser tests are green.
-
-### Still requires real speaker+mic acceptance
-
-Do not infer these from synthetic tests:
-1. Does a real Hume-spoken user utterance visibly produce the `You · voice` transcript bubble?
-2. Did the event-loop fix collapse the previously variable multi-turn ElevenLabs latency on real hardware?
-3. Are ElevenLabs TTS first-byte timings healthy on a real run once `loop_lag_at_entry=0`?
-4. Does ElevenLabs → Hume switching now work on real hardware, or is there still an OS/device-busy problem?
-
-The Hume transport itself has already worked end-to-end on real hardware:
-physical microphone → Hume STT / `user_message` → companion CLM → shared Eliana engine → streamed Terra response → Hume TTS → audible spoken reply.
+Voice is **frozen** — do not touch provider plumbing, CLM, endpointing, mic-session, or process architecture unless the user explicitly asks. Active development is now on the `genesis` branch (§25). See `VOICE_RUNBOOK.md` for the exact start/stop procedure (it matters — see the process-lifecycle lesson in §23).
 
 Do **not** redesign Hume PCM, EVI turn detection, audio chunking, or CLM streaming without new evidence.
 
 ### Current non-regression set
 
 Preserve:
-- one canonical branch: `main`;
+- the branch policy in §25 (`genesis` for new work; `main`/`voice-working`/`voice-backup` untouched);
 - canonical history as semantic source of truth;
 - exactly one canonical user turn per real utterance;
 - evaluator off-path;
@@ -71,7 +59,8 @@ Preserve:
 - lightweight memory/UI loaders on hot paths;
 - the event-loop watchdog;
 - `mic-session.js` suspended/canRun gate;
-- always-on Hume/loop diagnostics added in 2B.8.
+- always-on Hume/loop diagnostics added in 2B.8;
+- `ui/app.js` browser SR `graceMs` = 1500 (do not revert to 1000 without retesting the incomplete-phrase regression it fixed).
 
 ---
 
@@ -469,7 +458,7 @@ Always-on / important:
 - `[HUME RESTART]`
 - `[LOOP BLOCK]`
 
-Do not remove these until the remaining real-hardware acceptance is settled.
+Cheap and valuable for future regressions — keep them even though voice is frozen; do not remove.
 
 ---
 
@@ -523,7 +512,7 @@ Never revert UI/counting hot paths to full embedding-bearing loaders unless retr
 
 `executor._loop_block_watchdog` samples the loop thread stack if heartbeat lag passes the configured threshold.
 
-It is diagnostic, cheap, and should remain while voice timing is being validated.
+It is diagnostic and cheap — keep it permanently, not just for the duration of voice validation.
 
 Do not diagnose a “threadpool queue” merely because an awaited worker resumes late; check raw event-loop lag and watchdog stacks first.
 
@@ -906,7 +895,7 @@ For ngrok:
 
 ### Still valid future performance work
 
-Only after current real-hardware validation:
+Real-hardware validation is done and voice is frozen (§1) — these are deferred behind Genesis work, not a current priority, but remain valid if revisited:
 - cache provider clients if any path still constructs them repeatedly;
 - add sane per-call LLM timeouts if not already covered;
 - consider startup warmup for cold first connection;
@@ -959,6 +948,7 @@ These are durable lessons, not history for history's sake.
 - Real speaker+mic evidence outranks synthetic lifecycle tests when they disagree.
 - Never “fix” a working Hume sample rate merely because a theoretical mismatch looks suspicious; real 48 kHz linear16 mono input has transcribed successfully.
 - Keep diagnostic proof points at subsystem boundaries before redesigning architecture.
+- On Windows, `.venv` built with the third-party `virtualenv` package runs every launch as TWO processes: `.venv\Scripts\python.exe` is a redirector stub (confirmed by hash-diffing it against the base interpreter) that spawns the real interpreter as a child and idles waiting on it. `Stop-Process`/Task Manager on a single PID does not cascade to the child — killing only one half can leave the other running as a detached, invisible server still holding ports and still writing `eliana_memory/*.jsonl` (this caused a live incident that looked exactly like a Hume regression but was a dead backend + stale ngrok forward). Always stop via a full process-tree kill (`taskkill /PID <pid> /T /F` on the stub) — see `VOICE_RUNBOOK.md`.
 
 ---
 
@@ -999,7 +989,7 @@ Newer voice/runtime regression tests from 2B.6–2B.8 include:
 - `test_executor_isolation.py`
 - `test_pregen_trace.py`
 
-The full 2B.8 regression set was green at handoff.
+Full regression set was green as of the voice freeze (2026-09-05, commit `798171e`).
 
 Some tests use real APIs and are slow; inspect the test before assuming offline behavior.
 
@@ -1007,33 +997,29 @@ Some tests use real APIs and are slow; inspect the test before assuming offline 
 
 ---
 
-## 25. Session / developer workflow
+## 25. Branch policy / developer workflow (post voice-freeze, 2026-09-05)
 
-Normal launch:
+Four branches, all pointing at the same tested-voice commit `798171e` as of the freeze:
+
+- **`main`** — stable integration branch. Kept at the tested voice state for now. Do **not** develop Genesis (or anything else) directly on it.
+- **`voice-working`** — permanent snapshot of the tested voice commit. Do not modify without explicit instruction.
+- **`voice-backup`** — permanent snapshot of the same commit. Do not modify without explicit instruction, ever.
+- **`genesis`** — active development branch, created from that same commit. **All new commits go here** unless the user explicitly says otherwise.
+
+Normal launch (development):
 ```powershell
-git switch main
-python executor.py --ui
+git switch genesis
+.venv\Scripts\python.exe executor.py --ui
 ```
+See `VOICE_RUNBOOK.md` for the full start/stop procedure, including the required `ELIANA_UI_HUME_CLM_PORT` env var and the mandatory process-tree kill on stop (§23).
 
-Work on `main`.
+Rules:
+- Do not commit to `main`, `voice-working`, or `voice-backup` unless the user explicitly asks.
+- Do not push any branch unless explicitly asked.
+- When Genesis reaches a stable milestone, merging into `main` is a deliberate, explicit step — never automatic.
+- If voice ever needs a real fix again, branch that work from `voice-working` (not from mid-Genesis `main`), and get explicit sign-off before merging it anywhere.
 
-Do not recreate:
-- `avatar-animation`
-- `voicefix`
-- `session-integrity`
-- `integrated-eliana`
-- `evaluator-upgrade`
-
-Historical avatar rollback tags remain:
-- `avatar-baseline-v0`
-- `avatar-cp1`
-- `avatar-cp2`
-- `avatar-cp3`
-- `avatar-cp4`
-
-Do not continue facial-rig/avatar Track B unless explicitly asked.
-
-Do not begin a broad new “Checkpoint 3” merely because old notes mention it; finish/validate the current voice/runtime acceptance first unless the user explicitly changes priority.
+Do not recreate old feature branches from before the freeze (`avatar-animation`, `voicefix`, `session-integrity`, `integrated-eliana`, `evaluator-upgrade`). Historical avatar rollback tags remain (`avatar-baseline-v0` through `avatar-cp4`); do not continue facial-rig/avatar Track B unless explicitly asked.
 
 ---
 
@@ -1065,7 +1051,9 @@ Do **not**:
 - turn repeated user statements into canned duplicate answers;
 - over-optimize personality at the expense of relevance;
 - accept a synthetic test as stronger than contradictory real-hardware behavior;
-- push code unless explicitly asked.
+- push code unless explicitly asked;
+- commit to `main`, `voice-working`, or `voice-backup` unless explicitly asked (§25) — develop on `genesis`;
+- stop the `--ui` backend by killing a single PID on Windows — always kill the full process tree (§23, `VOICE_RUNBOOK.md`).
 
 ---
 
@@ -1073,26 +1061,17 @@ Do **not**:
 
 Unless the user gives a different instruction:
 
-1. Read this file and inspect current git diff/status.
-2. Preserve `main` and existing invariants.
-3. If working on voice, use the **latest real-hardware symptom** as authoritative.
-4. Use existing diagnostics before changing architecture.
-5. For Hume transcript-bubble issues, first inspect:
-   - `[HUME RX]`
-   - `[HUME PROJECT]`
-   - `[HUME PROJECT RETIRE]`
-   and determine whether projection never fired, was deduped, or was retired.
-6. For latency, inspect:
-   - loop lag;
-   - `[LOOP BLOCK]`;
-   - critical/offpath pool wait;
-   - pre-generation breakdown;
-   - provider TTFT;
-   - actual TTS first byte/audio start.
-7. For ElevenLabs → Hume failure, inspect suspension/provider ownership and real `getUserMedia`/device state before adding more lifecycle complexity.
-8. Run focused regression tests plus the relevant full voice suite.
-9. Report evidence and what changed.
-10. Do not broaden scope without the user's request.
+1. Read this file and inspect current git diff/status, and confirm which branch is checked out — new work belongs on `genesis` (§25).
+2. Voice is frozen and verified on real hardware (§1). Do not touch provider plumbing, CLM, endpointing, mic-session, or process architecture unless the user explicitly asks.
+3. Preserve existing invariants (§1's non-regression set) regardless of branch.
+4. If voice work is explicitly requested, use the **latest real-hardware symptom** as authoritative, and check `VOICE_RUNBOOK.md` first for the correct start/stop procedure before assuming a code regression.
+5. Use existing diagnostics before changing architecture:
+   - Hume transcript-bubble issues → `[HUME RX]` / `[HUME PROJECT]` / `[HUME PROJECT RETIRE]`, determine whether projection never fired, was deduped, or was retired;
+   - latency → loop lag, `[LOOP BLOCK]`, critical/offpath pool wait, pre-generation breakdown, provider TTFT, actual TTS first byte/audio start;
+   - a dead-seeming backend / Hume 502 → check `/health` on 8770 and 8765 and the tunnel first (§22), and check for a stray process before assuming a code regression (§23).
+6. Run focused regression tests plus the relevant full voice suite when touching anything voice-adjacent.
+7. Report evidence and what changed.
+8. Do not broaden scope without the user's request.
 
 ---
 
