@@ -65,7 +65,19 @@ body{overflow:hidden;font-family:var(--serif)}
   top:9vh; left:6vw;
   width:min(44vw, 660px);
   max-height:78vh;
-  overflow-y:auto;
+  /* overflow-y:scroll (not auto) so the scrollbar track's width is ALWAYS
+     reserved, whether or not a panel's content is currently tall enough to
+     need it. Headed Chrome/Edge (unlike headless) render a real
+     space-consuming scrollbar once content overflows -- confirmed via
+     direct measurement: dialogueCol.clientWidth dropped 660 -> 650 at the
+     exact click content first overflowed. That mid-panel width change was
+     shrinking the available width for already-rendered GOD lines' text by
+     enough to tip a word across a wrap boundary. scrollbar-gutter:stable
+     is the modern, more precise way to say the same thing (reserve the
+     gutter without forcing a visible track) -- both together for browser
+     coverage; overflow-y:scroll is the one that matters everywhere. */
+  overflow-y:scroll;
+  scrollbar-gutter:stable;
   display:flex;flex-direction:column;
   gap:16px;
   padding-right:8px;
