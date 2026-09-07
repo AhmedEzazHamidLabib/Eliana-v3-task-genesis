@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ELIANA · Genesis</title>
+<link rel="stylesheet" href="cutscene.css" />
+</head>
+<body>
+
+<!-- Standalone full-page cutscene player. Deliberately independent of
+     ui/app.js — no shared WS/mic/voice-ownership state. Player input is
+     disabled throughout per GENESIS_CUTSCENE_MASTER.md Section A; the whole
+     stage is a single click/keypress-to-advance surface. -->
+<div id="stage" class="stage" data-screen="loading">
+  <div class="bg-layer" id="bg-layer"></div>
+  <div class="vignette"></div>
+
+  <div class="dialogue-col" id="dialogue-col"></div>
+
+  <div class="advance-hint" id="advance-hint" hidden>continue &#9656;</div>
+
+  <div class="missing-badge" id="missing-badge" hidden></div>
+
+  <div class="tbc-screen" id="tbc-screen" hidden>
+    <div class="tbc-text">To be continued</div>
+    <div class="tbc-hint">click to return</div>
+  </div>
+
+  <div class="loading-screen" id="loading-screen">
+    <div class="loading-text">…</div>
+  </div>
+</div>
+
+<script src="cutscene.js"></script>
+</body>
+</html>

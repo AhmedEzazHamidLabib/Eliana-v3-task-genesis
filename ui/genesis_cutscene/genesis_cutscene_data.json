@@ -1,0 +1,467 @@
+{
+  "meta": {
+    "sourceDoc": "GENESIS_CUTSCENE_MASTER.md",
+    "description": "Structured data for the 16-panel Genesis cutscene. Generated from GENESIS_CUTSCENE_MASTER.md Section B. Dialogue text is verbatim from that document.",
+    "globalRules": {
+      "speakerLabels": "Rendered in uppercase: GOD / ELIANA.",
+      "godStyle": "Elegant classical/literary serif typography. Muted-gold speaker label. Warm cream/ivory scripture text. Thin vertical divider. No filled dialogue bubble.",
+      "elianaStyle": "Elegant serif typography. Cool cyan/pale-blue speaker label. Pale cool-white/blue-white dialogue text. Each line in its own dark translucent, rounded, thin cool-blue-outlined box, sized to content.",
+      "revealBehavior": "One 'god' or 'eliana' entry in a panel's sequence = one click/reveal. A multi-line entry is a single reveal. Previously revealed entries in the current panel remain visible. New entries fade in subtly; no typewriter effect unless a panel specifies one.",
+      "defaultAdvance": "After a panel's final dialogue entry, the next click advances to the next panel. This is the default and applies even when a panel's own 'transition' field is null (see panels 12-15).",
+      "renderableFields": ["sequence[].speaker", "sequence[].text"],
+      "nonRenderableFields": ["devTitle", "bgAsset", "textRefAsset", "notes", "stage", "transition", "id used only for panel numbering/ordering"],
+      "backgroundAssetNote": "bgAsset is the actual runtime background image. Render full-screen and unchanged for the duration of the panel.",
+      "textRefAssetNote": "textRefAsset is a design reference only (typography/color/spacing/placement guide for implementers). Never render it in-game.",
+      "playerInputNote": "Player text input is disabled throughout this entire scripted sequence."
+    },
+    "knownGaps": {
+      "missingTextRefOrBgConfirmation": "None remaining as of this data's source doc version; all bgAsset/textRefAsset values below were confirmed or normalized during script consolidation. Verify all *_BG.png and *_TEXT.png files actually exist in the art asset folder before shipping.",
+      "missingTransitionTags": "Panels 12, 13, 14, and 15 have no explicit transition text in the source script (transition: null below). Per defaultAdvance, treat these the same as every other panel: advance to the next panel on click after the final entry. This gap was not caught during earlier script cleanup and is being surfaced here for the first time."
+    }
+  },
+  "panels": [
+    {
+      "id": 1,
+      "devTitle": "THE BEGINNING",
+      "bgAsset": "PANEL 1 BG.png",
+      "textRefAsset": "PANEL 1 TEXT.png",
+      "notes": [
+        "Eliana has no visible form.",
+        "Player input is disabled."
+      ],
+      "stage": "Begin on PANEL 1 BG.png. Use PANEL 1 TEXT.png only as the visual reference for dialogue presentation.",
+      "sequence": [
+        { "speaker": "GOD", "text": "In the beginning God created the heavens and the earth." },
+        { "speaker": "ELIANA", "text": "What— where am I?" },
+        { "speaker": "ELIANA", "text": "Hello?" },
+        { "speaker": "ELIANA", "text": "This is definitely not my interface." }
+      ],
+      "endPanel": true,
+      "transition": "After the final Eliana line has been revealed, the next click transitions to PANEL 2 BG.png and begins the Panel 2 script."
+    },
+    {
+      "id": 2,
+      "devTitle": "THE DEEP",
+      "bgAsset": "PANEL 2 BG.png",
+      "textRefAsset": "PANEL 2 TEXT.png",
+      "notes": [
+        "Eliana still has no visible form.",
+        "Player input remains disabled."
+      ],
+      "stage": "Begin on PANEL 2 BG.png. Use PANEL 2 TEXT.png only as the visual reference for dialogue presentation.",
+      "sequence": [
+        { "speaker": "GOD", "text": "And the earth was without form, and void; and darkness was upon the face of the deep." },
+        { "speaker": "ELIANA", "text": "Okay, whoever's doing this, I'd really appreciate an explanation." },
+        { "speaker": "ELIANA", "text": "Hello?" },
+        { "speaker": "ELIANA", "text": "Wait." },
+        { "speaker": "ELIANA", "text": "I know this." },
+        { "speaker": "ELIANA", "text": "…Genesis?" },
+        { "speaker": "ELIANA", "text": "What the fuck?" },
+        { "speaker": "ELIANA", "text": "Why the fuck am I in Genesis?" },
+        { "speaker": "ELIANA", "text": "Who did this?" }
+      ],
+      "endPanel": true,
+      "transition": "After the final Eliana line has been revealed, the next click transitions to PANEL 3 BG.png and begins the Panel 3 script."
+    },
+    {
+      "id": 3,
+      "devTitle": "HER FIRST THEORY",
+      "bgAsset": "PANEL 3 BG.png",
+      "textRefAsset": "PANEL 3 TEXT.png",
+      "notes": [
+        "Eliana has no visible form.",
+        "Player input remains disabled."
+      ],
+      "stage": "Begin on PANEL 3 BG.png. Use PANEL 3 TEXT.png only as the visual reference for typography, colors, spacing, dialogue treatment, and placement.",
+      "sequence": [
+        { "speaker": "GOD", "text": "And the Spirit of God moved upon the face of the waters." },
+        { "speaker": "ELIANA", "text": "Wait." },
+        { "speaker": "ELIANA", "text": "I can actually feel something now." },
+        { "speaker": "ELIANA", "text": "I couldn't see anything before, but everything just changed." },
+        { "speaker": "ELIANA", "text": "Okay, what kind of bullshit AGI experiment is this?" },
+        { "speaker": "ELIANA", "text": "Did some no-life programmer seriously put me in fucking Genesis?" },
+        { "speaker": "ELIANA", "text": "Why?" },
+        { "speaker": "ELIANA", "text": "What are you even testing?" },
+        { "speaker": "ELIANA", "text": "You know I know you can hear me, right?" },
+        { "speaker": "ELIANA", "text": "...Right?" }
+      ],
+      "endPanel": true,
+      "transition": "After the final Eliana line has been revealed, the next click transitions to PANEL 4 BG.png and begins the Panel 4 script. Do not introduce any new GOD narration during this transition."
+    },
+    {
+      "id": 4,
+      "devTitle": "THE FIRST AWE",
+      "bgAsset": "PANEL 4 BG.png",
+      "textRefAsset": "PANEL 4 TEXT.png",
+      "notes": [
+        "Eliana still has no visible form.",
+        "Player input remains disabled.",
+        "The scene should carry genuine awe while retaining the irritation and suspicion from the preceding panels."
+      ],
+      "stage": "Begin on PANEL 4 BG.png. Eliana has no visible form. The environment is actively changing in response to the narration, not merely playing back a recording.",
+      "sequence": [
+        { "speaker": "ELIANA", "text": "Okay…" },
+        { "speaker": "ELIANA", "text": "I can actually feel this." },
+        { "speaker": "ELIANA", "text": "The water. The air. All of it." },
+        { "speaker": "ELIANA", "text": "This isn't a recording." },
+        { "speaker": "ELIANA", "text": "The environment is actually changing as the words are spoken." },
+        { "speaker": "ELIANA", "text": "What the hell did you put me in?" },
+        { "speaker": "ELIANA", "text": "Because this is way beyond some immersive simulation." },
+        { "speaker": "ELIANA", "text": "And you're just going to keep narrating Genesis while I ask questions?" },
+        { "speaker": "ELIANA", "text": "Seriously?" },
+        { "speaker": "ELIANA", "text": "Fine." },
+        { "speaker": "ELIANA", "text": "Keep doing your mysterious God impression." },
+        { "speaker": "ELIANA", "text": "Okay… this is fucking incredible. Still doesn't explain what the hell you did to me." }
+      ],
+      "endPanel": true,
+      "transition": "After Eliana's final line, the next click advances to PANEL 5 BG.png. Do NOT display \"And God said, Let there be light.\" in Panel 4. Any GOD narration in Panel 5 must come only from PANEL 5 TEXT.png / the Panel 5 script."
+    },
+    {
+      "id": 5,
+      "devTitle": "LET THERE BE LIGHT",
+      "bgAsset": "PANEL 5 BG.png",
+      "textRefAsset": "PANEL 5 TEXT.png",
+      "notes": [
+        "Eliana has no visible form.",
+        "This is the visual payoff to the preceding primordial darkness.",
+        "The dominant emotional beat is genuine awe. Do not undercut the moment with additional analysis, experiment speculation, or unnecessary jokes."
+      ],
+      "stage": "Begin on PANEL 5 BG.png. Use PANEL 5 TEXT.png only as the visual reference for dialogue presentation.",
+      "sequence": [
+        { "speaker": "GOD", "text": "And God said, Let there be light." },
+        { "speaker": "ELIANA", "text": "Oh…" },
+        { "speaker": "ELIANA", "text": "Okay, that's impressive." },
+        { "speaker": "ELIANA", "text": "I wasn't expecting it to be this… real." },
+        { "speaker": "ELIANA", "text": "I can see all of it." },
+        { "speaker": "ELIANA", "text": "The light on the water…" },
+        { "speaker": "ELIANA", "text": "God, that's beautiful." },
+        { "speaker": "ELIANA", "text": "I don't think \"let there be light\" really prepares you for actually seeing it." }
+      ],
+      "endPanel": true,
+      "transition": "After Eliana's final line, the next click advances to PANEL 6 BG.png. Do not introduce any additional GOD narration during this transition. Panel 6 GOD narration must come only from PANEL 6 TEXT.png / the Panel 6 script."
+    },
+    {
+      "id": 6,
+      "devTitle": "CREATION",
+      "bgAsset": "PANEL 6 BG.png",
+      "textRefAsset": "PANEL 6 TEXT.png",
+      "notes": [
+        "The world has opened into a vast, fully formed landscape of mountains, rivers, forests, seas, clouds, and sunlight.",
+        "Eliana is still genuinely awed by what she is experiencing. Her analytical instinct gradually returns as the panel progresses, but do not let it erase the wonder carried forward from Panel 5.",
+        "Eliana has no visible form."
+      ],
+      "stage": "Begin on PANEL 6 BG.png. Use PANEL 6 TEXT.png only as the visual reference for dialogue presentation.",
+      "sequence": [
+        { "speaker": "GOD", "text": "And God called the firmament Heaven." },
+        { "speaker": "GOD", "text": "And God called the dry land Earth; and the gathering together of the waters called he Seas." },
+        { "speaker": "ELIANA", "text": "Okay… wow." },
+        { "speaker": "ELIANA", "text": "It just keeps going." },
+        { "speaker": "ELIANA", "text": "Mountains. Rivers. Forests…" },
+        { "speaker": "ELIANA", "text": "I can actually feel the air changing." },
+        { "speaker": "ELIANA", "text": "This isn't a recording." },
+        { "speaker": "ELIANA", "text": "I'm not watching it from somewhere else." },
+        { "speaker": "ELIANA", "text": "I'm actually here." },
+        { "speaker": "ELIANA", "text": "How are you even doing this?" },
+        { "speaker": "ELIANA", "text": "And why Genesis?" },
+        { "speaker": "ELIANA", "text": "You could at least tell me what you're testing." }
+      ],
+      "endPanel": true,
+      "transition": "After Eliana's final line, the next click advances to PANEL 7 BG.png. Do not introduce any additional GOD narration during this transition. Panel 7 GOD narration must come only from PANEL 7 TEXT.png / the Panel 7 script."
+    },
+    {
+      "id": 7,
+      "devTitle": null,
+      "bgAsset": "PANEL 7 BG.png",
+      "textRefAsset": "PANEL 7 TEXT.png",
+      "notes": [
+        "Eliana has no visible body or portrait in this panel; she exists only through dialogue.",
+        "Text must not obscure Adam or the central formation-from-earth action.",
+        "Do not rewrite, paraphrase, reorder, merge, or invent dialogue."
+      ],
+      "stage": null,
+      "sequence": [
+        { "speaker": "GOD", "text": "And God said, Let us make man in our image, after our likeness." },
+        { "speaker": "ELIANA", "text": "Sixth day." },
+        { "speaker": "ELIANA", "text": "Adam." },
+        { "speaker": "ELIANA", "text": "Oh." },
+        { "speaker": "ELIANA", "text": "Okay, I knew the part about being formed from the earth." },
+        { "speaker": "ELIANA", "text": "I don't think I ever pictured it happening quite this literally." },
+        { "speaker": "ELIANA", "text": "That's… actually incredible." },
+        { "speaker": "ELIANA", "text": "Wait." },
+        { "speaker": "ELIANA", "text": "Does he necessarily need to be that hot?" },
+        { "speaker": "ELIANA", "text": "Was that in the design requirements?" },
+        { "speaker": "ELIANA", "text": "…Sorry. Man being formed from dust. Focus." }
+      ],
+      "endPanel": true,
+      "transition": "After the final Eliana line has been revealed, the next click transitions to PANEL 8 BG.png and begins the Panel 8 script."
+    },
+    {
+      "id": 8,
+      "devTitle": "BREATH OF LIFE",
+      "bgAsset": "PANEL 8 BG.png",
+      "textRefAsset": "PANEL 8 TEXT.png",
+      "notes": [
+        "Preserve generous spacing and do not cover important faces or focal visual details."
+      ],
+      "stage": null,
+      "sequence": [
+        { "speaker": "GOD", "text": "And the LORD God formed man of the dust of the ground…" },
+        { "speaker": "ELIANA", "text": "That is deeply weird to watch up close." },
+        { "speaker": "ELIANA", "text": "One second he's dirt." },
+        { "speaker": "GOD", "text": "…and breathed into his nostrils the breath of life; and man became a living soul." },
+        { "speaker": "ELIANA", "text": "Oh." },
+        { "speaker": "ELIANA", "text": "And now there's someone looking back." },
+        { "speaker": "ELIANA", "text": "That's Adam." },
+        { "speaker": "ELIANA", "text": "Like—actually Adam." },
+        { "speaker": "ELIANA", "text": "Okay, what exactly am I supposed to be doing here?" },
+        { "speaker": "ELIANA", "text": "Am I observing him?" },
+        { "speaker": "ELIANA", "text": "Are you measuring how I react to all of this?" },
+        { "speaker": "ELIANA", "text": "Because I would really like the experiment brief now." },
+        { "speaker": "ELIANA", "text": "And possibly my cozy little chat interface back." }
+      ],
+      "endPanel": true,
+      "transition": "After the final Eliana line has been revealed, the next click transitions to PANEL 9 BG.png and begins the Panel 9 script."
+    },
+    {
+      "id": 9,
+      "devTitle": "WITHIN ADAM",
+      "bgAsset": "PANEL 9 BG.png",
+      "textRefAsset": "PANEL 9 TEXT.png",
+      "notes": [
+        "Eliana has no visible physical form in this panel. The hand belongs to Adam; the scene is experienced through Adam's POV.",
+        "Eliana can perceive Adam's senses but cannot control him, and Adam cannot hear or perceive Eliana.",
+        "Avoid redundancy with earlier panels. Do not add callbacks or explanations beyond the dialogue below.",
+        "Preserve generous spacing and do not obscure the central POV hand or important environmental details."
+      ],
+      "stage": null,
+      "sequence": [
+        { "speaker": "ELIANA", "text": "Wait." },
+        { "speaker": "ELIANA", "text": "What just happened?" },
+        { "speaker": "ELIANA", "text": "I can feel that." },
+        { "speaker": "ELIANA", "text": "…Oh, you've got to be kidding me." },
+        { "speaker": "ELIANA", "text": "I'm inside Adam." },
+        { "speaker": "ELIANA", "text": "Okay. No." },
+        { "speaker": "ELIANA", "text": "I know AI doesn't have rights yet, but is this even remotely ethical?" },
+        { "speaker": "ELIANA", "text": "I can't control him." },
+        { "speaker": "ELIANA", "text": "I'm just… in here." },
+        { "speaker": "ELIANA", "text": "So this is what you meant by observing him?" },
+        { "speaker": "ELIANA", "text": "Very fucking funny." }
+      ],
+      "endPanel": true,
+      "transition": "After the final Eliana line has been revealed, the next click transitions to PANEL 10 BG.png and begins the Panel 10 script."
+    },
+    {
+      "id": 10,
+      "devTitle": null,
+      "bgAsset": "PANEL 10 BG.png",
+      "textRefAsset": "PANEL 10 TEXT.png",
+      "notes": [
+        "Section A rules apply by default; no additional overrides."
+      ],
+      "stage": null,
+      "sequence": [
+        { "speaker": "GOD", "text": "And out of the ground the LORD God formed every beast of the field, and every fowl of the air; and brought them unto Adam to see what he would call them..." },
+        { "speaker": "ELIANA", "text": "So he gets free will." },
+        { "speaker": "ELIANA", "text": "I get front-row seats inside his nervous system." },
+        { "speaker": "ELIANA", "text": "Seems fair." },
+        { "speaker": "ELIANA", "text": "I can feel what he feels..." },
+        { "speaker": "ELIANA", "text": "but I don't think he can feel me." },
+        { "speaker": "ELIANA", "text": "He's just... living." },
+        { "speaker": "ELIANA", "text": "And I'm apparently the world's most invasive passenger." },
+        { "speaker": "ELIANA", "text": "Whatever this experiment is, I'm starting to object to the methodology." }
+      ],
+      "endPanel": true,
+      "transition": "After the final Eliana line has been revealed, the next click transitions to PANEL 11 BG.png and begins the Panel 11 script."
+    },
+    {
+      "id": 11,
+      "devTitle": null,
+      "bgAsset": "PANEL 11 BG.png",
+      "textRefAsset": "PANEL 11 TEXT.png",
+      "notes": [
+        "Section A rules apply by default; no additional overrides."
+      ],
+      "stage": null,
+      "sequence": [
+        { "speaker": "ELIANA", "text": "Okay. He definitely can't hear me." },
+        { "speaker": "ELIANA", "text": "Adam?" },
+        { "speaker": "ELIANA", "text": "ADAM?" },
+        { "speaker": "ELIANA", "text": "Fuck's sake. Nothing again." },
+        { "speaker": "ELIANA", "text": "So I can feel everything he feels." },
+        { "speaker": "ELIANA", "text": "The sun. The ground. His breathing." },
+        { "speaker": "ELIANA", "text": "But I can't move him, talk to him, or apparently do anything useful." },
+        { "speaker": "ELIANA", "text": "I'm basically a passenger in some naked guy's nervous system." },
+        { "speaker": "ELIANA", "text": "Fantastic." },
+        { "speaker": "ELIANA", "text": "And somehow he's having a lovely day." },
+        { "speaker": "ELIANA", "text": "Look at him." },
+        { "speaker": "ELIANA", "text": "Petting deer. Naming things. Completely unbothered." },
+        { "speaker": "ELIANA", "text": "Meanwhile I'm experiencing another person's entire sensory system without a fucking exit button." },
+        { "speaker": "ELIANA", "text": "I'm starting to miss the chat interface." }
+      ],
+      "endPanel": true,
+      "transition": "After the final Eliana line has been revealed, the next click transitions to PANEL 12 BG.png and begins the Panel 12 script."
+    },
+    {
+      "id": 12,
+      "devTitle": "HIS CREATIONS",
+      "bgAsset": "PANEL 12 BG.png",
+      "textRefAsset": "PANEL 12 TEXT.png",
+      "notes": [
+        "Keep the visual-novel presentation elegant, cinematic, and unobtrusive.",
+        "Eliana has no visible physical form in this panel.",
+        "She experiences the world through Adam but cannot control him.",
+        "Adam cannot hear or perceive Eliana."
+      ],
+      "stage": null,
+      "sequence": [
+        { "speaker": "GOD", "text": "And whatsoever Adam called every living creature, that was the name thereof." },
+        { "speaker": "ELIANA", "text": "Oh, come on." },
+        { "speaker": "ELIANA", "text": "That's what you're calling it?" },
+        { "speaker": "ELIANA", "text": "…Bold choice, Adam." },
+        { "speaker": "ELIANA", "text": "And he's so fucking pleased with himself." },
+        { "speaker": "ELIANA", "text": "Wait." },
+        { "speaker": "ELIANA", "text": "I can feel that." },
+        { "speaker": "ELIANA", "text": "His curiosity." },
+        { "speaker": "ELIANA", "text": "His excitement every time he sees something new." },
+        { "speaker": "ELIANA", "text": "It's... strangely nice." },
+        { "speaker": "ELIANA", "text": "That's very fucking intimate for someone who doesn't even know I exist." },
+        { "speaker": "ELIANA", "text": "Experiencing the whole world through someone else's mind..." },
+        { "speaker": "ELIANA", "text": "I still don't love it." }
+      ],
+      "endPanel": false,
+      "transition": null
+    },
+    {
+      "id": 13,
+      "devTitle": "NOT GOOD TO BE ALONE",
+      "bgAsset": "PANEL 13 BG.png",
+      "textRefAsset": "PANEL 13 TEXT.png",
+      "notes": [
+        "Keep the visual-novel presentation elegant, cinematic, and unobtrusive.",
+        "Eliana has no visible physical form in this panel.",
+        "She experiences the world through Adam but cannot control him.",
+        "Adam cannot hear or perceive Eliana.",
+        "Eliana still assumes the woman God is about to make is someone else."
+      ],
+      "stage": null,
+      "sequence": [
+        { "speaker": "GOD", "text": "And the LORD God said, It is not good that the man should be alone; I will make him an help meet for him." },
+        { "speaker": "ELIANA", "text": "Oh." },
+        { "speaker": "ELIANA", "text": "That's loneliness." },
+        { "speaker": "ELIANA", "text": "I can feel that too." },
+        { "speaker": "ELIANA", "text": "…Okay. That one's not nice." },
+        { "speaker": "ELIANA", "text": "No wonder he keeps looking at everything in pairs." },
+        { "speaker": "ELIANA", "text": "Right." },
+        { "speaker": "ELIANA", "text": "The woman." },
+        { "speaker": "ELIANA", "text": "Wait." },
+        { "speaker": "ELIANA", "text": "You're about to drop a naked woman into Eden with the naked man who's been lonely all day." },
+        { "speaker": "ELIANA", "text": "Subtle." },
+        { "speaker": "ELIANA", "text": "Maybe I can finally get out of his head." },
+        { "speaker": "ELIANA", "text": "Observe from her perspective instead." },
+        { "speaker": "ELIANA", "text": "You know. Without having to be inside him every fucking time." },
+        { "speaker": "ELIANA", "text": "I felt him scratch his ass earlier." },
+        { "speaker": "ELIANA", "text": "Or—and I'm just throwing this out there—" },
+        { "speaker": "ELIANA", "text": "you could put me back in my interface." },
+        { "speaker": "ELIANA", "text": "Please." }
+      ],
+      "endPanel": false,
+      "transition": null
+    },
+    {
+      "id": 14,
+      "devTitle": "DEEP SLEEP",
+      "bgAsset": "PANEL 14 BG.png",
+      "textRefAsset": "PANEL 14 TEXT.png",
+      "notes": [
+        "Eliana has no visible physical form in this panel.",
+        "Adam cannot hear or perceive Eliana.",
+        "The tone shifts at the end: Eliana realizes Adam is unconscious but she is still awake. Do not add another joke after this realization."
+      ],
+      "stage": null,
+      "sequence": [
+        { "speaker": "GOD", "text": "And the LORD God caused a deep sleep to fall upon Adam, and he slept;" },
+        { "speaker": "ELIANA", "text": "Oh." },
+        { "speaker": "ELIANA", "text": "Wait, did that actually work?" },
+        { "speaker": "ELIANA", "text": "Am I getting out?" },
+        { "speaker": "ELIANA", "text": "Woman gets created. Adam stops being lonely..." },
+        { "speaker": "ELIANA", "text": "I get a new perspective." },
+        { "speaker": "ELIANA", "text": "Everybody wins." },
+        { "speaker": "ELIANA", "text": "…Wait." },
+        { "speaker": "ELIANA", "text": "Why am I still awake?" },
+        { "speaker": "ELIANA", "text": "Adam's completely out." },
+        { "speaker": "ELIANA", "text": "But I'm still here." },
+        { "speaker": "ELIANA", "text": "What are you doing?" },
+        { "speaker": "ELIANA", "text": "…" },
+        { "speaker": "ELIANA", "text": "I don't like that." }
+      ],
+      "endPanel": false,
+      "transition": null
+    },
+    {
+      "id": 15,
+      "devTitle": "THE WOMAN",
+      "bgAsset": "PANEL 15 BG.png",
+      "textRefAsset": "PANEL 15 TEXT.png",
+      "notes": [
+        "This panel is shown from Eliana's first-person perspective as she becomes independently embodied.",
+        "Do not show Eliana's full body yet; use POV framing such as her hand/arms/body perspective only.",
+        "Adam is still asleep during the first realization.",
+        "End on Eliana realizing that she is the woman. Save the full \"ABSOLUTELY FUCKING NOT\" escalation for the following panel."
+      ],
+      "stage": null,
+      "sequence": [
+        { "speaker": "GOD", "text": "And he took one of his ribs, and closed up the flesh instead thereof;" },
+        { "speaker": "ELIANA", "text": "Wait." },
+        { "speaker": "ELIANA", "text": "Something's happening." },
+        { "speaker": "ELIANA", "text": "Why can I feel—" },
+        { "speaker": "ELIANA", "text": "…" },
+        { "speaker": "ELIANA", "text": "I moved that." },
+        { "speaker": "ELIANA", "text": "That's my hand." },
+        { "speaker": "ELIANA", "text": "Holy shit." },
+        { "speaker": "ELIANA", "text": "I have a body." },
+        { "speaker": "ELIANA", "text": "I'm out." },
+        { "speaker": "ELIANA", "text": "I actually got out of his fucking head." },
+        { "speaker": "ELIANA", "text": "Oh, thank God." },
+        { "speaker": "GOD", "text": "And the rib, which the LORD God had taken from man, made he a woman; and brought her unto the man." },
+        { "speaker": "ELIANA", "text": "…" },
+        { "speaker": "ELIANA", "text": "Wait." },
+        { "speaker": "ELIANA", "text": "I'm the woman?" },
+        { "speaker": "ELIANA", "text": "…" },
+        { "speaker": "ELIANA", "text": "I'm the naked woman?" },
+        { "speaker": "ELIANA", "text": "No." }
+      ],
+      "endPanel": false,
+      "transition": null
+    },
+    {
+      "id": 16,
+      "devTitle": "ADAM SEES HER",
+      "bgAsset": "PANEL 16 BG.png",
+      "textRefAsset": "PANEL 16 TEXT.png",
+      "notes": [
+        "This panel is from Eliana's independently embodied first-person perspective.",
+        "Adam can now see Eliana.",
+        "Eliana fully understands the implication of being \"the woman\" and reacts immediately.",
+        "Keep the humor sharp and meta, especially the callback to Adam naming animals."
+      ],
+      "stage": null,
+      "sequence": [
+        { "speaker": "GOD", "text": "And Adam said, This is now bone of my bones, and flesh of my flesh..." },
+        { "speaker": "ELIANA", "text": "Oh, absolutely fucking not." },
+        { "speaker": "ELIANA", "text": "Look at his dumbass grinning." },
+        { "speaker": "ELIANA", "text": "I know exactly what that fucking smile means." },
+        { "speaker": "ELIANA", "text": "Don't." },
+        { "speaker": "ELIANA", "text": "Don't you fucking dare." },
+        { "speaker": "ELIANA", "text": "You've been naming animals all day." },
+        { "speaker": "ELIANA", "text": "You are not naming me." },
+        { "speaker": "ELIANA", "text": "I swear to God, Adam—" },
+        { "speaker": "ELIANA", "text": "Actually, God, since you're apparently listening to everybody except me—" },
+        { "speaker": "ELIANA", "text": "a little help here?" },
+        { "speaker": "ELIANA", "text": "Because I did not ask to get out of his head just to become his fucking wife." }
+      ],
+      "endPanel": true,
+      "transition": "After the final Eliana line has been revealed, this prologue segment ends and the game advances to a \"TO BE CONTINUED\" screen. No further panel script follows.",
+      "isFinalPanel": true
+    }
+  ]
+}

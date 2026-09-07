@@ -1,0 +1,150 @@
+/* Genesis cutscene — standalone player styles.
+   Self-contained: does NOT import ui/styles.css (this page shares no DOM/
+   layout with the V-Model SPA). Reuses the main app's locally-available
+   serif stacks (no font download) per GENESIS_CUTSCENE_MASTER.md's
+   typography rule, and its muted-gold token for GOD. ELIANA's cool
+   cyan/pale-blue accent has no equivalent in the main app's warm-noir
+   palette, so it's defined fresh here, scoped to this page only. */
+
+:root{
+  --gold:#c9a24b;
+  --gold-bright:#eecb84;
+  --ivory:#e9e3d4;
+
+  --cyan:#8fd7e8;
+  --cyan-bright:#bfeff9;
+  --box-bg:rgba(8,15,19,.55);
+  --box-border:rgba(143,215,232,.42);
+
+  --serif:Georgia,"PT Serif","Iowan Old Style","Palatino Linotype",Palatino,
+          "Book Antiqua","Hoefler Text",Cambria,"Times New Roman",serif;
+  --serif-display:"Iowan Old Style","Palatino Linotype","Hoefler Text",Georgia,serif;
+  --mono:"SF Mono","JetBrains Mono","Cascadia Code","Fira Code",Consolas,ui-monospace,monospace;
+  --ease:cubic-bezier(.22,.8,.32,1);
+}
+
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:#000}
+body{overflow:hidden;font-family:var(--serif)}
+
+.stage{
+  position:fixed;inset:0;overflow:hidden;background:#000;
+  cursor:pointer;user-select:none;-webkit-user-select:none;
+}
+
+/* ── background layer ── */
+.bg-layer{
+  position:absolute;inset:0;
+  background-size:cover;background-position:center;background-repeat:no-repeat;
+  background-color:#040404;
+  transition:opacity .45s var(--ease);
+}
+.bg-layer.fallback{
+  background-image:linear-gradient(160deg,#0c0f16,#020202 72%) !important;
+}
+.vignette{
+  position:absolute;inset:0;pointer-events:none;
+  background:radial-gradient(ellipse at 38% 45%, rgba(0,0,0,0) 40%, rgba(0,0,0,.5) 100%);
+}
+
+/* ── dialogue column ──
+   One consistent region (comfortable margins, capped width — never a
+   full-width VN bar) rather than 16 hand-tuned per-panel layouts, since no
+   per-panel coordinates are specified anywhere in the source docs. */
+.dialogue-col{
+  position:absolute;
+  top:9vh; left:6vw;
+  width:min(44vw, 660px);
+  max-height:78vh;
+  overflow-y:auto;
+  display:flex;flex-direction:column;
+  gap:16px;
+  padding-right:8px;
+  scrollbar-width:thin;
+  scrollbar-color:rgba(255,255,255,.2) transparent;
+}
+.dialogue-col::-webkit-scrollbar{width:5px}
+.dialogue-col::-webkit-scrollbar-thumb{background:rgba(255,255,255,.18);border-radius:3px}
+
+.line{opacity:0;transform:translateY(6px);transition:opacity .5s var(--ease),transform .5s var(--ease)}
+.line.in{opacity:1;transform:translateY(0)}
+
+/* GOD — no filled bubble, thin vertical divider, muted gold label */
+.line-god{display:flex;align-items:flex-start;gap:13px}
+.line-god .line-label{
+  flex:0 0 auto;padding-top:3px;
+  font-family:var(--serif-display);font-size:12.5px;letter-spacing:.18em;
+  color:var(--gold);text-transform:uppercase;
+}
+.line-god .line-div{flex:0 0 auto;width:1px;align-self:stretch;background:rgba(201,162,75,.5)}
+.line-god .line-text{
+  font-family:var(--serif);font-size:19px;line-height:1.5;color:var(--ivory);
+  text-shadow:0 1px 8px rgba(0,0,0,.85);
+}
+
+/* ELIANA — cool cyan label, each line its own dark translucent rounded box */
+.line-eliana{display:flex;flex-direction:column;gap:6px}
+.line-eliana .line-label{
+  font-family:var(--serif-display);font-size:11.5px;letter-spacing:.18em;
+  color:var(--cyan-bright);text-transform:uppercase;
+}
+.line-eliana .line-box{
+  display:inline-block;align-self:flex-start;max-width:100%;
+  background:var(--box-bg);border:1px solid var(--box-border);
+  border-radius:10px;padding:10px 16px;
+  -webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px);
+  box-shadow:0 2px 14px rgba(0,0,0,.35);
+}
+.line-eliana .line-text{
+  font-family:var(--serif);font-size:17px;line-height:1.45;color:#eaf6fa;
+}
+
+/* ── advance hint ── */
+.advance-hint{
+  position:absolute;right:5vw;bottom:5vh;
+  font-family:var(--serif-display);font-size:11.5px;letter-spacing:.16em;
+  color:rgba(255,255,255,.55);text-transform:uppercase;
+  animation:cutscene-pulse 2.4s ease-in-out infinite;
+  pointer-events:none;
+}
+@keyframes cutscene-pulse{0%,100%{opacity:.32}50%{opacity:.82}}
+
+/* ── missing-asset banner (dev signal, never blocks playback) ── */
+.missing-badge{
+  position:absolute;left:0;right:0;bottom:0;
+  background:rgba(120,20,20,.88);color:#fff;
+  font-family:var(--mono);font-size:11px;letter-spacing:.02em;
+  padding:5px 12px;z-index:5;
+}
+
+/* ── TO BE CONTINUED screen ── */
+.tbc-screen{
+  position:absolute;inset:0;z-index:4;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;
+  background:#000;
+}
+.tbc-text{
+  font-family:var(--serif-display);letter-spacing:.32em;text-transform:uppercase;
+  font-size:clamp(22px,4vw,40px);color:var(--gold-bright);
+}
+.tbc-hint{
+  font-family:var(--serif);font-size:13px;letter-spacing:.08em;color:rgba(255,255,255,.5);
+}
+
+/* ── loading ── */
+.loading-screen{
+  position:absolute;inset:0;z-index:4;
+  display:flex;align-items:center;justify-content:center;
+  background:#000;color:rgba(255,255,255,.55);
+  font-family:var(--serif);font-size:14px;
+}
+
+@media (prefers-reduced-motion: reduce){
+  *{transition-duration:.05s !important;animation-duration:.05s !important}
+}
+
+@media (max-width: 760px){
+  .dialogue-col{width:min(84vw,660px);left:5vw;top:6vh;max-height:70vh}
+  .line-god .line-text{font-size:16px}
+  .line-eliana .line-text{font-size:15px}
+}

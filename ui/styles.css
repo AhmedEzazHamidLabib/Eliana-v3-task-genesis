@@ -151,6 +151,19 @@ button,textarea,input{font-family:inherit;color:inherit}
 @keyframes spin-slow{to{transform:rotate(360deg)}}
 .brand-sub{margin-top:8px;font-size:9.5px;letter-spacing:.36em;color:var(--text-faint);text-transform:uppercase}
 
+/* onboarding entry point — sits in the gap between the brand block and the
+   side-nav; plain <a> so it works as a normal navigation (no JS wiring). */
+.onboarding-link{
+  position:absolute;left:32px;top:96px;z-index:3;
+  display:inline-flex;align-items:center;gap:6px;
+  font-family:var(--serif);font-size:11px;letter-spacing:.05em;
+  color:var(--text-dim);text-decoration:none;
+  text-shadow:0 1px 8px rgba(0,0,0,.7);
+  transition:color .2s;
+}
+.onboarding-link:hover{color:var(--gold-bright)}
+.onboarding-ico{color:var(--gold-dim);font-size:11px}
+
 .side-nav{position:absolute;left:24px;top:110px;z-index:3;display:flex;flex-direction:column;gap:2px}
 .sn-btn{
   display:flex;align-items:center;gap:13px;
@@ -547,6 +560,7 @@ pre.code{
   #app{grid-template-columns:1fr;grid-template-rows:minmax(200px,30vh) 1fr}
   .col-left{border-bottom:1px solid var(--line-soft)}
   .side-nav{top:auto;bottom:16px;flex-direction:row;flex-wrap:wrap;left:22px}
+  .onboarding-link{top:10px;left:auto;right:14px}
   .sn-btn{padding:5px 9px;font-size:12px;border-left:none}
   .chat-card{margin:2px 12px 10px}
   .col-right{
