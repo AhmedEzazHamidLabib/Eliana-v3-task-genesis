@@ -27,6 +27,15 @@
 html,body{height:100%;background:#000}
 body{overflow:hidden;font-family:var(--serif)}
 
+/* Bulletproof [hidden] support. Several elements below (.loading-screen,
+   .tbc-screen) declare `display:flex` in their own class rule so they can
+   be centered layouts; an author-stylesheet rule beats the browser's
+   built-in `[hidden]{display:none}` UA-stylesheet rule at equal
+   specificity, so without this override, toggling the `hidden`
+   attribute/property from cutscene.js has NO visual effect and the
+   element stays permanently rendered on top of everything. */
+[hidden]{display:none !important}
+
 .stage{
   position:fixed;inset:0;overflow:hidden;background:#000;
   cursor:pointer;user-select:none;-webkit-user-select:none;

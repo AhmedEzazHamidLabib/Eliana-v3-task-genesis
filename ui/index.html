@@ -28,11 +28,6 @@
         <div class="brand-sub">V&#8209;MODEL COMPANION</div>
       </header>
 
-      <a class="onboarding-link" id="onboarding-entry" href="/ui/genesis_cutscene/cutscene.html"
-         title="Play the Genesis prologue">
-        <span class="onboarding-ico">&#10022;</span> Get to know Eliana
-      </a>
-
       <nav class="side-nav" id="side-nav">
         <button class="sn-btn active" data-nav="live"><span class="sn-ico">❝</span>Conversation</button>
         <button class="sn-btn" data-nav="STATE"><span class="sn-ico">◷</span>State</button>
@@ -41,6 +36,15 @@
         <button class="sn-btn" data-nav="EVALUATOR"><span class="sn-ico">⚖</span>Evaluator</button>
         <button class="sn-btn" data-nav="PROMPT"><span class="sn-ico">✎</span>Prompt</button>
         <button class="sn-btn" data-nav="RUNTIME"><span class="sn-ico">⧗</span>Runtime</button>
+        <!-- plain <a>, deliberately NOT .sn-btn — app.js's generic .sn-btn
+             click handler is inspector-navigation logic (setSideNav/
+             openInspector) that assumes a data-nav inspector tab; this is a
+             real page navigation instead, so it gets its own class with
+             matching visual treatment (see .onboarding-link in styles.css). -->
+        <a class="onboarding-link" id="onboarding-entry"
+           href="/ui/genesis_cutscene/cutscene.html" title="Play the Genesis prologue">
+          <span class="sn-ico">&#10022;</span>Get to know Eliana
+        </a>
       </nav>
 
       <div class="avatar-status">
