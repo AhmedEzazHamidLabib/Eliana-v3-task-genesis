@@ -4,7 +4,7 @@
 >
 > Source condensed from the 417k-character CLAUDE.md snapshot dated 2026-09-05; re-trimmed 2026-09-05 after voice was frozen and Genesis started.
 >
-> **Branch map (2026-09-05, commit `798171e`):** `main` = stable integration branch, frozen at the tested voice state, do not develop on it directly. `voice-working` / `voice-backup` = permanent snapshots of that same tested commit — do not modify either without explicit instruction. `genesis` = the active development branch; all new commits go here unless told otherwise. See §25 for the full policy and the exact commands. Do not push any branch unless explicitly asked.
+> **Branch map (2026-09-05, commit `798171e`):** `main` = stable integration branch, frozen at the tested voice state, do not develop on it directly. `voice-working` / `voice-backup` = permanent snapshots of that same tested commit — do not modify either without explicit instruction. `genesis` = the active development branch; all new commits go here unless told otherwise. See §25 for the full policy and the exact commands. Do not push any branch unless explicitly asked. **See §25 for a 2026-09-07 exception:** the Genesis cutscene checkpoint was committed directly to `main` per explicit user instruction and mirrored to `genesis` — `main` is no longer sitting untouched at `798171e`; both branches are currently identical at `a82ab70`.
 
 ---
 
@@ -33,6 +33,12 @@ Checkpoint 2B.8 landed, then a live real-hardware pass confirmed, end-to-end, wi
 Voice is **frozen** — do not touch provider plumbing, CLM, endpointing, mic-session, or process architecture unless the user explicitly asks. Active development is now on the `genesis` branch (§25). See `VOICE_RUNBOOK.md` for the exact start/stop procedure (it matters — see the process-lifecycle lesson in §23).
 
 Do **not** redesign Hume PCM, EVI turn detection, audio chunking, or CLM streaming without new evidence.
+
+### Genesis cutscene: checkpoint complete (2026-09-07)
+
+The "Get to know Eliana" onboarding entry point + 16-panel scripted cutscene player is built, debugged, and verified working in real (headed) Chrome and Edge. See §18 for the full writeup (what it is, where it lives, data flow) and §23 for a durable lesson from the debugging (headless-vs-headed scrollbar-width layout bug).
+
+**The Q&A "game" that follows the cutscene — the actual get-to-know-you mechanic — is NOT built.** This checkpoint was presentation/player only, per its brief. Do not assume it exists; do not build it without being asked (§26).
 
 ### Current non-regression set
 
@@ -747,6 +753,23 @@ Do not change backend cognition/affect contracts just to rig the face.
 
 Track A whole-figure animation is done. Track B facial rigging is deferred until requested.
 
+### Genesis cutscene (onboarding entry point + player)
+
+Checkpoint complete (2026-09-07), verified in real headed Chrome and Edge — see §1 for status and §23 for a debugging lesson worth reading before touching this again.
+
+**What it is:** a "Get to know Eliana" entry point — a plain `<a>` link in the left `side-nav`, positioned as its own item below Runtime — that plays a 16-panel scripted GOD/ELIANA dialogue cutscene, click/keypress-to-advance, one full-screen background per panel. It is a **full takeover**: a completely standalone page (`cutscene.html`), not an overlay on the V-Model SPA. It ends on a "TO BE CONTINUED" screen; clicking through navigates to `/`, a plain page reload that restores the original conversation UI exactly, since nothing in `ui/app.js`'s live state was ever touched. **This return-to-`/` mechanism is the permanent exit contract** — the future Q&A game (not built; see §1) will end and return via the same navigation.
+
+The entry link is deliberately `.onboarding-link`, not `.sn-btn` — `ui/app.js`'s generic `.sn-btn` click handler is inspector-navigation logic (`setSideNav`/`openInspector`) that doesn't apply to a real page navigation.
+
+**Where it lives — `ui/genesis_cutscene/`:**
+- `GENESIS_CUTSCENE_MASTER.md` — source-of-truth script: exact [GOD]/[ELIANA] dialogue for all 16 panels, panel metadata, reveal/transition rules. Authoritative if it and the JSON below ever disagree.
+- `genesis_cutscene_data.json` — generated, machine-readable mirror of the master doc; this is what `cutscene.js` actually fetches at runtime. Regenerate it from the master doc if that doc changes — don't hand-edit the JSON or fork a second copy of the dialogue.
+- `cutscene.html` / `cutscene.css` / `cutscene.js` — the standalone player: panel state machine, GOD/ELIANA styling, missing-asset fallback (warns to console, doesn't block playback).
+- `bg/` — 16 rendered background PNGs (`PANEL <N> BG.png`), one per panel. The **only** images ever rendered to the player.
+- `reference/` — 16 design-reference PNGs (`PANEL <N> TEXT.png`), typography/color/box-treatment/placement guides only. **Never rendered at runtime** — confirmed their dialogue text does not match the actual script (expected; they're style references, not a text source) — never treat them as one.
+
+**Independence:** no shared WS/mic/voice-ownership state with `ui/app.js`; no cognition; no LLM calls; no writes to `eliana_memory.py`'s user/relationship/self models. Zero backend route changes — `eliana_ui.py`'s existing `Mount("/ui", StaticFiles(...))` already serves the new subdirectory.
+
 ---
 
 ## 19. Permission / safety model
@@ -949,6 +972,7 @@ These are durable lessons, not history for history's sake.
 - Never “fix” a working Hume sample rate merely because a theoretical mismatch looks suspicious; real 48 kHz linear16 mono input has transcribed successfully.
 - Keep diagnostic proof points at subsystem boundaries before redesigning architecture.
 - On Windows, `.venv` built with the third-party `virtualenv` package runs every launch as TWO processes: `.venv\Scripts\python.exe` is a redirector stub (confirmed by hash-diffing it against the base interpreter) that spawns the real interpreter as a child and idles waiting on it. `Stop-Process`/Task Manager on a single PID does not cascade to the child — killing only one half can leave the other running as a detached, invisible server still holding ports and still writing `eliana_memory/*.jsonl` (this caused a live incident that looked exactly like a Hume regression but was a dead backend + stale ngrok forward). Always stop via a full process-tree kill (`taskkill /PID <pid> /T /F` on the stub) — see `VOICE_RUNBOOK.md`.
+- Headless Chromium can render scrollbars as zero-width overlays by default — even with custom `::-webkit-scrollbar` CSS present — while real Chrome/Edge on Windows render classic (space-reserving) scrollbars once content overflows. A headless layout-width measurement can report a scrollable container's width as rock-constant across an entire session while it genuinely steps down (by the scrollbar's width) in a real browser the instant a scrollbar appears, silently reflowing already-rendered text near a wrap boundary. Caught on the Genesis cutscene (§18): `dialogueCol.clientWidth` was constant across a 204-click/16-panel headless pass, but measurably stepped 660→650 in headed Chrome at the exact click a panel's content first overflowed — that 10px was enough to move a word across a line-wrap point on an already-rendered GOD line. Fixed by reserving the scrollbar gutter unconditionally (`overflow-y:scroll` + `scrollbar-gutter:stable`) instead of `overflow-y:auto`. General lesson: for layout-width bugs specifically, a clean headless result does not prove a real-browser bug doesn't exist — headed-browser testing on the actual target OS/browser is sometimes necessary, not just nice-to-have.
 
 ---
 
@@ -1021,6 +1045,12 @@ Rules:
 
 Do not recreate old feature branches from before the freeze (`avatar-animation`, `voicefix`, `session-integrity`, `integrated-eliana`, `evaluator-upgrade`). Historical avatar rollback tags remain (`avatar-baseline-v0` through `avatar-cp4`); do not continue facial-rig/avatar Track B unless explicitly asked.
 
+### 2026-09-07 exception: Genesis cutscene checkpoint
+
+The Genesis cutscene checkpoint (entry point + 16-panel player, §18) was committed directly to `main` per explicit user instruction for that session — not developed on `genesis` first — then mirrored to `genesis` (`git push origin main:genesis`, then `git branch -f genesis main` locally) so both branches carry it. As of that checkpoint, `main` and `genesis` are **identical at commit `a82ab70`**; `main` is no longer sitting untouched at the `798171e` voice-freeze commit described above.
+
+This was a one-off, explicitly-requested exception, not a policy change. The standing policy above (develop on `genesis`; keep `main`/`voice-working`/`voice-backup` untouched unless told otherwise) still applies to future work unless the user again says otherwise — confirm current branch state with `git status`/`git log` rather than trusting this note to stay current.
+
 ---
 
 ## 26. What not to do
@@ -1053,7 +1083,8 @@ Do **not**:
 - accept a synthetic test as stronger than contradictory real-hardware behavior;
 - push code unless explicitly asked;
 - commit to `main`, `voice-working`, or `voice-backup` unless explicitly asked (§25) — develop on `genesis`;
-- stop the `--ui` backend by killing a single PID on Windows — always kill the full process tree (§23, `VOICE_RUNBOOK.md`).
+- stop the `--ui` backend by killing a single PID on Windows — always kill the full process tree (§23, `VOICE_RUNBOOK.md`);
+- assume the Genesis cutscene's Q&A "game" (the get-to-know-you mechanic that follows it) exists — it does not; the cutscene (§18) is presentation/player only, and the game is a separate, not-yet-built checkpoint. Don't build, stub, or scaffold it without being asked.
 
 ---
 
