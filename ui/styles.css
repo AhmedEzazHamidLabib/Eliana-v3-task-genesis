@@ -582,11 +582,24 @@ pre.code{
    the floating state card. All backend routing / streaming / panel rendering
    is unchanged — this is presentation only.
 
-   Layer order (back → front): #genesis(bg → fx → adam → eliana → hud) then,
-   floating above it, the state card and the dialogue box.
+   Layer order (back → front): #genesis( g-scene → g-atmos → g-hud )
+   then, floating above it, the state card and the dialogue box.
 
-   NO emotion→pose mapping here. beat1_adam / beat1_eliana are fixed assets
-   for this beat; idle motion is ambient only, two out-of-phase cycles.
+   SINGLE HERO IMAGE (2026-09-08, revised): beat1_scene.png is ONE flattened
+   photograph — both figures + the environment, composited by the generator,
+   consistently lit and shadowed, no seam. It is rendered through the SAME
+   AvatarViewport / ImagePortraitRenderer the normal chat portrait uses
+   (ui/avatar.js), so the idle "breathing" — a subtle whole-image scale +
+   drift — is literally the eliana_base.png treatment pointed at this asset.
+   No separate per-character animation, no colour-grade / contact-shadow /
+   layer-reconciliation pass (a pre-composited photo needs none).
+
+   .g-atmos stays: a vignette (+ optional grain / warm cast) ABOVE the image —
+   exactly what .stage-vignette does over eliana_base.png in the normal stage:
+   frames the shot and lets the HUD + dialogue box read cleanly over it.
+
+   NO emotion→pose / affect→asset mapping. beat1_scene.png is the fixed image
+   for this beat; a future beat2_scene.png swaps in via the beat config alone.
    ═══════════════════════════════════════════════════════════════════════ */
 :root{ --eden-green:#9cb87e; --eden-moss:#7d8f52; --eden-honey:#e6c98a; --eden-ghost:rgba(156,184,126,.12);
        --g-gold:#d8b478; --g-gold-bright:#f2dcab; --g-ink:rgba(9,11,7,.86); }
@@ -594,77 +607,61 @@ pre.code{
 #genesis{ display:none }
 #app[data-eden="1"] #genesis{
   display:block;position:fixed;inset:0;z-index:1;overflow:hidden;
-  background:#070905;   /* base under the (now-opaque) bg image */
+  background:#070905;   /* base under the (opaque) hero image */
 }
 
-/* ── background environment ── */
-.g-bg{
-  position:absolute;inset:-2.5%;   /* bleed so the slow Ken-Burns never shows an edge */
-  background:url("/ui/genesis_game_assets/backgrounds/bg_riverbank.png") center/cover no-repeat;
-  will-change:transform;
-  animation:g-kenburns 46s ease-in-out infinite alternate;
-  transform:translate3d(var(--g-par-bx,0px),var(--g-par-by,0px),0) scale(1.02);
+/* ── the hero image ── an AvatarViewport (image-portrait renderer) mounts a
+   `.avatar-portrait > .ap-figure` in here; ImagePortraitRenderer transforms
+   .ap-figure as a whole (breath-linked scale + tiny drift) and never touches
+   the pixels — the same motion the normal chat portrait gets. */
+#app[data-eden="1"] #g-scene{ position:absolute;inset:0;z-index:0 }
+#genesis .avatar-portrait{ position:absolute;inset:0;overflow:hidden }
+#genesis .ap-figure{
+  inset:-4% -5%;                       /* bleed absorbs the breath scale/drift so no edge shows */
+  background-position:50% 46%;         /* faces sit a touch above centre; foreground crops first */
+  background-size:cover;
+  transform-origin:50% 82%;            /* scale/breathe from near the ground plane — a slow push, not a centre-zoom */
+  /* basic exposure for THIS single image (it grades a touch dark/flat on its
+     own) — not a multi-layer reconciliation pass, just a print correction. */
+  filter:brightness(1.04) saturate(1.04) contrast(1.01);
 }
-/* ── environment liveness: warm godray drift + faint waterfall haze + vignette ── */
-.g-fx{ position:absolute;inset:0;pointer-events:none;
-  background:radial-gradient(120% 90% at 50% 120%, transparent 55%, rgba(0,0,0,.42) 100%),
-             linear-gradient(180deg, rgba(0,0,0,.22), transparent 22%, transparent 72%, rgba(0,0,0,.30)); }
-.g-godray{
-  position:absolute;inset:-20%;
-  background:radial-gradient(closest-side at 82% 8%, rgba(255,224,168,.26), rgba(255,224,168,.06) 45%, transparent 70%);
-  mix-blend-mode:screen;will-change:transform,opacity;
-  animation:g-godray 29s ease-in-out infinite alternate;
+/* .ap-rim / .ap-shade are KEPT (2026-09-08 A/B): even at idle they add a warm
+   key-light pool + shadow-side depth that noticeably lift the scene, and their
+   opacity/filter breathe with the pose — part of the "alive" read, not just
+   face lighting. .ap-cool is inert here (idle only; it lights on THINKING,
+   which the scene never enters) — left in place, does nothing. No retune:
+   the rim's upper-left pool happens to sit over the lit foliage/Adam. */
+
+/* ── .g-atmos ── the ONE overlay above the hero image (below the HUD at
+   z-index:4). Same job as .stage-vignette over eliana_base.png: frame the
+   shot, sink the edges, let HUD + dialogue box read over it.
+     background        — layered vignette (radial + top/bottom + sides)
+     ::before          — warm golden-hour cast (soft-light). OFF by default
+                         (2026-09-08 A/B: beat1_scene.png is already golden-hour;
+                         the cast just added a faint haze). Un-comment `content`
+                         below to restore it.
+     ::after           — fine film grain, overlay-blended
+   Static (no animation). */
+#app[data-eden="1"] .g-atmos{
+  position:absolute;inset:0;pointer-events:none;z-index:3;
+  background:
+    radial-gradient(135% 95% at 50% 40%, transparent 55%, rgba(5,8,4,.18) 86%, rgba(4,6,3,.40) 100%),
+    linear-gradient(180deg, rgba(4,6,3,.34) 0%, transparent 12%, transparent 66%, rgba(4,6,3,.44) 100%),
+    linear-gradient(90deg, rgba(4,6,3,.22) 0%, transparent 12%, transparent 88%, rgba(4,6,3,.26) 100%);
 }
-.g-haze{
-  position:absolute;left:38%;top:24%;width:26%;height:44%;
-  background:radial-gradient(closest-side, rgba(226,232,222,.16), transparent 72%);
-  filter:blur(24px);will-change:transform,opacity;
-  animation:g-haze 23s ease-in-out infinite alternate;
+#app[data-eden="1"] .g-atmos::before{
+  content:none;   /* ← "" to enable the warm cast */
+  position:absolute;inset:0;mix-blend-mode:soft-light;
+  background:radial-gradient(95% 80% at 62% 24%,
+     rgba(255,216,156,.30), rgba(255,184,122,.10) 46%, transparent 80%);
 }
-
-/* ── character layers — two INDEPENDENT elements. Position via left/right,
-      size via the img height (viewport-relative → responsive), ambient
-      motion via two nested cycles at different periods so they never sync. ── */
-.g-char{ position:absolute;bottom:0;pointer-events:none;will-change:transform }
-.g-char .g-fig{ display:block;will-change:transform }
-.g-char img{ display:block;width:auto;filter:drop-shadow(0 18px 40px rgba(0,0,0,.5)) }
-
-.g-adam{ left:clamp(-7%, -1vw, 2%);   animation:g-drift-a 17s ease-in-out infinite alternate }
-.g-adam .g-fig{ animation:g-breath-a 5.5s ease-in-out infinite alternate }
-.g-adam img{ height:clamp(360px, 76vh, 98vh) }
-
-/* Eliana pulled in from the far edge so her FACE (the wary expression that
-   makes the scene read) clears the top-right state card. The wide centre gap
-   where the dialogue box sits is preserved; the figures may sit slightly
-   behind the translucent dialogue box — that's intentional VN depth. */
-.g-eliana{ right:clamp(6%, 10vw, 15%);   animation:g-drift-b 13s ease-in-out infinite alternate;
-           animation-delay:-4s }
-.g-eliana .g-fig{ animation:g-breath-b 6.7s ease-in-out infinite alternate; animation-delay:-2.2s }
-.g-eliana img{ height:clamp(380px, 82vh, 100vh) }
-
-@media (min-width:1600px){
-  .g-adam{ left:clamp(-5%, 0vw, 4%) }
-  .g-eliana{ right:clamp(6%, 8vw, 13%) }
+#app[data-eden="1"] .g-atmos::after{
+  content:"";position:absolute;inset:-50%;opacity:.055;mix-blend-mode:overlay;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
-/* when the state card is collapsed, Eliana can breathe back toward the edge */
-#app[data-eden="1"][data-eden-panels="hidden"] .g-eliana{ right:clamp(-4%, 1vw, 4%) }
-
-@keyframes g-kenburns{ from{ transform:translate3d(var(--g-par-bx,0px),var(--g-par-by,0px),0) scale(1.015) }
-                        to { transform:translate3d(calc(var(--g-par-bx,0px) - 6px), calc(var(--g-par-by,0px) + 4px), 0) scale(1.055) } }
-@keyframes g-godray{ 0%{ opacity:.72; transform:translate3d(0,0,0) }
-                     100%{ opacity:1; transform:translate3d(-1.6%, 1%, 0) } }
-@keyframes g-haze{ 0%{ opacity:.5; transform:translate3d(0,0,0) scale(1) }
-                   100%{ opacity:.9; transform:translate3d(3%, -2%, 0) scale(1.08) } }
-/* drift = slow positional/rotational sway (long period) */
-@keyframes g-drift-a{ from{ transform:translate3d(calc(var(--g-par-x,0px)), 0, 0) rotate(-0.18deg) }
-                       to { transform:translate3d(calc(var(--g-par-x,0px) + 0.35%), 0, 0) rotate(0.24deg) } }
-@keyframes g-drift-b{ from{ transform:translate3d(calc(var(--g-par-x,0px)), 0, 0) rotate(0.16deg) }
-                       to { transform:translate3d(calc(var(--g-par-x,0px) - 0.3%), 0, 0) rotate(-0.22deg) } }
-/* breath = tiny vertical rise + micro scale (short period) */
-@keyframes g-breath-a{ from{ transform:translate3d(0,0.5%,0) scale(0.9975) }
-                        to { transform:translate3d(0,-0.7%,0) scale(1.0028) } }
-@keyframes g-breath-b{ from{ transform:translate3d(0,0.45%,0) scale(0.9978) }
-                        to { transform:translate3d(0,-0.6%,0) scale(1.0024) } }
+@media (prefers-reduced-motion: reduce){
+  #app[data-eden="1"] .g-atmos::after{ display:none }   /* grain can shimmer on some GPUs during repaint */
+}
 
 /* ── Genesis HUD — header (top-left). Static flavor text, no systems. ── */
 .g-hud{ position:absolute;inset:0;pointer-events:none;z-index:4 }
@@ -707,25 +704,38 @@ pre.code{
 #app[data-eden="1"] .bottom-strip{ display:none }
 
 /* ── dialogue box = the existing .chat-card, floated into the empty centre ── */
+/* the dialogue box — softened so it reads as part of the frame, not a hard
+   panel dropped on top: faint (not solid) border, deeper blur, a warm outer
+   glow tying it to the golden light, more rounding, and a subtle top-lit
+   gradient in the fill. */
 #app[data-eden="1"] .chat-card{
   position:fixed;left:calc(50% - 3vw);transform:translateX(-50%);
   bottom:clamp(20px,4.5vh,54px);
   width:min(580px,40vw);min-width:330px;max-height:min(58vh,540px);
   z-index:20;
-  background:var(--g-ink);backdrop-filter:blur(7px);
-  border:1px solid rgba(216,180,120,.34);border-radius:16px;
-  box-shadow:0 24px 70px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.04);
+  background:
+    radial-gradient(130% 150% at 50% 0%, rgba(28,23,14,.42), transparent 68%),
+    var(--g-ink);
+  backdrop-filter:blur(13px) saturate(1.15);
+  border:1px solid rgba(216,180,120,.14);
+  border-radius:22px;
+  box-shadow:
+    0 36px 96px -24px rgba(0,0,0,.72),
+    0 0 64px -14px rgba(232,184,120,.11),
+    inset 0 1px 0 rgba(255,255,255,.05);
   padding:0 0 12px;
 }
 @media (max-width:1200px){ #app[data-eden="1"] .chat-card{ width:min(660px,74vw) } }
-/* the gold ELIANA nameplate + rule flourish */
+/* the gold ELIANA nameplate — rule flourish fades out to the right instead of
+   a hard full-width divider */
 #app[data-eden="1"] .chat-card::before{
   content:"ELIANA";display:block;
-  margin:0 20px;padding:14px 0 10px;
+  margin:0 20px;padding:15px 0 10px;
   font-family:var(--serif-display);letter-spacing:.34em;font-size:13px;
   color:var(--g-gold-bright);
-  border-bottom:1px solid rgba(216,180,120,.34);
-  background:linear-gradient(90deg, rgba(216,180,120,.10), transparent 60%);
+  border-bottom:1px solid transparent;
+  border-image:linear-gradient(90deg, rgba(216,180,120,.40), rgba(216,180,120,.05) 70%, transparent) 1;
+  background:linear-gradient(90deg, rgba(216,180,120,.08), transparent 60%);
 }
 #app[data-eden="1"] .transcript{ padding:12px 20px 4px;background:transparent }
 #app[data-eden="1"] .composer{ padding:6px 16px 0 }
@@ -810,7 +820,7 @@ pre.code{
 .msg-meta .mode.EDEN{ color:var(--g-gold) }
 .msg-meta .as-adam,.msg-meta .in-eden{ color:var(--g-gold);font-style:italic;opacity:.85 }
 
-@media (prefers-reduced-motion: reduce){
-  .g-bg,.g-godray,.g-haze,.g-char,.g-char .g-fig{ animation:none !important }
-  .g-bg{ transform:scale(1.02) }
-}
+/* Scene idle motion under reduced-motion is handled by ImagePortraitRenderer
+   itself (AvatarViewport.setReducedMotion(_reduceMotion) in app.js damps the
+   breath/drift to a near-freeze); the grain is killed above at .g-atmos::after.
+   The global rule at the top of this file covers everything else. */

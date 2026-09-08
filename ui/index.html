@@ -17,14 +17,14 @@
   <!-- ═══════════════  GENESIS SCENE  (cinematic overlay — only rendered
        when #app[data-eden="1"]; the normal V-Model columns still exist
        underneath and are reused, restyled/repositioned, by the CSS).
-       Layer order (back → front): bg → fx → adam → eliana → HUD → dialogue.
-       Character layers are TWO independent elements — position/scale via
-       CSS vars, idle motion via two out-of-phase keyframe sets. ═══════ -->
+       Layer order (back → front): g-scene → g-atmos → HUD → dialogue.
+       #g-scene hosts ONE flattened hero image (beat1_scene.png) rendered by
+       an AvatarViewport / ImagePortraitRenderer (ui/avatar.js) — the same
+       subtle whole-image "breathing" the normal chat portrait gets, pointed
+       at this asset. .g-atmos is the vignette/atmosphere overlay above it. -->
   <div id="genesis" aria-hidden="true">
-    <div class="g-bg"   id="g-bg"></div>
-    <div class="g-fx"   id="g-fx"><span class="g-godray"></span><span class="g-haze"></span></div>
-    <div class="g-char g-adam"   id="g-adam"><span class="g-fig"><img alt="" id="g-adam-img" /></span></div>
-    <div class="g-char g-eliana" id="g-eliana"><span class="g-fig"><img alt="" id="g-eliana-img" /></span></div>
+    <div class="g-scene" id="g-scene"></div>
+    <div class="g-atmos" id="g-atmos" aria-hidden="true"></div>
 
     <div class="g-hud" id="g-hud">
       <div class="g-hud-head">

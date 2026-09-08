@@ -18,15 +18,14 @@
   },
 
   "genesis_scene": {
-    "_note": "The persistent post-Panel-16 gameplay scene: a cinematic visual-novel composition rendered by ui/app.js + ui/styles.css (the #genesis overlay), NOT by ImagePortraitRenderer. Three INDEPENDENT layers (background + two character PNGs), never flattened. Story/relationship BEAT selects the composition + character assets (beat1 only so far; beat2_adam.png etc. follow the same naming). Moment-to-moment emotion → character performance is a SEPARATE future system and is NOT wired here. Idle motion is ambient only (two out-of-phase breath/drift cycles + slow env drift), no emotion→pose mapping.",
+    "_note": "The persistent post-Panel-16 gameplay scene. 2026-09-08 REVISED: it is ONE flattened hero image per beat (both figures + environment, composited by the generator — one light, real shadows, no seam), rendered through the SAME AvatarViewport / ImagePortraitRenderer the normal chat portrait uses (mounted in #g-scene by ui/app.js). The idle 'breathing' is literally the eliana_base.png treatment — a subtle whole-image scale + drift — pointed at this asset; .ap-rim / .ap-shade key-light overlays are KEPT (2026-09-08 A/B: they add warmth/depth and pulse with the breath). NO separate per-character animation, NO colour-grade / contact-shadow / layer-reconciliation pass (a pre-composited photo needs none). Story/relationship BEAT selects the image (beat2_scene.png swaps in via the beat config alone). Moment-to-moment emotion → performance is a SEPARATE future system, NOT wired. The prior 3-layer approach (bg_riverbank.png + beat1_adam.png + beat1_eliana.png as separate layers) is superseded; those files are kept for reference only.",
     "asset_base": "/ui/genesis_game_assets",
-    "layers": ["background", "environment-fx", "adam", "eliana", "hud", "dialogue"],
+    "layers": ["hero-image (#g-scene)", "atmosphere overlay (.g-atmos)", "hud", "dialogue"],
     "beats": {
       "beat1": {
         "story_state": "post-creation / guarded",
-        "background": { "file": "backgrounds/bg_riverbank.png", "natural_size": [1671, 941], "note": "clean 16:9 riverbank, waterfall/pool/foliage/deer, no characters/text/UI; flattened to opaque RGB (source PNG had a broken ~87%-opacity alpha channel)." },
-        "adam":   { "file": "characters/beat1_adam.png",   "natural_size": [1295, 1214], "alpha": "genuine (37% transparent, black under alpha 0)", "anchor": "bottom-left",  "note": "seated on a rock, leaning on knee, looking right toward Eliana, curious/innocently pleased." },
-        "eliana": { "file": "characters/beat1_eliana.png", "natural_size": [1093, 1439], "alpha": "genuine (28% transparent)",                     "anchor": "bottom-right", "note": "seated hugging knees, curled guardedly, looking left toward Adam, wary/irritated — the Panel-16 state ('did not ask to get out of his head just to become his fucking wife'). The wide gap between the figures is intentional and must not be narrowed to fill the frame." }
+        "scene": { "file": "characters/beat1_scene.png", "natural_size": [1670, 941], "mode": "opaque RGB", "note": "single composited photo — Adam seated on a rock at the left looking right toward Eliana (curious/pleased); Eliana curled hugging her knees at the right looking left toward him (wary/irritated — the Panel-16 state); waterfall / pool / deer / mountains behind; wide centre gap where the dialogue box sits. Consistently lit golden-hour, real cast shadows." },
+        "_superseded_layers": { "note": "kept for reference, NOT rendered: backgrounds/bg_riverbank.png, characters/beat1_adam.png, characters/beat1_eliana.png (the old 3-independent-layer approach)." }
       }
     },
     "reference_only": { "file": "reference/hud_reference.png", "note": "DESIGN REFERENCE — never rendered at runtime. Target visual language for the top-left GENESIS/DAY/PLACE header and the floating top-right state card (expanded + collapsed)." }

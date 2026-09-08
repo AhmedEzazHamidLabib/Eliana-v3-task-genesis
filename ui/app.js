@@ -145,67 +145,54 @@
   }
 
   // ── Genesis scene (the persistent post-Panel-16 gameplay scene) ──
-  // Story/relationship BEAT → base composition + character assets. This is the
-  // ONLY beat for now; the shape is deliberately generic so beat2 (guarded →
-  // acquaintance → …) drops in later with its own posed assets. NOTHING here
-  // touches emotion state — moment-to-moment performance is a separate future
-  // system.
+  // ONE flattened hero image (beat1_scene.png — both figures + environment,
+  // composited by the generator: one light, real shadows, no seam). It is
+  // rendered through the SAME AvatarViewport / ImagePortraitRenderer the normal
+  // chat portrait uses, so the idle "breathing" (subtle whole-image scale +
+  // drift) is literally the eliana_base.png treatment pointed here — no
+  // separate per-character animation. Story/relationship BEAT just selects the
+  // image; a future beat2_scene.png swaps in via this config alone. NOTHING
+  // here touches emotion/affect — moment-to-moment performance is a separate
+  // future system.
   const GENESIS_ASSET_BASE = "/ui/genesis_game_assets";
   const GENESIS_BEATS = {
-    beat1: {
-      bg: GENESIS_ASSET_BASE + "/backgrounds/bg_riverbank.png",
-      adam:   { src: GENESIS_ASSET_BASE + "/characters/beat1_adam.png" },
-      eliana: { src: GENESIS_ASSET_BASE + "/characters/beat1_eliana.png" },
-    },
+    beat1: { scene: GENESIS_ASSET_BASE + "/characters/beat1_scene.png" },
   };
   let currentBeat = "beat1";
   // Static HUD flavour text (no simulation). Swapped per beat/scene later.
   const GENESIS_SCENE_META = { chapter: "GENESIS", daytime: "Day 1 · Morning", place: "The Riverbank" };
-  let genesisApplied = null;          // last beat key wired into the DOM
-  let genesisParallaxOn = false;
+  const _reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  function genesisWireBeat(beatKey) {
+  let genesisAvatar = null;           // AvatarViewport over the hero image (lazy)
+  let genesisApplied = null;          // last beat key pointed at the renderer
+
+  async function genesisEnsureAvatar() {
+    if (genesisAvatar) return genesisAvatar;
+    const mount = $("#g-scene");
+    if (!mount || !window.ElianaAvatar) return null;
+    genesisAvatar = new window.ElianaAvatar.AvatarViewport(mount, {
+      renderer: "image-portrait",
+      manifest: { kind: "image-portrait", placeholder: false, rigged: false,
+                  asset: GENESIS_BEATS[currentBeat].scene },
+    });
+    try { await genesisAvatar._ready; } catch { /* AvatarViewport falls back internally */ }
+    genesisAvatar.setReducedMotion(_reduceMotion);
+    genesisAvatar.setState({ phase: "idle", expression: "neutral" });   // pure idle — no affect wiring
+    genesisApplied = currentBeat;
+    return genesisAvatar;
+  }
+
+  async function genesisWireBeat(beatKey) {
     const beat = GENESIS_BEATS[beatKey]; if (!beat) return;
-    const bg = $("#g-bg"); if (bg) bg.style.backgroundImage = `url("${beat.bg}")`;
-    const ai = $("#g-adam-img");   if (ai && beat.adam)   ai.src = beat.adam.src;
-    const ei = $("#g-eliana-img"); if (ei && beat.eliana) ei.src = beat.eliana.src;
+    const av = await genesisEnsureAvatar();
+    if (av && av.setPortrait && genesisApplied !== beatKey) {
+      av.setPortrait(beat.scene);
+      genesisApplied = beatKey;
+    }
     const t = (id, v) => { const el = $(id); if (el) el.textContent = v; };
     t("#g-hud-chapter", GENESIS_SCENE_META.chapter);
     t("#g-hud-daytime", GENESIS_SCENE_META.daytime);
     t("#g-hud-place",   GENESIS_SCENE_META.place);
-    genesisApplied = beatKey;
-  }
-
-  // extremely restrained cursor parallax — bg drifts one way, characters the
-  // other, a few px. rAF-throttled; disabled under reduced-motion.
-  const _reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  let _parRaf = 0, _parX = 0, _parY = 0;
-  function _onPointerParallax(e) {
-    const w = innerWidth || 1, h = innerHeight || 1;
-    _parX = (e.clientX / w - 0.5);
-    _parY = (e.clientY / h - 0.5);
-    if (_parRaf) return;
-    _parRaf = requestAnimationFrame(() => {
-      _parRaf = 0;
-      const bg = $("#g-bg"), a = $("#g-adam"), el = $("#g-eliana");
-      if (bg) { bg.style.setProperty("--g-par-bx", (_parX * 14).toFixed(1) + "px");
-                bg.style.setProperty("--g-par-by", (_parY * 10).toFixed(1) + "px"); }
-      if (a)  a.style.setProperty("--g-par-x",  (_parX * -7).toFixed(1) + "px");
-      if (el) el.style.setProperty("--g-par-x", (_parX *  7).toFixed(1) + "px");
-    });
-  }
-  function genesisParallax(on) {
-    if (on === genesisParallaxOn || _reduceMotion) return;
-    genesisParallaxOn = on;
-    if (on) window.addEventListener("pointermove", _onPointerParallax, { passive: true });
-    else {
-      window.removeEventListener("pointermove", _onPointerParallax);
-      ["#g-bg", "#g-adam", "#g-eliana"].forEach(id => {
-        const el = $(id); if (!el) return;
-        el.style.removeProperty("--g-par-bx"); el.style.removeProperty("--g-par-by");
-        el.style.removeProperty("--g-par-x");
-      });
-    }
   }
 
   let edenActive = null;   // last-applied active flag
@@ -226,12 +213,11 @@
       const xb = $("#eden-exit"); if (xb) xb.hidden = !active;
       const pt = $("#panels-toggle"); if (pt) pt.hidden = !active;
       if (active) {
-        if (genesisApplied !== currentBeat) genesisWireBeat(currentBeat);
+        genesisWireBeat(currentBeat).then(() => { if (genesisAvatar) genesisAvatar.start(); });
         applyPanelsCollapsed(edenPanelsCollapsed());   // restore last choice
-        genesisParallax(true);
       } else {
         delete app.dataset.edenPanels;
-        genesisParallax(false);
+        if (genesisAvatar) genesisAvatar.stop();       // no RAF while the scene is off-screen
       }
       // the avatar stage is hidden in the scene; restore its portrait on exit
       if (viewport && viewport.setPortrait) viewport.setPortrait(null);
