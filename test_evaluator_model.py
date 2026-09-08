@@ -31,10 +31,21 @@ check("evaluator_model() returns provider+model", set(m) == {"provider", "model"
 check("evaluator is NOT the old gpt-4o default", m["model"] != "gpt-4o", str(m))
 check("evaluator uses a supported provider path",
       m["provider"] in ("anthropic", "openai", "grok"), str(m))
-check("evaluator default is openai / gpt-5.6-terra (same family as the generator, still off-path)",
-      ec.EVALUATOR_MODEL == {"provider": "openai", "model": "gpt-5.6-terra"}, str(ec.EVALUATOR_MODEL))
+# 2026-09-07: OpenAI + Anthropic are credit-blocked; the baked evaluator default
+# is now the `grok-reasoning` preset (grok-4.3). ELIANA_DEFAULT_EVALUATOR=terra
+# reverts it; ELIANA_EVALUATOR_MODEL=... still overrides per run.
+check("evaluator default is the grok-reasoning preset (grok-4.3) while OpenAI is down",
+      ec.EVALUATOR_MODEL == ec.CONVERSATIONAL_MODELS["grok-reasoning"], str(ec.EVALUATOR_MODEL))
 check("EVALUATOR_MODEL constant present", isinstance(ec.EVALUATOR_MODEL, dict)
       and ec.EVALUATOR_MODEL.get("model"), str(getattr(ec, "EVALUATOR_MODEL", None)))
+
+os.environ["ELIANA_DEFAULT_EVALUATOR"] = "terra"
+check("ELIANA_DEFAULT_EVALUATOR=terra reverts the baked default to gpt-5.6-terra",
+      ec._default_evaluator_model() == {"provider": "openai", "model": "gpt-5.6-terra"})
+os.environ["ELIANA_DEFAULT_EVALUATOR"] = "grok/grok-9-hypothetical"
+check("ELIANA_DEFAULT_EVALUATOR=provider/model honored",
+      ec._default_evaluator_model() == {"provider": "grok", "model": "grok-9-hypothetical"})
+del os.environ["ELIANA_DEFAULT_EVALUATOR"]
 
 # ── 2. conversational --model must NOT change the evaluator ──
 baseline = ec.evaluator_model()

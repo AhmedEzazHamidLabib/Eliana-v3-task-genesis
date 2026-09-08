@@ -31,8 +31,8 @@ import eliana_affect as A
 import eliana_conversational as ec
 import eliana_evaluator as EV
 
-if not os.getenv("OPENAI_API_KEY"):
-    print("SKIP — no OPENAI_API_KEY"); sys.exit(0)
+if ec.conversational_model()["provider"] != "openai" or not os.getenv("OPENAI_API_KEY"):
+    print("SKIP — conversational generator is not OpenAI (grok default while OpenAI is credit-blocked; set ELIANA_DEFAULT_MODEL=terra to run)"); sys.exit(0)
 
 fails, softs = 0, []
 

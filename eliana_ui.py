@@ -491,6 +491,7 @@ def _runtime_view() -> dict:
         "voice": voice,
         "conversational_model": ec.conversational_model(),
         "evaluator_model": ec.evaluator_model(),
+        "eden_model": ec.eden_model(),
         "ws_clients": HUB.n,
     }
 
@@ -643,6 +644,9 @@ def build_ui_state(*, include_conversation: bool = True) -> dict:
     affect = eliana_affect.snapshot()
     sens_committed = affect.get("sensitivities") or dict(eliana_affect.DEFAULT_SENSITIVITIES)
 
+    eden = dict(getattr(st, "eden", None) or {"active": False, "started_at": None})
+    eden["exists"] = bool(eden.get("started_at"))
+
     ui = {
         "kind": "ElianaUIState",
         "generated_at": time.time(),
@@ -670,8 +674,9 @@ def build_ui_state(*, include_conversation: bool = True) -> dict:
             "voice_provider": _LIVE["voice_provider"],
             "voice_engine": _LIVE["voice_engine"],
         },
+        "eden": eden,
         "cognition": {
-            "mode": _LIVE["route"] or "CONVERSATIONAL",
+            "mode": ("EDEN" if eden.get("active") else (_LIVE["route"] or "CONVERSATIONAL")),
             "sensitivities": {k: round(float(sens_committed.get(k, eliana_affect.DEFAULT_SENSITIVITIES[k])), 3)
                               for k in _SENSITIVITIES},
             "sensitivities_static_baseline": dict(eliana_affect.DEFAULT_SENSITIVITIES),
@@ -1550,6 +1555,23 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         with contextlib.suppress(Exception):
             await HUB.broadcast("state", build_ui_state())
 
+    async def api_eden_enter(request: Request):
+        """Enter Eden mode on the shared session. No rotate / clear / consolidate
+        — the canonical conversation is untouched; Eden turns just start routing
+        through the Grok-backed in-character path (mode=EDEN)."""
+        result = executor.enter_eden(state)
+        _LIVE["route"] = "EDEN"
+        await _broadcast_state()
+        return JSONResponse({"ok": True, "eden": result})
+
+    async def api_eden_exit(request: Request):
+        """Leave Eden mode back to normal chat. Tears down nothing — the same
+        in-progress Eden conversation resumes on the next enter."""
+        result = executor.exit_eden(state)
+        _LIVE["route"] = "CONVERSATIONAL"
+        await _broadcast_state()
+        return JSONResponse({"ok": True, "eden": result})
+
     async def api_session_new(request: Request):
         """NEW SESSION — freeze + consolidate the completed session (ONE
         off-path call), save a capsule, clear transient state, start a clean
@@ -1638,6 +1660,8 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         Route("/api/personality-profile", api_personality_profile),
         Route("/api/session/new", api_session_new, methods=["POST"]),
         Route("/api/session/clear", api_session_clear, methods=["POST"]),
+        Route("/api/eden/enter", api_eden_enter, methods=["POST"]),
+        Route("/api/eden/exit", api_eden_exit, methods=["POST"]),
         Route("/api/data/clear-memories", api_data_clear_memories, methods=["POST"]),
         Route("/api/data/clear-all", api_data_clear_all, methods=["POST"]),
         WebSocketRoute("/ws", ws_endpoint),

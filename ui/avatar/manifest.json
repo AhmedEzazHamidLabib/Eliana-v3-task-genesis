@@ -8,6 +8,30 @@
   "stage": "flat-base-portrait",
   "note": "REAL Eliana base artwork — ONE flat portrait (1056x1489, ~3/4 view, chest/waist-up, warm noir key light from the left). ImagePortraitRenderer (ui/avatar.js) displays it via a CSS background-image (never stretched — `background-size:cover` preserves aspect) and animates ONLY whole-figure motion: subtle breathing-scale, tiny parallax translation, gentle roll/sway, and renderer-level warm rim light + shadow-side depth that modulate perceived lighting WITHOUT altering the pixels. It deliberately does NOT draw eyes / pupils / eyelids / brows / a mouth over the face, does not fake blinking, and does not attempt lip-sync — a baked photo cannot be facially rigged without visible damage. The procedural LayeredSvgRenderer stays available at ?renderer=svg and CanvasNoirRenderer at ?renderer=canvas (both also serve as automatic fallbacks if the PNG fails to load).",
 
+  "variants": {
+    "_note": "Alternate flat portraits for narrative modes. Same renderer (ImagePortraitRenderer), same AvatarController->pose contract, same framing — the frontend calls viewport.setPortrait(url) to swap only the .ap-figure background-image while a mode is active, and setPortrait(null) to restore `asset`. No rig change, no backend/affect change. NOTE: the Genesis SCENE (see genesis_scene below) replaces the single-portrait avatar entirely while active — this `eden` variant is now only the fallback if the scene layer fails.",
+    "eden": {
+      "asset": "/ui/avatar/eliana_genesis.png",
+      "asset_natural_size": [1056, 1489],
+      "note": "Eliana in Eden — same 1056x1489 framing as eliana_base.png (drop-in), garden/golden-hour, dark wavy hair, cream linen wrap."
+    }
+  },
+
+  "genesis_scene": {
+    "_note": "The persistent post-Panel-16 gameplay scene: a cinematic visual-novel composition rendered by ui/app.js + ui/styles.css (the #genesis overlay), NOT by ImagePortraitRenderer. Three INDEPENDENT layers (background + two character PNGs), never flattened. Story/relationship BEAT selects the composition + character assets (beat1 only so far; beat2_adam.png etc. follow the same naming). Moment-to-moment emotion → character performance is a SEPARATE future system and is NOT wired here. Idle motion is ambient only (two out-of-phase breath/drift cycles + slow env drift), no emotion→pose mapping.",
+    "asset_base": "/ui/genesis_game_assets",
+    "layers": ["background", "environment-fx", "adam", "eliana", "hud", "dialogue"],
+    "beats": {
+      "beat1": {
+        "story_state": "post-creation / guarded",
+        "background": { "file": "backgrounds/bg_riverbank.png", "natural_size": [1671, 941], "note": "clean 16:9 riverbank, waterfall/pool/foliage/deer, no characters/text/UI; flattened to opaque RGB (source PNG had a broken ~87%-opacity alpha channel)." },
+        "adam":   { "file": "characters/beat1_adam.png",   "natural_size": [1295, 1214], "alpha": "genuine (37% transparent, black under alpha 0)", "anchor": "bottom-left",  "note": "seated on a rock, leaning on knee, looking right toward Eliana, curious/innocently pleased." },
+        "eliana": { "file": "characters/beat1_eliana.png", "natural_size": [1093, 1439], "alpha": "genuine (28% transparent)",                     "anchor": "bottom-right", "note": "seated hugging knees, curled guardedly, looking left toward Adam, wary/irritated — the Panel-16 state ('did not ask to get out of his head just to become his fucking wife'). The wide gap between the figures is intentional and must not be narrowed to fill the frame." }
+      }
+    },
+    "reference_only": { "file": "reference/hud_reference.png", "note": "DESIGN REFERENCE — never rendered at runtime. Target visual language for the top-left GENESIS/DAY/PLACE header and the floating top-right state card (expanded + collapsed)." }
+  },
+
   "flat_base": {
     "file": "eliana_base.png",
     "type": "single baked RGB portrait — no alpha, no layers",

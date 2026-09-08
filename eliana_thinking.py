@@ -43,13 +43,29 @@ load_dotenv()
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# PROVIDER CONFIGURATION — edit here to switch backends
+# PROVIDER CONFIGURATION
+# Default is `grok` (grok-4.3) while OpenAI + Anthropic are credit-blocked.
+# Revert with ELIANA_MODEL_PROVIDER=openai (or claude), one env var. The grok
+# model id is ELIANA_GROK_MODEL (was the invalid "grok-4-latest"). Thinking is
+# OFF the latency-critical path (explicit escalation gets an immediate local
+# ACK), so grok-4.3's ~3-4.5s TTFT is fine here.
 # ─────────────────────────────────────────────────────────────────────────
-MODEL_PROVIDER = os.getenv("ELIANA_MODEL_PROVIDER", "claude")  # "claude" | "openai" | "grok"
+MODEL_PROVIDER = os.getenv("ELIANA_MODEL_PROVIDER", "grok")  # "claude" | "openai" | "grok"
 
 CLAUDE_MODEL = "claude-sonnet-4-5"
 OPENAI_MODEL = "gpt-4o"
-GROK_MODEL = "grok-4-latest"
+GROK_MODEL = os.getenv("ELIANA_GROK_MODEL", "grok-4.3")
+
+
+def _grok_reasoning_kwarg() -> dict:
+    """xAI reasoning_effort control — reuse the ONE implementation in
+    eliana_conversational so evaluator / Thinking / Task stay consistent (lazy
+    import: avoids a module-load cycle)."""
+    try:
+        import eliana_conversational as _ec
+        return _ec._reasoning_kwarg("grok", GROK_MODEL)
+    except Exception:
+        return {}
 
 
 def call_model(system: str, user_message: str, max_tokens: int = 2000) -> str:
@@ -90,6 +106,7 @@ def call_model(system: str, user_message: str, max_tokens: int = 2000) -> str:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user_message},
             ],
+            **_grok_reasoning_kwarg(),
         )
         return resp.choices[0].message.content
 
@@ -374,10 +391,11 @@ def _stream_call_model(system: str, user_message: str, max_tokens: int = 2400):
         raise ValueError(f"Unknown MODEL_PROVIDER: {MODEL_PROVIDER!r}")
     token_kw = ({"max_completion_tokens": max_tokens}
                 if str(model).startswith("gpt-5") else {"max_tokens": max_tokens})
+    reasoning_kw = _grok_reasoning_kwarg() if provider == "grok" else {}
     stream = client.chat.completions.create(
         model=model, stream=True,
         messages=[{"role": "system", "content": system},
-                  {"role": "user", "content": user_message}], **token_kw)
+                  {"role": "user", "content": user_message}], **token_kw, **reasoning_kw)
     for chunk in stream:
         if chunk.choices and chunk.choices[0].delta.content:
             yield chunk.choices[0].delta.content

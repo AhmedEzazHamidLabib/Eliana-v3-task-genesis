@@ -34,6 +34,7 @@ import eliana_trace as _trace  # diagnostic latency spans only (no-op when no tu
 # budgets, SAME underlying record.
 _BUDGETS = {
     "CONVERSATIONAL": 8,
+    "EDEN": 8,          # Eden mode = freeform conversation, same budget/universe
     "THINKING": 14,
     "TASK": 6,
     "GREETING": 4,

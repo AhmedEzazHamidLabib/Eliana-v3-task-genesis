@@ -20,6 +20,7 @@
   const missingBadge = document.getElementById("missing-badge");
   const tbcScreen = document.getElementById("tbc-screen");
   const loadingScreen = document.getElementById("loading-screen");
+  const skipBtn = document.getElementById("skip-intro");
 
   let panels = [];
   let panelIndex = 0;
@@ -94,7 +95,12 @@
   }
 
   function returnToApp() {
-    window.location.href = "/";
+    // Handoff: the cutscene ends INTO Eden mode, not back to a dead chat UI.
+    // ?enter=eden is the ONLY change to the cutscene checkpoint — app.js reads
+    // it on load, enters Eden mode, and strips the param. Everything else about
+    // this player (panels, reveal/advance state machine, "TO BE CONTINUED"
+    // screen) is untouched.
+    window.location.href = "/?enter=eden";
   }
 
   function advance() {
@@ -132,6 +138,17 @@
     advance();
   });
 
+  // Skip Intro — jump straight into Eden mode from any panel. Reuses
+  // returnToApp() (the ?enter=eden handoff); stopPropagation so the click
+  // doesn't also fall through to `stage`'s advance() listener.
+  if (skipBtn) {
+    skipBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      ended = true;              // guard against a trailing advance()
+      returnToApp();
+    });
+  }
+
   async function boot() {
     let data;
     try {
@@ -155,6 +172,7 @@
 
     loadingScreen.hidden = true;
     ready = true;
+    if (skipBtn) skipBtn.hidden = false;   // available from panel 1 onward
     await enterPanel(0);
   }
 

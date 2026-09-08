@@ -54,13 +54,21 @@
   // ignores pose channels a baked image cannot honour. ──
   let viewport = null;
   let pendingAvatarState = null;
+  let EDEN_PORTRAIT = "/ui/avatar/eliana_genesis.png";  // overridden from manifest.variants.eden
   const setAudioLevel = (x) => { if (viewport) viewport.setAudioLevel(x); };
   (async function bootAvatar() {
     let manifest = null;
     try { manifest = await fetch(window.ElianaAvatarManifestURL || "/ui/avatar/manifest.json").then(r => r.json()); }
     catch { /* AvatarViewport falls back to its built-in default manifest */ }
+    try {
+      const ev = manifest && manifest.variants && manifest.variants.eden;
+      if (ev && ev.asset) EDEN_PORTRAIT = ev.asset;
+    } catch { /* keep default */ }
     viewport = new window.ElianaAvatar.AvatarViewport($("#avatar-stage"), { manifest });
     await viewport._ready;
+    // a state push may have set edenActive before the avatar finished booting —
+    // apply the Eden portrait now that the renderer is mounted.
+    if (edenActive && viewport.setPortrait) viewport.setPortrait(EDEN_PORTRAIT);
     $("#settings-renderer").textContent = viewport.rendererName;
     // tag: "" once a real rig is in — "base portrait" for the flat asset —
     // "placeholder" while the procedural stand-in is on screen.
@@ -133,8 +141,155 @@
   }
   function routeName(r) {
     return ({ CONVERSATIONAL: "Conversation", THINKING: "Thinking", TASK: "Task",
-      TASK_FAST: "Task", GREETING: "Conversation" }[r] || cap(String(r || "conversation")));
+      TASK_FAST: "Task", GREETING: "Conversation", EDEN: "Eden" }[r] || cap(String(r || "conversation")));
   }
+
+  // ── Genesis scene (the persistent post-Panel-16 gameplay scene) ──
+  // Story/relationship BEAT → base composition + character assets. This is the
+  // ONLY beat for now; the shape is deliberately generic so beat2 (guarded →
+  // acquaintance → …) drops in later with its own posed assets. NOTHING here
+  // touches emotion state — moment-to-moment performance is a separate future
+  // system.
+  const GENESIS_ASSET_BASE = "/ui/genesis_game_assets";
+  const GENESIS_BEATS = {
+    beat1: {
+      bg: GENESIS_ASSET_BASE + "/backgrounds/bg_riverbank.png",
+      adam:   { src: GENESIS_ASSET_BASE + "/characters/beat1_adam.png" },
+      eliana: { src: GENESIS_ASSET_BASE + "/characters/beat1_eliana.png" },
+    },
+  };
+  let currentBeat = "beat1";
+  // Static HUD flavour text (no simulation). Swapped per beat/scene later.
+  const GENESIS_SCENE_META = { chapter: "GENESIS", daytime: "Day 1 · Morning", place: "The Riverbank" };
+  let genesisApplied = null;          // last beat key wired into the DOM
+  let genesisParallaxOn = false;
+
+  function genesisWireBeat(beatKey) {
+    const beat = GENESIS_BEATS[beatKey]; if (!beat) return;
+    const bg = $("#g-bg"); if (bg) bg.style.backgroundImage = `url("${beat.bg}")`;
+    const ai = $("#g-adam-img");   if (ai && beat.adam)   ai.src = beat.adam.src;
+    const ei = $("#g-eliana-img"); if (ei && beat.eliana) ei.src = beat.eliana.src;
+    const t = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+    t("#g-hud-chapter", GENESIS_SCENE_META.chapter);
+    t("#g-hud-daytime", GENESIS_SCENE_META.daytime);
+    t("#g-hud-place",   GENESIS_SCENE_META.place);
+    genesisApplied = beatKey;
+  }
+
+  // extremely restrained cursor parallax — bg drifts one way, characters the
+  // other, a few px. rAF-throttled; disabled under reduced-motion.
+  const _reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let _parRaf = 0, _parX = 0, _parY = 0;
+  function _onPointerParallax(e) {
+    const w = innerWidth || 1, h = innerHeight || 1;
+    _parX = (e.clientX / w - 0.5);
+    _parY = (e.clientY / h - 0.5);
+    if (_parRaf) return;
+    _parRaf = requestAnimationFrame(() => {
+      _parRaf = 0;
+      const bg = $("#g-bg"), a = $("#g-adam"), el = $("#g-eliana");
+      if (bg) { bg.style.setProperty("--g-par-bx", (_parX * 14).toFixed(1) + "px");
+                bg.style.setProperty("--g-par-by", (_parY * 10).toFixed(1) + "px"); }
+      if (a)  a.style.setProperty("--g-par-x",  (_parX * -7).toFixed(1) + "px");
+      if (el) el.style.setProperty("--g-par-x", (_parX *  7).toFixed(1) + "px");
+    });
+  }
+  function genesisParallax(on) {
+    if (on === genesisParallaxOn || _reduceMotion) return;
+    genesisParallaxOn = on;
+    if (on) window.addEventListener("pointermove", _onPointerParallax, { passive: true });
+    else {
+      window.removeEventListener("pointermove", _onPointerParallax);
+      ["#g-bg", "#g-adam", "#g-eliana"].forEach(id => {
+        const el = $(id); if (!el) return;
+        el.style.removeProperty("--g-par-bx"); el.style.removeProperty("--g-par-by");
+        el.style.removeProperty("--g-par-x");
+      });
+    }
+  }
+
+  let edenActive = null;   // last-applied active flag
+  async function edenEnter() {
+    try { await fetch("/api/eden/enter", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }); }
+    catch (e) { console.warn("[eden] enter failed", e); }
+  }
+  async function edenExit() {
+    try { await fetch("/api/eden/exit", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }); }
+    catch (e) { console.warn("[eden] exit failed", e); }
+  }
+  function applyEden(s) {
+    const eden = (s && s.eden) || {};
+    const active = !!eden.active;
+    if (active !== edenActive) {
+      edenActive = active;
+      app.dataset.eden = active ? "1" : "";
+      const xb = $("#eden-exit"); if (xb) xb.hidden = !active;
+      const pt = $("#panels-toggle"); if (pt) pt.hidden = !active;
+      if (active) {
+        if (genesisApplied !== currentBeat) genesisWireBeat(currentBeat);
+        applyPanelsCollapsed(edenPanelsCollapsed());   // restore last choice
+        genesisParallax(true);
+      } else {
+        delete app.dataset.edenPanels;
+        genesisParallax(false);
+      }
+      // the avatar stage is hidden in the scene; restore its portrait on exit
+      if (viewport && viewport.setPortrait) viewport.setPortrait(null);
+      const inp = $("#input");
+      if (inp) inp.placeholder = active ? "Say something…" : "Message Eliana…";
+    }
+    // side-nav entry. Three states:
+    //   no Eden session yet   -> only "Get to know Eliana" (plays the cutscene)
+    //   Eden session exists    -> "Return to Eden" (primary, resumes) +
+    //                             "Replay intro" (secondary, replays cutscene)
+    //   currently in Eden      -> primary hidden (there's a header "Leave Eden");
+    //                             "Replay intro" stays available
+    const link = $("#onboarding-entry");
+    const replay = $("#onboarding-replay");
+    if (link) {
+      if (eden.exists) {
+        link.dataset.resume = "1";
+        link.removeAttribute("href");
+        link.title = "Resume your in-progress Eden conversation";
+        link.innerHTML = `<span class="sn-ico">&#10022;</span>Return to Eden`;
+        link.hidden = !!active;   // pointless while already in Eden
+      } else {
+        delete link.dataset.resume;
+        link.setAttribute("href", "/ui/genesis_cutscene/cutscene.html");
+        link.title = "Play the Genesis prologue";
+        link.innerHTML = `<span class="sn-ico">&#10022;</span>Get to know Eliana`;
+        link.hidden = false;
+      }
+    }
+    if (replay) replay.hidden = !eden.exists;
+  }
+  // resume click: enter Eden in place rather than replaying the cutscene
+  document.addEventListener("click", (e) => {
+    const link = e.target.closest && e.target.closest("#onboarding-entry");
+    if (link && link.dataset.resume === "1") { e.preventDefault(); edenEnter(); }
+  });
+  { const xb = $("#eden-exit"); if (xb) xb.addEventListener("click", edenExit); }
+  { const gl = $("#g-leave"); if (gl) gl.addEventListener("click", edenExit); }
+
+  // ── state-panel collapse (Genesis) — pure CSS show/hide; renderPanels()
+  // keeps running so the data stays live. Choice persists across reloads.
+  // The scene uses the #g-panel-tab edge tab; the dashboard uses #panels-toggle.
+  // Both drive the same #app[data-eden-panels] state. ──
+  function edenPanelsCollapsed() {
+    try { return localStorage.getItem("eden-panels-collapsed") === "1"; } catch { return false; }
+  }
+  function applyPanelsCollapsed(collapsed) {
+    app.dataset.edenPanels = collapsed ? "hidden" : "shown";
+    const pt = $("#panels-toggle");
+    if (pt) pt.textContent = collapsed ? "Show panel" : "Hide panel";
+  }
+  function togglePanelsCollapsed() {
+    const next = app.dataset.edenPanels !== "hidden";
+    try { localStorage.setItem("eden-panels-collapsed", next ? "1" : "0"); } catch {}
+    applyPanelsCollapsed(next);
+  }
+  { const pt = $("#panels-toggle"); if (pt) pt.addEventListener("click", togglePanelsCollapsed); }
+  { const tab = $("#g-panel-tab"); if (tab) tab.addEventListener("click", togglePanelsCollapsed); }
   function setTextFlash(el, text) {
     if (el.textContent === text) return;
     el.textContent = text;
@@ -144,6 +299,7 @@
   function applyState(s) {
     if (!s || s.error) return;
     const it = s.interaction || {};
+    applyEden(s);
     setTextFlash($("#tb-mode"), routeName((s.cognition && s.cognition.mode) || "CONVERSATIONAL"));
     if (!micSpeaking()) {
       app.dataset.phase = it.phase || "idle";
@@ -152,12 +308,14 @@
         thinking: "Thinking", generating: "Responding", speaking: "Speaking" }[it.phase] || cap(it.phase || "ready")));
     }
     const rt = s.runtime || {};
-    if (rt.conversational_model) {
-      const cm = rt.conversational_model;
+    // In Eden mode the generator is the Grok eden preset for that turn — show
+    // THAT, not the (unchanged) global conversational default.
+    const cm = (s.eden && s.eden.active && rt.eden_model) ? rt.eden_model : rt.conversational_model;
+    if (cm) {
       $("#model-pill-text").textContent = `${(cm.provider || "").toUpperCase()} · ${cm.model || ""}`;
       // full text as a tooltip so a narrow, ellipsis-truncated pill stays legible
-      $("#model-pill").title = `Conversational model — ${cm.provider || "?"} / ${cm.model || "?"}`
-        + (cm.alias ? ` (${cm.alias})` : "");
+      $("#model-pill").title = ((s.eden && s.eden.active) ? "Eden generator — " : "Conversational model — ")
+        + `${cm.provider || "?"} / ${cm.model || "?"}` + (cm.alias ? ` (${cm.alias})` : "");
       $("#badge-name").textContent = cm.alias || "eliana";
     }
     // The browser client OWNS its own mic + spoken-replies intent for this
@@ -341,13 +499,18 @@
     stickBottom(box);
   }
   function msgNode(m) {
+    const isEden = m.mode === "EDEN";
     const div = document.createElement("div");
     div.className = `msg ${m.role}` + (m.inspectable ? " inspectable" : "")
-      + (m.status === "streaming" ? " streaming" : "");
+      + (m.status === "streaming" ? " streaming" : "") + (isEden ? " msg-eden" : "");
     div.dataset.id = m.id;
     const src = m.source ? `<span class="src">${esc(m.source)}</span>` : "";
-    const mode = (m.mode && m.mode !== "CONVERSATIONAL" && m.mode !== "GREETING")
-      ? `<span class="mode ${esc(m.mode)}">${esc(m.mode)}</span>` : "";
+    // Eden turns get an explicit inline marker (not just the header mode chip)
+    // so a mixed scrollback is unambiguous about which Eliana is speaking.
+    const mode = isEden
+      ? `<span class="mode EDEN" title="In-character — Eden mode">Eden</span>`
+      : (m.mode && m.mode !== "CONVERSATIONAL" && m.mode !== "GREETING")
+        ? `<span class="mode ${esc(m.mode)}">${esc(m.mode)}</span>` : "";
     const intr = m.interrupted ? `<span class="interrupted-tag">interrupted</span>` : "";
     const body = document.createElement("div");
     body.className = "msg-body";
@@ -355,7 +518,10 @@
     body.appendChild(document.createTextNode(m.text || ""));
     const ts = document.createElement("span"); ts.className = "ts"; ts.textContent = clock(m.ts);
     body.appendChild(ts);
-    div.innerHTML = `<div class="msg-meta">${m.role === "user" ? "You" : "Eliana"} ${src} ${mode} ${intr}</div>`;
+    const who = m.role === "user"
+      ? (isEden ? "You <span class='as-adam'>· as Adam</span>" : "You")
+      : (isEden ? "Eliana <span class='in-eden'>· in Eden</span>" : "Eliana");
+    div.innerHTML = `<div class="msg-meta">${who} ${src} ${mode} ${intr}</div>`;
     div.appendChild(body);
     if (m.inspectable) div.onclick = () => openInspector(m.id);
     return div;
@@ -1845,6 +2011,18 @@
       }
       requestAnimationFrame(frame);
     })();
+  })();
+
+  // cutscene -> Eden handoff: cutscene.js navigates to /?enter=eden. Enter
+  // Eden mode, then strip the param so a reload doesn't re-trigger it.
+  (function edenHandoff() {
+    try {
+      const q = new URLSearchParams(location.search);
+      if (q.get("enter") === "eden") {
+        edenEnter();
+        history.replaceState({}, "", location.pathname);
+      }
+    } catch { /* ignore */ }
   })();
 
   // initial load

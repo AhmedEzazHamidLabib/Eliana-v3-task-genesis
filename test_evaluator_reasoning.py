@@ -151,7 +151,7 @@ hard("EMPTY_EVALUATION shape intact",
 print(f"\n  (Part 1: {fails} failure(s))")
 
 # ═══════════════════════════ PART 2 — behavioural (real evaluator) ═════════
-if not os.getenv("OPENAI_API_KEY"):
+if ec.evaluator_model()["provider"] != "openai" or not os.getenv("OPENAI_API_KEY"):
     print("\n### PART 2 — SKIPPED (no OPENAI_API_KEY)")
     print("\nALL PASS" if not fails else f"{fails} FAILURE(S)")
     sys.exit(1 if fails else 0)

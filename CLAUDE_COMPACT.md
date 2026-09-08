@@ -4,7 +4,7 @@
 >
 > Source condensed from the 417k-character CLAUDE.md snapshot dated 2026-09-05; re-trimmed 2026-09-05 after voice was frozen and Genesis started.
 >
-> **Branch map (2026-09-05, commit `798171e`):** `main` = stable integration branch, frozen at the tested voice state, do not develop on it directly. `voice-working` / `voice-backup` = permanent snapshots of that same tested commit — do not modify either without explicit instruction. `genesis` = the active development branch; all new commits go here unless told otherwise. See §25 for the full policy and the exact commands. Do not push any branch unless explicitly asked. **See §25 for a 2026-09-07 exception:** the Genesis cutscene checkpoint was committed directly to `main` per explicit user instruction and mirrored to `genesis` — `main` is no longer sitting untouched at `798171e`; both branches are currently identical at `a82ab70`.
+> **Branch map (2026-09-05, commit `798171e`):** `main` = stable integration branch, frozen at the tested voice state, do not develop on it directly. `voice-working` / `voice-backup` = permanent snapshots of that same tested commit — do not modify either without explicit instruction. `genesis` = the active development branch; all new commits go here unless told otherwise. See §25 for the full policy and the exact commands. Do not push any branch unless explicitly asked. **See §25 for a 2026-09-07 exception:** the Genesis cutscene checkpoint was committed directly to `main` per explicit user instruction and mirrored to `genesis` — `main` is no longer sitting untouched at `798171e`; both branches are currently identical at `a82ab70`. **⚠ Superseded — see "Working-tree state" below: both branches have since moved to `977594d`, and a large body of uncommitted work (Grok switch, Eden, Genesis scene) now sits on `main`.**
 
 ---
 
@@ -40,6 +40,20 @@ The "Get to know Eliana" onboarding entry point + 16-panel scripted cutscene pla
 
 **The Q&A "game" that follows the cutscene — the actual get-to-know-you mechanic — is NOT built.** This checkpoint was presentation/player only, per its brief. Do not assume it exists; do not build it without being asked (§26).
 
+### Eden mode: checkpoint complete (2026-09-07)
+
+Grok-backed freeform in-character conversation ("the woman"/Eve vs the player as Adam), post-Panel-16. Full writeup in §18. It is a per-session flag on the ONE `ElianaState` (not a separate session), routes through the real canonical-history/memory/affect pipeline (turns tagged `mode="EDEN"`), and uses the fast xAI model `grok-4.20-0309-non-reasoning` per-turn without touching the global conversational preset. The cutscene "TO BE CONTINUED" screen now hands off into it (`/?enter=eden` — the single one-line change to `ui/genesis_cutscene/`). Beat engine still NOT wired and out of scope (§26).
+
+### Working-tree state — READ THIS (reconciled 2026-09-08 after an unclean session shutdown)
+
+The previous session ended without committing. As of this reconciliation:
+
+- **`main` and `genesis` both sit at `977594d`** ("docs: document Genesis cutscene checkpoint") — NOT `a82ab70` as the §1 branch-map line and §25 still say (those lines predate `977594d`; treat them as history).
+- **Everything since `977594d` is uncommitted working tree on `main`** — the Grok provider switch (§13.1), Eden mode (§18), the Genesis cinematic scene (§18), and the CLAUDE_COMPACT.md edits that document all three. Nothing is staged, nothing is committed, nothing is on `genesis`, nothing is pushed. `git stash list` is empty. This is a deviation from the §25 "develop on `genesis`" policy that was never recorded as an exception — it is simply where the work is. Decide with the user whether to commit it on `main` (as the cutscene checkpoint was, per the §25 exception) or move it to `genesis` before committing.
+- Untracked: `test_eden_mode.py`, `test_genesis_scene.py`, `test_provider_switch.py`, `ui/eden_mode/`, `ui/genesis_game_assets/`, `ui/avatar/adam_genesis.png`, `ui/avatar/eliana_genesis.png`.
+- **Verified against real code this session:** the Grok switch and Eden mode match their write-ups here exactly — `eden_model()`, `EDEN_MODE_FRAMING`, `EDEN_PANEL16_SEED`, the optional `preset=` on `call_model`/`stream_model`, `_GROK_REASONING_EFFORT_OK`, `enter_eden`/`exit_eden` + `/api/eden/enter|exit`, `eliana_evaluator.run_evaluator(..., eden=)`, `GENESIS_BEATS`/`currentBeat`/`GENESIS_SCENE_META`, the `#genesis` layer markup, `manifest.json` `variants.eden` + `genesis_scene`. `test_genesis_scene.py` and `test_provider_switch.py` pass; `test_presets.py` passes (grok presets exercised, openai/anthropic skipped — credit-blocked). `test_eden_mode.py` PART 1 has one **false** failure: its "no real-store pollution" check trips whenever `eliana_memory/eden_mode.json` exists locally (it's gitignored and normal after any local Eden use). `test_ui.py` fails **only** because a `--ui` server was already bound to :8770 during the check — not a regression.
+- **Genesis scene compositing/grading pass is NOT in the code** — see §18.
+
 ### Current non-regression set
 
 Preserve:
@@ -66,7 +80,10 @@ Preserve:
 - the event-loop watchdog;
 - `mic-session.js` suspended/canRun gate;
 - always-on Hume/loop diagnostics added in 2B.8;
-- `ui/app.js` browser SR `graceMs` = 1500 (do not revert to 1000 without retesting the incomplete-phrase regression it fixed).
+- `ui/app.js` browser SR `graceMs` = 1500 (do not revert to 1000 without retesting the incomplete-phrase regression it fixed);
+- Eden mode stays a per-session flag routing through the ONE conversational pipeline — no separate session, no separate memory universe, no beat ENGINE (dormant/proposed/locked phases, choice resolution); the `preset=` arg on `call_model`/`stream_model` stays optional (default `None` = unchanged global path);
+- the Genesis scene (§18) is **presentation only**: 3 independent layers (bg + 2 character cutouts), a generic `GENESIS_BEATS`/`currentBeat` config, ambient idle motion with different per-character periods, `hud_reference.png` never rendered. Do NOT wire emotion→pose / affect→asset swapping, an objective/turn-budget beat-progression system, or ACT/OBSERVE/ITEMS — all explicitly future scope. `.chat-card`/`.col-right`/`renderPanels` are reused, not rebuilt;
+- provider defaults are Grok while OpenAI/Anthropic are credit-blocked (§13.1) — keep every switch reversible via the documented env var, no new parallel provider stack, and do not put `grok-4.6` or `grok-4.20-0309-reasoning` on the conversational critical path (measured 18 s / 6–8 s TTFT).
 
 ---
 
@@ -124,7 +141,7 @@ Keep cognitive architecture concentrated in these files. Avoid creating new core
 
 `eliana_evaluator.py`
 - post-turn evaluation;
-- conversational evaluator model is `gpt-5.6-terra`;
+- evaluator/consolidation model default is the `grok-reasoning` preset (`grok-4.3`) — see §13.1 (was `gpt-5.6-terra`; OpenAI is credit-blocked as of 2026-09-07);
 - evaluator is **off the latency-critical response path**;
 - `apply_consolidation()` handles per-turn memory/model updates.
 
@@ -542,9 +559,25 @@ Do not reintroduce:
 - duplicate embeddings;
 - buffered whole-response generation.
 
-Current conversational generator/evaluator model preset uses OpenAI `gpt-5.6-terra` where configured by the current architecture.
-
 Reuse centralized `call_model` / `stream_model` implementations; do not create parallel provider-call stacks casually.
+
+## 13.1 Provider defaults — Grok fallback (2026-09-07, OpenAI + Anthropic credit-blocked)
+
+OpenAI's credit refill is failing on their end and is not resolving; Anthropic API credits are also exhausted. xAI (Grok) is the only working chat provider. All chat-completion call sites now default to Grok, **reversible via one env var each, no code revert** — swap back when OpenAI credits return.
+
+| Call site | New default | Model | Revert to OpenAI |
+|---|---|---|---|
+| **Conversational generation** (critical path) | `grok-fast` preset | `grok-4.20-0309-non-reasoning` | `ELIANA_DEFAULT_MODEL=terra` |
+| **Evaluator + consolidation** (off-path) | `grok-reasoning` preset | `grok-4.3` | `ELIANA_DEFAULT_EVALUATOR=terra` (or per-run `ELIANA_EVALUATOR_MODEL=terra`) |
+| **Thinking / Task** (off-path, local ACK) | `ELIANA_MODEL_PROVIDER` default `grok` | `grok-4.3` (`ELIANA_GROK_MODEL`) | `ELIANA_MODEL_PROVIDER=openai` |
+| **Eden generator** | `eden` preset (unchanged) | `grok-4.20-0309-non-reasoning` | `ELIANA_EDEN_MODEL=terra` |
+| **Embeddings** | **unchanged** — OpenAI `text-embedding-3-small` attempt → **lexical fallback** | — | xAI has no embeddings endpoint; local-model swap is the separate memory-cadence checkpoint |
+
+- `grok-fast` and `eden` are separate aliases pointing at the same model so they swap independently. `--model` / `ELIANA_VOICE_MODEL` still override conversational per run; the A/B on the generator still can't move the evaluator or Eden.
+- Mechanism is the one built for Eden: entries in `CONVERSATIONAL_MODELS`, `preset=` on `call_model`/`stream_model`. No new switching path.
+- **Measured** (real pipeline, `eliana_trace`): `grok-fast` conversational TTFT **~780 ms provider / ~1.7 s to first token** warm — in the Eden non-reasoning band (734–969 ms), i.e. a fair peer to `gpt-5.6-terra`. `grok-4.20-0309-reasoning` was measured at **6–8 s TTFT** and rejected for the critical path (kept `grok-4.3` at ~3–4.5 s for the off-path slot, which was latency-insensitive anyway). `grok-4.6` (the old `grok` preset) is ~18 s — do not use it on any hot path.
+- `_reasoning_kwarg` (the ONE place reasoning-effort lives): the `grok-4.20-0309` family (BOTH variants) reject `reasoning_effort` with HTTP 400 — never sent. `grok-4.3` / `4.5` / `4.6` accept `low|medium|high`; default `low` (env `ELIANA_GROK_REASONING_EFFORT`) — the evaluator/Thinking/Task prompts are heavily scaffolded and off-path work can stack, and the low→high TTFT delta was negligible.
+- The behavioural test suites that assert *OpenAI's* scoring/personhood (`test_repetition_antiai`, `test_evaluator_reasoning`, `test_personhood*`) now skip unless the relevant model resolves to OpenAI. `test_provider_switch.py` covers the routing + reverts.
 
 ---
 
@@ -770,6 +803,37 @@ The entry link is deliberately `.onboarding-link`, not `.sn-btn` — `ui/app.js`
 
 **Independence:** no shared WS/mic/voice-ownership state with `ui/app.js`; no cognition; no LLM calls; no writes to `eliana_memory.py`'s user/relationship/self models. Zero backend route changes — `eliana_ui.py`'s existing `Mount("/ui", StaticFiles(...))` already serves the new subdirectory.
 
+### Eden mode (Grok-backed freeform in-character conversation)
+
+Checkpoint complete (2026-09-07), verified end-to-end with real Grok + real off-path evaluator (isolated temp memory) and in a real Chrome session. **No new core file.** Spec: `ui/eden_mode/EDEN_MODE_CHECKPOINT_BRIEF.md`. Tests: `test_eden_mode.py` (PART 2 gated on `XAI_API_KEY`).
+
+**What it is:** a conversational sub-mode — the player converses in-character as "Adam", Eliana responds as herself inside the post-Panel-16 Eden fiction (mythic register, personhood **unchanged** per §14). Renders in the **normal chat UI** (not the cutscene player). Freeform only — **no beat engine, no choices, no locking** (that's a later checkpoint).
+
+**It is NOT a separate session.** Eden is a per-session flag on the ONE live `ElianaState` — `state.eden = {"active": bool, "started_at": float|None}`, mirrored to `eliana_memory/eden_mode.json` (gitignored; in `wipe("all")`; reset by New Session / Clear Session / Clear All via `_reset_transient`). Eden turns flow through the **same** `_run_conversational` → `_make_context` → `_pump_conversational` → `_commit_conversational` → off-path `finalize_turn` as normal conversation — one canonical ledger, one memory universe, one affect state. Only three things differ per Eden turn: (1) canonical turns tagged `mode="EDEN"`; (2) `stream_model(..., preset=eliana_conversational.eden_model())` — the **fast non-reasoning xAI model `grok-4.20-0309-non-reasoning`** (brief says "Grok 4.1 Fast"; that id doesn't exist on xAI `/v1/models` — this is the fastest first-token model there, ~0.85s TTFT warm vs ~18s for the reasoning `grok-4.6`); (3) `EDEN_MODE_FRAMING` injected between `SOUL_PROTOCOL` and the continuity block, plus `EDEN_PANEL16_SEED` (the "furious" starting state) **only on the first Eden turn of a session** (gated on "no `mode=EDEN` assistant turn exists yet"). The global `conversational_model()` (normal Eliana) is never mutated.
+
+**Real memory is the point (§15 applies without exception).** A fact the player states in-character as Adam ("I do my best work alone before dawn…") lands in the real `user_model.jsonl` tagged `(user_stated)`, grounded in the EDEN canonical turn ids — verified. `eliana_evaluator.run_evaluator(..., eden=True)` (threaded via `turn.ctx["eden"]` → `finalize_turn`) prepends an EDEN block telling the evaluator to mine in-character self-disclosure as real user facts, estimate USER affect as the real person's, but NOT store fiction-only facts (garden geography, "made from a rib"). Eliana's response is still judged by her normal personhood constitution; inventing sensory garden detail she can't have is still scored as a grounding failure.
+
+**Cutscene handoff (2026-09-07).** `ui/genesis_cutscene/cutscene.js` `returnToApp()` navigates to `/?enter=eden`. A **Skip Intro** button (top-right, visible from panel 1) reuses that same `returnToApp()` — no second entry mechanism. Cutscene changes are limited to `cutscene.{js,html,css}` for the handoff + Skip Intro button; the panel/reveal/`advance()` state machine, JSON, and master doc are untouched (`test_eden_mode.py` PART 1 asserts this). `ui/app.js` reads `?enter=eden` on load, POSTs `/api/eden/enter`, strips the param.
+
+### Genesis scene — the persistent post-Panel-16 gameplay scene (2026-09-08)
+
+Presentation-layer only. `#app[data-eden="1"]` no longer renders the restyled dashboard — it renders a **cinematic visual-novel scene** that REUSES the V-Model columns (`.chat-card` → dialogue box, `.col-right` → floating state card) so all backend routing / SSE streaming / `renderPanels` are unchanged. Spec files pasted verbatim in the 2026-09-08 session.
+
+- **Assets** — `ui/genesis_game_assets/{backgrounds,characters,reference}/`: `bg_riverbank.png` (opaque 16:9 env, flattened — source had a broken ~87% alpha), `beat1_adam.png` + `beat1_eliana.png` (**genuine transparent cutouts**; the first Adam regen was a broken RGB-with-baked-checkerboard, replaced), `hud_reference.png` (**design reference — NEVER rendered**, `test_genesis_scene.py` asserts this).
+- **Layers** (`#genesis` fixed overlay, z-order back→front): `.g-bg` → `.g-fx` (godray/haze/vignette) → `.g-adam` → `.g-eliana` → `.g-hud` (top-left "GENESIS / DAY 1 · MORNING / The Riverbank" header) → dialogue box (`.chat-card`, centred-lower, gold "ELIANA" nameplate) + `.g-leave` ("◄ Leave the Riverbank", bottom-left) + `#g-panel-tab`. Three **independent** layers, never flattened; the two characters are two `<img>` elements with separate `left`/`right`+scale.
+- **Beat config** in `ui/app.js`: `GENESIS_BEATS = { beat1: {bg, adam, eliana} }` + `currentBeat = "beat1"` + `GENESIS_SCENE_META` (static HUD text). Generically named for future `beat2_*` assets. **Story/relationship beat → composition; moment-to-moment emotion → performance is a SEPARATE future system — NOT wired.** No emotion→pose, no ACT/OBSERVE/objectives.
+- **Idle motion** — ambient only: `.g-adam` / `.g-eliana` each have a drift + breath keyframe pair at **different periods** (17s/5.5s vs 13s/6.7s) with `animation-delay` phase offsets so they never sync; `.g-bg` slow Ken-Burns; `.g-fx` godray/haze drift. Restrained cursor parallax (rAF, ±few px, `genesisParallax()` added on enter / removed on exit). `@media (prefers-reduced-motion: reduce)` freezes all of it; JS parallax gated on `_reduceMotion`.
+- **Palette** — `#app[data-eden="1"]` overrides the design tokens with a golden-hour garden set (deep green-black, honey/amber, moss), so `.chat-card` / `.col-right` / pills / borders all shift.
+- **State card** — `.col-right` → `position:fixed` top-right, content-sized (~312px), State + User Detection first, the rest (Sensitivities/Relationship/Evaluator) scroll below (nothing removed). Collapse: `#g-panel-tab` edge tab toggles `#app[data-eden-panels]` (same state as the old `#panels-toggle`); collapsed → card slides off, Eliana breathes back toward the edge. `localStorage['eden-panels-collapsed']`.
+- **`.col-left` hidden in Eden** (no nav/avatar/brand in the scene); the `AvatarViewport` is not shown, pose contract untouched, restored on exit.
+- Side-nav (on the NON-Eden dashboard) unchanged from the 2026-09-07 pass: "Get to know Eliana" / "Return to Eden" + "Replay intro".
+
+**Leave/resume:** exit sets `active=false` but keeps `started_at` and tears down **nothing** — same session, same canonical history, same affect. Re-enter resumes exactly where it was (same `started_at`, turns preserved, Panel-16 seed does not re-fire). Verified via API round-trip and in-browser.
+
+**Grok provider infra was already present** (`CONVERSATIONAL_MODELS["grok"]`, `_openai_client("grok")` → `https://api.x.ai/v1` reading `XAI_API_KEY` which is already in `.env`, grok branches in `_reasoning_kwarg`/`_token_kwarg`/`eliana_evaluator`). New: the `eden` preset + `eden_model()`, an optional `preset=` param on `call_model`/`stream_model` (default `None` = unchanged global path), and a `"non-reasoning" in model` guard in `_reasoning_kwarg` (that model rejects `reasoning_effort` with HTTP 400).
+
+**⚠ Compositing/grading pass — SPECIFIED, NOT IN THE CODE (top in-flight item, 2026-09-08).** The scene as built above reads as three flat pasted cutouts, not one photograph. A fix was specified in the previous session — a shared color-grade across all three image layers, soft blurred ground/contact shadows under each figure, a shared vignette/atmosphere overlay *above* all layers (today `.g-fx` sits *below* the characters), and softer dialogue-box integration — explicitly a compositing/grading job, **not** new character art. Verified this session: **none of it is in `ui/styles.css` / `ui/app.js` / `ui/index.html`** — no grade layer, no contact-shadow element (characters have only a CSS `drop-shadow` on the `<img>`), `.g-fx` is still back-layer. Whether the previous session had started this before shutting down is unknown. Confirm intent with the user before building it; do not treat the scene as visually finished. `ui/avatar/adam_genesis.png` is an orphan (unreferenced anywhere) — leftover from the superseded diorama-split approach; `ui/avatar/eliana_genesis.png` is still referenced as the `variants.eden` fallback portrait.
+
 ---
 
 ## 19. Permission / safety model
@@ -994,6 +1058,9 @@ Major tests:
 - `test_turn_taking.py`
 - `test_deterministic.py`
 - `test_affect.py`
+- `test_eden_mode.py` — Eden mode: preset scoping (global unchanged), prompt gating + Panel-16 seed-once, enter/exit/resume without history clear, cutscene one-line-diff, avatar variant; PART 2 (gated on `XAI_API_KEY`) runs a real Grok Eden turn through `process_user_turn`.
+- `test_provider_switch.py` — Grok fallback defaults (§13.1): conversational/evaluator/Thinking/Task all resolve to Grok; every revert env var (`ELIANA_DEFAULT_MODEL` / `ELIANA_DEFAULT_EVALUATOR` / `ELIANA_MODEL_PROVIDER` / `ELIANA_EVALUATOR_MODEL`) restores OpenAI; `reasoning_effort` never sent to a `grok-4.20` variant, sent to `grok-4.3`. No API calls.
+- `test_genesis_scene.py` — Genesis scene (§18): the 4 game assets exist at their subfolder paths + are real (character cutouts have genuine alpha, bg is opaque); `hud_reference.png` never rendered; `#genesis` layer order bg→fx→adam→eliana→hud; two independent character `<img>`s; generic `GENESIS_BEATS`/`currentBeat` config with NO emotion→pose wiring and no ACT/OBSERVE/objective UI; the two characters have different idle-animation periods + a reduced-motion freeze; the state panel is reused not rebuilt; backend routing/entry-exit untouched. No API calls.
 - `test_ui.py`
 - `test_lifecycle.py`
 - `test_presets.py`
@@ -1051,6 +1118,10 @@ The Genesis cutscene checkpoint (entry point + 16-panel player, §18) was commit
 
 This was a one-off, explicitly-requested exception, not a policy change. The standing policy above (develop on `genesis`; keep `main`/`voice-working`/`voice-backup` untouched unless told otherwise) still applies to future work unless the user again says otherwise — confirm current branch state with `git status`/`git log` rather than trusting this note to stay current.
 
+### 2026-09-08 reconciliation: current branch reality
+
+`main` and `genesis` are both at **`977594d`** (one commit past the `a82ab70` the notes above cite). The Grok switch + Eden mode + Genesis scene are all **uncommitted working-tree changes on `main`**, never moved to `genesis`, never committed. See §1 "Working-tree state". Before committing this body of work, agree with the user whether it lands on `main` (like the cutscene checkpoint) or `genesis`.
+
 ---
 
 ## 26. What not to do
@@ -1084,7 +1155,9 @@ Do **not**:
 - push code unless explicitly asked;
 - commit to `main`, `voice-working`, or `voice-backup` unless explicitly asked (§25) — develop on `genesis`;
 - stop the `--ui` backend by killing a single PID on Windows — always kill the full process tree (§23, `VOICE_RUNBOOK.md`);
-- assume the Genesis cutscene's Q&A "game" (the get-to-know-you mechanic that follows it) exists — it does not; the cutscene (§18) is presentation/player only, and the game is a separate, not-yet-built checkpoint. Don't build, stub, or scaffold it without being asked.
+- assume the Genesis cutscene's Q&A "game" (the get-to-know-you mechanic that follows it) exists — it does not; the cutscene (§18) is presentation/player only, and the game is a separate, not-yet-built checkpoint. Don't build, stub, or scaffold it without being asked;
+- wire the beat engine (dormant/proposed/locked phases, `BEAT_REGISTRY`, choice resolution) into Eden mode — Eden's own conversation is permanently freeform until that's a separate authored checkpoint (§18/§26);
+- make Eden a separate concurrent session, a per-mode memory copy, or a walled-off "Eden-only" namespace (§15 applies without exception); don't route Eden turns anywhere but `_run_conversational`.
 
 ---
 
@@ -1109,3 +1182,13 @@ Unless the user gives a different instruction:
 ## 28. One-sentence architecture summary
 
 **One Eliana, one canonical conversation, one shared memory universe, one streamed conversational generation call, off-path evaluation/affect updates, deterministic escalation/action routing, and exactly one authoritative voice/mic owner at a time — with `executor.py` as the only layer that gets hands.**
+
+---
+
+## 29. Designed / planned, NOT built — do not start without explicit go-ahead
+
+Reconstructed 2026-09-08 from an unclean-shutdown recovery document; no brief file for either was ever committed (the specs live only in that document and the prior conversation).
+
+1. **Genesis scene compositing/grading pass** — see §18 ⚠. The most immediate item: the current scene reads as flat cutouts. Shared color-grade + contact shadows + atmosphere-above-layers + softer dialogue box. Compositing only, not new art.
+2. **Memory cadence restructure** — four decoupled tracks (evaluator every turn unchanged; narrative digest regenerated every 10 turns; consolidation every 50 turns or session-end; automatic full session rotation every 100 turns with an in-character announcement). Restart-safe counters in a sidecar under `eliana_memory/` (same pattern as `eden_mode.json`). Reduce the raw sliding window to ~20 messages. **Bundles the local-embeddings swap**: replace `eliana_memory.embed_text()`'s OpenAI call with local `all-MiniLM-L6-v2` (sentence-transformers, CPU) — lexical fallback stays. Required first step before building: show the ACTUAL current per-turn narrative-field output from a real session to set the digest length band.
+3. **Beat / objective system** for the Genesis scene — player-visible objective per beat (checklist-style), Eliana aware of it (not covert), pursued through free conversation, fulfilment detected by adding a field to the existing off-path evaluator (no new classifier call). Failure ends the scene but still consolidates whatever the player genuinely revealed. An earlier "beat engine" design (dormant/proposed/locked phases, `BEAT_REGISTRY`, choice resolution) was explicitly rejected — do not build that one.

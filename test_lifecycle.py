@@ -4,8 +4,9 @@ launch is mocked so Steam is never actually opened."""
 import os, sys, asyncio, time, json, tempfile, pathlib
 os.environ.setdefault("ELIANA_HISTORY_PERSIST", "0")
 # lifecycle timing test — keep the off-path evaluator on the default
-# (openai / gpt-5.6-terra; see test_evaluator_model.py). Overridable.
-os.environ.setdefault("ELIANA_EVALUATOR_MODEL", "terra")
+# (grok-reasoning / grok-4.3 while OpenAI is credit-blocked; see
+# test_evaluator_model.py). Overridable.
+os.environ.setdefault("ELIANA_EVALUATOR_MODEL", "grok-reasoning")
 sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
 
 # ── isolate ALL persistent stores into a temp dir so a test run never

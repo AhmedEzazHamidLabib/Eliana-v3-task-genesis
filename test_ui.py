@@ -10,7 +10,7 @@ still runs end to end.
 
 Two checks that genuinely require a captured provider request
 (PROMPT inspector tab, historical prompt snapshot) do ONE real conversational
-call each on `terra` (gpt-5.6-terra); skipped with a note if OPENAI_API_KEY is absent.
+call each on the conversational default (`grok-fast`); skipped if XAI_API_KEY is absent.
 
 Run:  python test_ui.py
 """
@@ -18,7 +18,7 @@ import os, sys, json, time, asyncio, tempfile, pathlib, threading, re
 
 os.environ.setdefault("ELIANA_HISTORY_PERSIST", "0")
 os.environ.setdefault("ELIANA_CONTEXT_NO_MEMORY", "1")
-os.environ.setdefault("ELIANA_EVALUATOR_MODEL", "terra")
+os.environ.setdefault("ELIANA_EVALUATOR_MODEL", "grok-reasoning")
 sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
 
 # ── isolate every persistent store (incl. the affect layer) ──
@@ -43,7 +43,7 @@ import eliana_evaluator as EV
 
 BASE = f"http://{eliana_ui.UI_HOST}:{eliana_ui.UI_PORT}"
 WS = f"ws://{eliana_ui.UI_HOST}:{eliana_ui.UI_PORT}/ws"
-HAVE_API = bool(os.getenv("OPENAI_API_KEY"))
+HAVE_API = bool(os.getenv("XAI_API_KEY"))   # any working provider for the ONE real PROMPT-tab call
 
 fails = 0
 
@@ -121,7 +121,7 @@ async def get_json(client, path):
 
 # ── the run ──────────────────────────────────────────────────────────────
 async def main():
-    ec.set_conversational_model("terra")
+    ec.set_conversational_model("grok-fast")
     ec.stream_model = _fake_stream
     EV.run_evaluator = _fake_eval
 
@@ -305,7 +305,7 @@ async def main():
                   not re.search(r"sk-(?:proj-|ant-)|\bbearer\s+[a-z0-9._\-]{20,}", pblob))
             ec.stream_model = _fake_stream
         else:
-            print("  (skipped — no OPENAI_API_KEY; PROMPT tab needs a real provider request)")
+            print("  (skipped — no XAI_API_KEY; PROMPT tab needs a real provider request)")
 
         # ═══ 12. historical turn preserves its own state snapshot ═══
         print("\n### historical snapshot integrity")

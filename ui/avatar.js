@@ -698,6 +698,17 @@
       this.rimEl = rim; this.shadeEl = shade; this.coolEl = cool;
     }
     setReducedMotion(b) { this.rm = !!b; }
+    // Swap ONLY the portrait image for a narrative mode (e.g. Eden). `url` null
+    // restores the manifest's base asset. Nothing else changes — same figure
+    // element, same pose contract, same CSS framing. frame() only ever sets
+    // transform/opacity/filter, so a one-time backgroundImage swap sticks.
+    setPortrait(url) {
+      if (!this.el) return;
+      const src = url || this.manifest.asset;
+      this._activeAsset = src;
+      this.el.style.backgroundImage = `url("${src}")`;
+      if (this.root) this.root.dataset.asset = src;
+    }
     destroy() {
       if (this.root && this.root.parentNode) this.root.parentNode.removeChild(this.root);
       this.root = this.el = this.rimEl = this.shadeEl = this.coolEl = null;
@@ -913,6 +924,7 @@
       r.setReducedMotion(this._pendingRM);
       this.renderer = r;
       this.controller.setRenderer(r);
+      if (this._pendingPortrait && r.setPortrait) r.setPortrait(this._pendingPortrait);
       this.start();
     }
     start() { if (!this._raf) { this._last = performance.now(); this._raf = requestAnimationFrame(this._loop); } }
@@ -927,6 +939,13 @@
     setState(s) { this.controller.setState(s); }
     setAudioLevel(x) { this.controller.setAudioLevel(x); }
     setReducedMotion(b) { this._pendingRM = !!b; this.controller.setReducedMotion(b); if (this.renderer) this.renderer.setReducedMotion(b); }
+    // Narrative-mode portrait swap. Passthrough to the active renderer if it
+    // supports it (ImagePortraitRenderer does); no-op on the SVG/canvas
+    // fallbacks. `url` null restores the base portrait.
+    setPortrait(url) {
+      this._pendingPortrait = url || null;
+      if (this.renderer && this.renderer.setPortrait) this.renderer.setPortrait(url || null);
+    }
     async swapRenderer(renderer) {
       if (this.renderer && this.renderer.destroy) this.renderer.destroy();
       if (renderer.init) await renderer.init(this.mount);

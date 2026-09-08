@@ -130,6 +130,22 @@ body{overflow:hidden;font-family:var(--serif)}
 }
 @keyframes cutscene-pulse{0%,100%{opacity:.32}50%{opacity:.82}}
 
+/* ── Skip Intro — persistent through playback, top-right ── */
+.skip-intro{
+  position:absolute;top:4vh;right:4vw;z-index:6;
+  font-family:var(--serif-display);font-size:10.5px;letter-spacing:.18em;text-transform:uppercase;
+  color:rgba(255,255,255,.5);background:rgba(0,0,0,.35);
+  border:1px solid rgba(255,255,255,.18);border-radius:999px;
+  padding:6px 15px;cursor:pointer;backdrop-filter:blur(2px);
+  transition:color .2s,border-color .2s,background .2s;
+}
+.skip-intro:hover{color:var(--gold-bright);border-color:rgba(238,203,132,.5);background:rgba(0,0,0,.55)}
+.skip-intro:focus-visible{outline:1px solid var(--gold-bright);outline-offset:2px}
+/* redundant on the end screen (clicking anywhere already returns to Eden) —
+   hidden via CSS so the panel/advance state machine stays untouched */
+.stage[data-screen="end"] .skip-intro,
+.stage[data-screen="loading"] .skip-intro{display:none}
+
 /* ── missing-asset banner (dev signal, never blocks playback) ── */
 .missing-badge{
   position:absolute;left:0;right:0;bottom:0;

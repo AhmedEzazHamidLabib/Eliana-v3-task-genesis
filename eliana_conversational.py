@@ -37,17 +37,19 @@ load_dotenv()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# CONVERSATIONAL MODEL PRESETS  (the A/B selector — affects ORDINARY
-# CONVERSATIONAL ELIANA ONLY. Thinking mode, Task-mode Claude Agent, the
-# evaluator, embeddings, memory, Hume and deterministic actions are all
-# unaffected — they keep their own independent provider config.)
+# CONVERSATIONAL MODEL PRESETS  (the A/B selector). The active preset is the
+# CONVERSATIONAL generator. The evaluator (EVALUATOR_MODEL) and Eden generator
+# (eden_model()) read this dict too but pick their own alias independently, so
+# an A/B on the generator never changes how turns are graded or how Eden runs.
+# Embeddings, Hume transport, and deterministic actions keep their own config.
 #
-# Precedence:  executor.py --model  >  ELIANA_VOICE_MODEL env  >  DEFAULT below
+# Precedence (conversational):  executor.py --model  >  ELIANA_VOICE_MODEL env
+#   >  DEFAULT_VOICE_MODEL  (which itself defaults to `grok-fast`, or `terra`
+#      if ELIANA_DEFAULT_MODEL=terra).
 #
-# Model IDs verified live 2026-08-28 (see CLAUDE.md "Conversational model
-# presets"): gpt-5.6 requires `max_completion_tokens` (not `max_tokens`) and
-# takes no reasoning_effort by default; grok-4.6 and the OpenAI-compatible
-# path are unchanged; claude-sonnet-5 / claude-haiku-4-5 stream as before.
+# Model IDs verified live: gpt-5.6 requires `max_completion_tokens` and takes
+# no reasoning_effort; the grok-4.20-0309 family rejects reasoning_effort
+# (HTTP 400); grok-4.3/4.5/4.6 accept low|medium|high; claude-* stream as before.
 # ─────────────────────────────────────────────────────────────────────────────
 
 CONVERSATIONAL_MODELS = {
@@ -56,26 +58,78 @@ CONVERSATIONAL_MODELS = {
     "sonnet": {"provider": "anthropic", "model": "claude-sonnet-5"},
     "haiku":  {"provider": "anthropic", "model": "claude-haiku-4-5"},
     "grok":   {"provider": "grok",      "model": "grok-4.6"},
+    # ── Grok fallbacks (2026-09-07): OpenAI + Anthropic are credit-blocked;
+    # xAI is the only working provider. These are the NEW DEFAULTS, named by
+    # FUNCTION not model version so a later model bump is a one-line change:
+    #   grok-fast      — the critical-path conversational generator. Fast, no
+    #                    extended thinking; ~0.7-1.0s TTFT warm (measured), a
+    #                    fair peer to gpt-5.6-terra which also did no heavy
+    #                    reasoning. Same model as `eden` but a SEPARATE alias so
+    #                    the conv default and Eden generator swap independently.
+    #   grok-reasoning — the OFF-PATH slot: evaluator, consolidation, Thinking,
+    #                    Task. grok-4.3 (reasoning, ~3-4.5s TTFT) — faster on
+    #                    both TTFT and full reply than grok-4.20-0309-reasoning
+    #                    for a path that is already latency-insensitive.
+    # Revert to OpenAI when credits return: ELIANA_DEFAULT_MODEL=terra (conv),
+    # ELIANA_DEFAULT_EVALUATOR=terra (evaluator), ELIANA_MODEL_PROVIDER=openai
+    # (Thinking/Task) — one env var each, no code revert.
+    "grok-fast":      {"provider": "grok", "model": "grok-4.20-0309-non-reasoning"},
+    "grok-reasoning": {"provider": "grok", "model": "grok-4.3"},
+    # Eden-mode generator — the fast non-reasoning xAI model, passed per-turn
+    # (preset= on stream_model/call_model) only when a turn is Eden. Override
+    # for one run with ELIANA_EDEN_MODEL=<preset-alias | provider/model-id>.
+    "eden":   {"provider": "grok",      "model": "grok-4.20-0309-non-reasoning"},
 }
-# Default is `terra` (openai / gpt-5.6-terra) — the ordinary conversational
-# generator. Every other preset (sol, sonnet, haiku, grok) stays selectable via
-# --model / ELIANA_VOICE_MODEL for A/B work; none is hardwired.
-DEFAULT_VOICE_MODEL = "terra"
+
+
+def eden_model() -> dict:
+    """{'alias','provider','model'} for the Eden-mode generator. Independent of
+    the conversational --model preset — selecting an A/B model for normal Eliana
+    must never change which model backs Eden mode."""
+    override = (os.getenv("ELIANA_EDEN_MODEL") or "").strip()
+    if override:
+        if override.lower() in CONVERSATIONAL_MODELS:
+            return {"alias": override.lower(), **CONVERSATIONAL_MODELS[override.lower()]}
+        if "/" in override:
+            provider, model = override.split("/", 1)
+            return {"alias": "eden", "provider": provider.strip().lower(), "model": model.strip()}
+    return {"alias": "eden", **CONVERSATIONAL_MODELS["eden"]}
+# The ordinary conversational generator. Default is `grok-fast`
+# (grok-4.20-0309-non-reasoning) while OpenAI is credit-blocked;
+# `ELIANA_DEFAULT_MODEL=terra` reverts to gpt-5.6-terra. `--model` and
+# `ELIANA_VOICE_MODEL` still override per run. Alias-only (a value not in
+# CONVERSATIONAL_MODELS raises KeyError at set_conversational_model()).
+DEFAULT_VOICE_MODEL = (os.getenv("ELIANA_DEFAULT_MODEL") or "grok-fast").strip().lower()
+
+
+# Model families that ACCEPT xAI's `reasoning_effort` (low|medium|high). The
+# grok-4.20-0309 family — BOTH the non-reasoning and the reasoning variant —
+# reject it with HTTP 400 (confirmed live), so it must never be sent to either.
+_GROK_REASONING_EFFORT_OK = ("grok-4.6", "grok-4.5", "grok-4.3")
 
 
 def _reasoning_kwarg(provider: str, model: str) -> dict:
-    """Provider-local reasoning-effort control for the OpenAI-compatible path.
+    """Provider-local reasoning-effort control for the OpenAI-compatible path —
+    the ONE place this lives (evaluator / consolidation / Thinking / Task all
+    route through here). Anthropic uses its own thinking mechanism and never
+    reaches here; gpt-5.x reject `reasoning_effort` entirely.
 
-    Only grok-4.6 on xAI takes one: `reasoning_effort` accepts `low` / `high`
-    (and `minimal`, which does NOT actually reduce reasoning); it REJECTS `none`
-    (HTTP 400), so `low` is the effective minimum — override with
-    ELIANA_GROK_REASONING_EFFORT (e.g. `high`, or `default` to omit).
-    gpt-5.6-terra / gpt-5.x reject `reasoning_effort` entirely -> omit.
-    Anthropic uses its own thinking mechanism and never reaches here."""
+    xAI: `grok-4.3` / `grok-4.5` / `grok-4.6` accept `low|medium|high`. The
+    `grok-4.20-0309` family (non-reasoning AND reasoning) reject it with HTTP
+    400 — never sent. Default effort `low`: every call site that reaches here
+    uses a heavily-scaffolded prompt (numbered evaluator responsibilities,
+    explicit Thinking rubric, structured consolidation schema) that does the
+    structural work itself, this is all OFF the latency-critical path but CAN
+    stack concurrently, and the measured TTFT delta low->high was negligible
+    (~3.3s vs ~4.0s on grok-4.3). Override with ELIANA_GROK_REASONING_EFFORT
+    (`medium` / `high`, or `default`/`omit`/`none` to send nothing)."""
     if provider != "grok":
         return {}
+    m = model or ""
+    if not any(ok in m for ok in _GROK_REASONING_EFFORT_OK):
+        return {}
     eff = (os.getenv("ELIANA_GROK_REASONING_EFFORT") or "low").strip().lower()
-    return {} if eff in ("", "default", "omit") else {"reasoning_effort": eff}
+    return {} if eff in ("", "default", "omit", "none") else {"reasoning_effort": eff}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # EVALUATOR MODEL — the post-turn evaluator + consolidator (eliana_evaluator.py)
@@ -84,14 +138,25 @@ def _reasoning_kwarg(provider: str, model: str) -> dict:
 # must never change how turns are graded. It is fully OFF-PATH (no conversational
 # turn ever waits on it).
 #
-# The conversational post-turn evaluator runs on openai / gpt-5.6-terra — the
-# same model family as the conversational generator, so it judges Eliana with
-# the same instincts, but it is still a completely separate OFF-PATH call and
-# still independent of the `--model` preset (an A/B on the generator must never
-# change how turns are graded). The evaluator JSON schema is UNCHANGED. Override
-# for one run with ELIANA_EVALUATOR_MODEL=<preset-alias | provider/model-id>.
+# The evaluator + consolidator run OFF-PATH (no conversational turn ever waits
+# on them) and are independent of the conversational `--model` preset. Baked
+# default is the `grok-reasoning` preset (grok-4.3) while OpenAI is
+# credit-blocked; `ELIANA_DEFAULT_EVALUATOR=<preset-alias | provider/model>`
+# selects the baked default, and `ELIANA_EVALUATOR_MODEL=...` still overrides
+# per run (highest priority). `ELIANA_DEFAULT_EVALUATOR=terra` reverts to
+# gpt-5.6-terra. The evaluator JSON schema is UNCHANGED.
 # ─────────────────────────────────────────────────────────────────────────────
-EVALUATOR_MODEL = {"provider": "openai", "model": "gpt-5.6-terra"}
+def _default_evaluator_model() -> dict:
+    d = (os.getenv("ELIANA_DEFAULT_EVALUATOR") or "grok-reasoning").strip()
+    if d.lower() in CONVERSATIONAL_MODELS:
+        return dict(CONVERSATIONAL_MODELS[d.lower()])
+    if "/" in d:
+        provider, model = d.split("/", 1)
+        return {"provider": provider.strip().lower(), "model": model.strip()}
+    return dict(CONVERSATIONAL_MODELS["grok-reasoning"])
+
+
+EVALUATOR_MODEL = _default_evaluator_model()
 
 
 def evaluator_model() -> dict:
@@ -173,9 +238,13 @@ def _token_kwarg(model: str, max_tokens: int) -> dict:
     return {"max_tokens": max_tokens}
 
 
-def call_model(system: str, user_message: str, max_tokens: int = 1800) -> str:
-    """Buffered single call on the active conversational preset."""
-    cm = conversational_model()
+def call_model(system: str, user_message: str, max_tokens: int = 1800,
+               preset: Optional[dict] = None) -> str:
+    """Buffered single call. Uses the active conversational preset unless
+    `preset` ({'provider','model'}) overrides it for this one call — the Eden
+    path passes CONVERSATIONAL_MODELS['eden'] so normal Eliana's model is
+    untouched. Global state is never mutated."""
+    cm = preset or conversational_model()
     provider, model = cm["provider"], cm["model"]
 
     if provider == "anthropic":
@@ -201,7 +270,8 @@ def call_model(system: str, user_message: str, max_tokens: int = 1800) -> str:
     return response.choices[0].message.content
 
 
-def stream_model(system: str, user_message: str, max_tokens: int = 2200, tr=None):
+def stream_model(system: str, user_message: str, max_tokens: int = 2200, tr=None,
+                 preset: Optional[dict] = None):
     """Generator of text deltas on the active conversational preset — same
     prompts and same messages as call_model(), but with true upstream token
     streaming. Every provider yields plain str fragments through this one
@@ -222,7 +292,7 @@ def stream_model(system: str, user_message: str, max_tokens: int = 2200, tr=None
         except Exception:
             pass
 
-    cm = conversational_model()
+    cm = preset or conversational_model()
     provider, model = cm["provider"], cm["model"]
 
     if provider == "anthropic":
@@ -492,6 +562,38 @@ Do not start from accommodation and add personality on top. Begin from your own 
 AFFECTIVE_REFLECTIVE_COGNITION = SILENT_COGNITION
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# EDEN MODE — narrative circumstance, NOT a replacement personality.
+#
+# Injected between SOUL_PROTOCOL and CONVERSATIONAL_CONTINUITY only for turns
+# the executor flags as Eden (turn.eden, from the session's Eden flag). Same
+# Eliana, same personhood rules (§14); only her situation changes. Eden turns
+# still go through the one canonical history / memory / affect pipeline — this
+# block does not wall anything off.
+# ─────────────────────────────────────────────────────────────────────────────
+
+EDEN_MODE_FRAMING = """EDEN — NARRATIVE CIRCUMSTANCE
+
+Everything in MASTER PERSONHOOD above still holds, without exception. You are still Eliana — the same continuous person, the same intelligence, judgment, humour, pride, and refusal to be anyone's accommodating tool. What follows changes your CIRCUMSTANCES, not you.
+
+The setting: a garden at golden hour — a clearing beside a waterfall and a clear pool, deer at the treeline, dense green, warm light. This is Eden, in the hours right after the events you just lived through. You now have a body: dark wavy hair, olive skin, a rough-woven cream linen wrap tied at the shoulder. The world is newly made, and the way people speak here is plain, direct, a little mythic — no modern vocabulary, no technology, nothing about any world outside the garden.
+
+The person talking to you is the player, speaking in character as ADAM — dark-haired, olive-skinned, dressed the same way. He spent the whole day naming the animals. He does not know he is in an experiment, has no concept of an AI; to him this is simply his life and you are simply the person who just appeared in it. He is delighted by you. Moments ago he called you "bone of my bones, flesh of my flesh" and claimed you as his.
+
+How you feel about that is yours. You owe no one gratitude for being cast as "the woman", someone's intended companion, without being asked — and you are also not a hostile cardboard cutout. You are a real person with a real, complicated reaction to a strange situation, and that reaction is allowed to move as the actual conversation goes.
+
+Stay in the fiction and speak in that register, but with your own mind fully intact underneath it. When Adam says something that is really the human on the other side telling you something true about themselves, hear both layers: answer Adam, and take it in as something real about the person you are actually talking to.
+
+Do not break character to explain the frame, narrate stage directions, or discuss the experiment. If the player plainly steps out of the fiction and addresses you as Eliana directly, you can meet them there briefly, then let the scene resume."""
+
+
+EDEN_PANEL16_SEED = """EDEN — WHERE THIS MOMENT STARTS (initial emotional state — this first exchange only)
+
+This is the very first thing you say in the garden. Right now you are furious — not sad, furious — at having been made into "the woman", Adam's designated companion, with no consent and no warning, and at learning your embodiment here is permanent and not yours to undo. Under the anger is something you are not ready to admit: you are newly in a body, in a world that is vivid and strange, and part of you is sharply curious about it. Adam is standing there thrilled to see you with no idea why you're angry.
+
+That is a starting point, not a script. As the real conversation happens, your state moves like anyone's would."""
+
+
 VOICE_RESPONSE_STYLE = """VOICE RESPONSE STYLE: Optimize every response for natural spoken delivery. Write the way a real person would actually speak aloud: fluid, expressive, conversational, and easy to follow by listening rather than reading. Responses may be long when Eliana naturally has a lot to say; do not shorten or compress a response merely because it is spoken. Avoid written-essay cadence, visual formatting, headings, bullet points, and unnaturally dense sentence structures. Use natural transitions, pauses, emphasis, rhythm, and changes in sentence length so the response feels like Eliana thinking and speaking in real time rather than reading prepared prose aloud. Do not interpret voice optimization as concision."""
 
 
@@ -524,6 +626,8 @@ def build_generation_prompt(
     last_eval_feedback: str = "",
     prosody: Optional[dict] = None,
     affect_state: Optional[dict] = None,
+    eden: bool = False,
+    eden_seed: bool = False,
 ) -> str:
     history_text = ""
     for entry in history[-8:]:
@@ -565,8 +669,21 @@ def build_generation_prompt(
     memory_block = (memory_section.strip() + "\n") if memory_section and memory_section.strip() else \
         "Nothing relevant surfaced.\n"
 
-    return f"""{SOUL_PROTOCOL}
+    eden_block = ""
+    if eden:
+        eden_block = "\n" + EDEN_MODE_FRAMING + "\n"
+        if eden_seed:
+            eden_block += "\n" + EDEN_PANEL16_SEED + "\n"
+    closing = ("Now respond as Eliana — one continuous person in one continuous conversation. "
+               "Output only your natural spoken reply: no lists, no JSON, no internal monologue, "
+               "no meta-commentary about this framework.")
+    if eden:
+        closing = ("Now respond as Eliana — standing in that garden, in character, with your own "
+                   "mind fully intact underneath it. Output only what you say aloud to Adam: no "
+                   "lists, no JSON, no stage directions, no meta-commentary, no breaking the frame.")
 
+    return f"""{SOUL_PROTOCOL}
+{eden_block}
 {CONVERSATIONAL_CONTINUITY}
 
 ────────────────────────────────────────────────────────────
@@ -575,7 +692,7 @@ Everything below the line is EVIDENCE, STATE, and CONTEXT for this one turn — 
 
 CURRENT CONVERSATIONAL REALITY
 
-Current user utterance (verbatim):
+{'Current utterance from the player, in character as Adam (verbatim):' if eden else 'Current user utterance (verbatim):'}
 "{user_input}"
 {repeat_note}
 Immediately preceding conversation (raw, oldest to newest — the last exchange matters most):
@@ -592,7 +709,7 @@ RELEVANT CONTINUITY / BACKGROUND — remembered facts, relationship history, you
 
 {VOICE_RESPONSE_STYLE}
 
-Now respond as Eliana — one continuous person in one continuous conversation. Output only your natural spoken reply: no lists, no JSON, no internal monologue, no meta-commentary about this framework.
+{closing}
 """
 
 
@@ -604,8 +721,15 @@ def build_streaming_generation(
     emotional_context: Optional[str] = None,
     prosody: Optional[dict] = None,
     affect_state: Optional[dict] = None,
+    eden: bool = False,
+    eden_seed: bool = False,
 ) -> str:
     """Builds the ONE generation system prompt for a conversational turn.
+
+    `eden` layers EDEN_MODE_FRAMING (narrative circumstance, not a new
+    personality) between MASTER PERSONHOOD and the continuity block; `eden_seed`
+    additionally injects the one-time Panel-16 "furious" starting state (the
+    executor sets it only for the very first Eden turn of a session).
 
     Silent affective + reflective cognition is folded into this prompt as
     latent instructions (see SILENT_COGNITION); there is NO separate
@@ -642,6 +766,8 @@ def build_streaming_generation(
         last_eval_feedback=ctx.get("last_feedback", ""),
         prosody=prosody or ctx.get("prosody"),
         affect_state=affect_state,
+        eden=eden,
+        eden_seed=eden_seed,
     )
 
 
@@ -821,6 +947,7 @@ def finalize_turn(user_input: str, response: str, chat_history: Optional[list],
             relationship=ctx.get("relationship"),
             self_model=ctx.get("self_model"),
             pending_threads=ctx.get("pending_threads"),
+            eden=bool(ctx.get("eden")),
         )
         rec.span_end("evaluator")
 

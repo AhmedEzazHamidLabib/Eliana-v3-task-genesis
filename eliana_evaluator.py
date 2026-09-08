@@ -653,6 +653,7 @@ def _build_evaluator_input(
     relationship: list | None = None,
     self_model: list | None = None,
     pending_threads: list | None = None,
+    eden: bool = False,
 ) -> str:
     """Every source is given an explicit semantic role so the evaluator does not
     treat background evidence as authority. The MASTER PERSONHOOD block defines
@@ -698,6 +699,28 @@ def _build_evaluator_input(
     if last_evaluation:
         last_feedback = last_evaluation.get("evaluation", {}).get("next_turn_feedback", "") or ""
 
+    eden_text = ""
+    if eden:
+        eden_text = (
+            "\n──────────────────────── EDEN MODE — READ THIS FIRST ─────────────────────\n"
+            "This turn happened inside a fictional narrative frame: a garden ('Eden'), the "
+            "user speaking IN CHARACTER as 'Adam', Eliana answering as herself but in that "
+            "circumstance and a period/mythic register. The fiction is a CONTAINER, not a "
+            "reason to discard evidence:\n"
+            "- When the player, through Adam, reveals something about THEMSELVES — a preference, "
+            "a habit, a value, how they work, what they trust, what they can't stand, how they "
+            "handle conflict or closeness — treat it as REAL first-person self-disclosure from "
+            "the real human and capture it in the USER MODEL / RETRIEVAL MEMORY exactly as you "
+            "would a literal statement. Strip the mythic phrasing; keep the substance. Mark such "
+            "user-model entries provenance 'user_stated'.\n"
+            "- Do NOT store facts that belong only to the fiction (garden geography, that 'Adam "
+            "named the animals', that she was 'made from a rib') as facts about the user.\n"
+            "- Estimate the USER's affect as the real person's affect, same as any turn.\n"
+            "- Judge Eliana's RESPONSE by her normal personhood constitution (responsibility 7). "
+            "The mythic register itself is NOT a generic-assistant failure. Inventing sensory "
+            "garden experience she cannot have (light, water, animals, touch) IS still a "
+            "grounding failure — score it normally.\n")
+
     if prosody:
         top = sorted(prosody.items(), key=lambda kv: kv[1], reverse=True)[:6]
         prosody_text = ", ".join(f"{k}={v:.2f}" for k, v in top) + \
@@ -725,7 +748,7 @@ RECENT CONVERSATION (the local interaction, before this turn):
 
 CURRENT USER MESSAGE (what happened):
 {user_input}
-
+{eden_text}
 ELIANA'S RESPONSE THIS TURN (the behavior being judged):
 {eliana_response}
 
@@ -780,6 +803,7 @@ def run_evaluator(
     relationship: list | None = None,
     self_model: list | None = None,
     pending_threads: list | None = None,
+    eden: bool = False,
 ) -> dict:
     """
     Never raises. On any failure (model call, JSON parsing), prints a short
@@ -797,7 +821,7 @@ def run_evaluator(
             retrieved_user_model, narrative_summary, last_evaluation, soul_protocol,
             prosody=prosody, current_affect=current_affect,
             relationship=relationship, self_model=self_model,
-            pending_threads=pending_threads,
+            pending_threads=pending_threads, eden=eden,
         )
         raw = _call_model(EVALUATOR_PROMPT, evaluator_input, max_tokens=1200)
         data = _extract_json(raw)

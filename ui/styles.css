@@ -572,3 +572,245 @@ pre.code{
   #app.show-panels .col-right{transform:translateX(0)}
   .col-center{grid-row:2}
 }
+
+/* ═══════════════════════════════════════════════════════════════════════
+   GENESIS SCENE  (the first persistent post-Panel-16 gameplay scene)
+
+   A cinematic visual-novel presentation that REPLACES the restyled dashboard
+   when #app[data-eden="1"]. The normal V-Model columns still exist underneath
+   and are reused: `.chat-card` becomes the dialogue box, `.col-right` becomes
+   the floating state card. All backend routing / streaming / panel rendering
+   is unchanged — this is presentation only.
+
+   Layer order (back → front): #genesis(bg → fx → adam → eliana → hud) then,
+   floating above it, the state card and the dialogue box.
+
+   NO emotion→pose mapping here. beat1_adam / beat1_eliana are fixed assets
+   for this beat; idle motion is ambient only, two out-of-phase cycles.
+   ═══════════════════════════════════════════════════════════════════════ */
+:root{ --eden-green:#9cb87e; --eden-moss:#7d8f52; --eden-honey:#e6c98a; --eden-ghost:rgba(156,184,126,.12);
+       --g-gold:#d8b478; --g-gold-bright:#f2dcab; --g-ink:rgba(9,11,7,.86); }
+
+#genesis{ display:none }
+#app[data-eden="1"] #genesis{
+  display:block;position:fixed;inset:0;z-index:1;overflow:hidden;
+  background:#070905;   /* base under the (now-opaque) bg image */
+}
+
+/* ── background environment ── */
+.g-bg{
+  position:absolute;inset:-2.5%;   /* bleed so the slow Ken-Burns never shows an edge */
+  background:url("/ui/genesis_game_assets/backgrounds/bg_riverbank.png") center/cover no-repeat;
+  will-change:transform;
+  animation:g-kenburns 46s ease-in-out infinite alternate;
+  transform:translate3d(var(--g-par-bx,0px),var(--g-par-by,0px),0) scale(1.02);
+}
+/* ── environment liveness: warm godray drift + faint waterfall haze + vignette ── */
+.g-fx{ position:absolute;inset:0;pointer-events:none;
+  background:radial-gradient(120% 90% at 50% 120%, transparent 55%, rgba(0,0,0,.42) 100%),
+             linear-gradient(180deg, rgba(0,0,0,.22), transparent 22%, transparent 72%, rgba(0,0,0,.30)); }
+.g-godray{
+  position:absolute;inset:-20%;
+  background:radial-gradient(closest-side at 82% 8%, rgba(255,224,168,.26), rgba(255,224,168,.06) 45%, transparent 70%);
+  mix-blend-mode:screen;will-change:transform,opacity;
+  animation:g-godray 29s ease-in-out infinite alternate;
+}
+.g-haze{
+  position:absolute;left:38%;top:24%;width:26%;height:44%;
+  background:radial-gradient(closest-side, rgba(226,232,222,.16), transparent 72%);
+  filter:blur(24px);will-change:transform,opacity;
+  animation:g-haze 23s ease-in-out infinite alternate;
+}
+
+/* ── character layers — two INDEPENDENT elements. Position via left/right,
+      size via the img height (viewport-relative → responsive), ambient
+      motion via two nested cycles at different periods so they never sync. ── */
+.g-char{ position:absolute;bottom:0;pointer-events:none;will-change:transform }
+.g-char .g-fig{ display:block;will-change:transform }
+.g-char img{ display:block;width:auto;filter:drop-shadow(0 18px 40px rgba(0,0,0,.5)) }
+
+.g-adam{ left:clamp(-7%, -1vw, 2%);   animation:g-drift-a 17s ease-in-out infinite alternate }
+.g-adam .g-fig{ animation:g-breath-a 5.5s ease-in-out infinite alternate }
+.g-adam img{ height:clamp(360px, 76vh, 98vh) }
+
+/* Eliana pulled in from the far edge so her FACE (the wary expression that
+   makes the scene read) clears the top-right state card. The wide centre gap
+   where the dialogue box sits is preserved; the figures may sit slightly
+   behind the translucent dialogue box — that's intentional VN depth. */
+.g-eliana{ right:clamp(6%, 10vw, 15%);   animation:g-drift-b 13s ease-in-out infinite alternate;
+           animation-delay:-4s }
+.g-eliana .g-fig{ animation:g-breath-b 6.7s ease-in-out infinite alternate; animation-delay:-2.2s }
+.g-eliana img{ height:clamp(380px, 82vh, 100vh) }
+
+@media (min-width:1600px){
+  .g-adam{ left:clamp(-5%, 0vw, 4%) }
+  .g-eliana{ right:clamp(6%, 8vw, 13%) }
+}
+/* when the state card is collapsed, Eliana can breathe back toward the edge */
+#app[data-eden="1"][data-eden-panels="hidden"] .g-eliana{ right:clamp(-4%, 1vw, 4%) }
+
+@keyframes g-kenburns{ from{ transform:translate3d(var(--g-par-bx,0px),var(--g-par-by,0px),0) scale(1.015) }
+                        to { transform:translate3d(calc(var(--g-par-bx,0px) - 6px), calc(var(--g-par-by,0px) + 4px), 0) scale(1.055) } }
+@keyframes g-godray{ 0%{ opacity:.72; transform:translate3d(0,0,0) }
+                     100%{ opacity:1; transform:translate3d(-1.6%, 1%, 0) } }
+@keyframes g-haze{ 0%{ opacity:.5; transform:translate3d(0,0,0) scale(1) }
+                   100%{ opacity:.9; transform:translate3d(3%, -2%, 0) scale(1.08) } }
+/* drift = slow positional/rotational sway (long period) */
+@keyframes g-drift-a{ from{ transform:translate3d(calc(var(--g-par-x,0px)), 0, 0) rotate(-0.18deg) }
+                       to { transform:translate3d(calc(var(--g-par-x,0px) + 0.35%), 0, 0) rotate(0.24deg) } }
+@keyframes g-drift-b{ from{ transform:translate3d(calc(var(--g-par-x,0px)), 0, 0) rotate(0.16deg) }
+                       to { transform:translate3d(calc(var(--g-par-x,0px) - 0.3%), 0, 0) rotate(-0.22deg) } }
+/* breath = tiny vertical rise + micro scale (short period) */
+@keyframes g-breath-a{ from{ transform:translate3d(0,0.5%,0) scale(0.9975) }
+                        to { transform:translate3d(0,-0.7%,0) scale(1.0028) } }
+@keyframes g-breath-b{ from{ transform:translate3d(0,0.45%,0) scale(0.9978) }
+                        to { transform:translate3d(0,-0.6%,0) scale(1.0024) } }
+
+/* ── Genesis HUD — header (top-left). Static flavor text, no systems. ── */
+.g-hud{ position:absolute;inset:0;pointer-events:none;z-index:4 }
+.g-hud-head{ position:absolute;top:clamp(14px,2.4vh,30px);left:clamp(16px,2.6vw,40px) }
+.g-hud-chapter{
+  font-family:var(--serif-display);letter-spacing:.42em;text-transform:uppercase;
+  font-size:clamp(20px,2.4vw,34px);color:var(--g-gold-bright);
+  text-shadow:0 2px 16px rgba(0,0,0,.75);
+}
+.g-hud-daytime{
+  margin-top:5px;padding-top:7px;border-top:1px solid rgba(216,180,120,.4);
+  font-family:var(--serif-display);letter-spacing:.24em;text-transform:uppercase;
+  font-size:clamp(9px,0.86vw,11.5px);color:rgba(242,220,171,.72);
+  text-shadow:0 1px 10px rgba(0,0,0,.7);
+}
+.g-hud-place{
+  margin-top:12px;font-family:var(--serif);font-style:italic;
+  font-size:clamp(13px,1.3vw,18px);color:var(--ivory);
+  text-shadow:0 1px 12px rgba(0,0,0,.8);
+}
+
+/* ── Leave affordance — bottom-left, restrained ── */
+.g-leave{
+  position:absolute;left:clamp(14px,2.4vw,34px);bottom:clamp(14px,2.6vh,30px);z-index:4;
+  pointer-events:auto;font-family:var(--serif-display);
+  font-size:10.5px;letter-spacing:.2em;text-transform:uppercase;
+  color:rgba(242,220,171,.6);background:rgba(9,11,7,.4);
+  border:1px solid rgba(216,180,120,.28);border-radius:999px;
+  padding:7px 16px;cursor:pointer;backdrop-filter:blur(3px);
+  transition:color .2s,border-color .2s,background .2s;
+}
+.g-leave:hover{ color:var(--g-gold-bright);border-color:rgba(242,220,171,.6);background:rgba(9,11,7,.62) }
+
+/* ═══ reuse: the V-Model chrome becomes the scene furniture ═══ */
+#app[data-eden="1"] .col-left{ display:none }
+#app[data-eden="1"]{ grid-template-columns:0 1fr 0 }
+#app[data-eden="1"] .col-center{ background:transparent;padding:0;overflow:visible }
+/* hide the dashboard top bar + bottom strip in the scene */
+#app[data-eden="1"] .top-bar,
+#app[data-eden="1"] .bottom-strip{ display:none }
+
+/* ── dialogue box = the existing .chat-card, floated into the empty centre ── */
+#app[data-eden="1"] .chat-card{
+  position:fixed;left:calc(50% - 3vw);transform:translateX(-50%);
+  bottom:clamp(20px,4.5vh,54px);
+  width:min(580px,40vw);min-width:330px;max-height:min(58vh,540px);
+  z-index:20;
+  background:var(--g-ink);backdrop-filter:blur(7px);
+  border:1px solid rgba(216,180,120,.34);border-radius:16px;
+  box-shadow:0 24px 70px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.04);
+  padding:0 0 12px;
+}
+@media (max-width:1200px){ #app[data-eden="1"] .chat-card{ width:min(660px,74vw) } }
+/* the gold ELIANA nameplate + rule flourish */
+#app[data-eden="1"] .chat-card::before{
+  content:"ELIANA";display:block;
+  margin:0 20px;padding:14px 0 10px;
+  font-family:var(--serif-display);letter-spacing:.34em;font-size:13px;
+  color:var(--g-gold-bright);
+  border-bottom:1px solid rgba(216,180,120,.34);
+  background:linear-gradient(90deg, rgba(216,180,120,.10), transparent 60%);
+}
+#app[data-eden="1"] .transcript{ padding:12px 20px 4px;background:transparent }
+#app[data-eden="1"] .composer{ padding:6px 16px 0 }
+#app[data-eden="1"] .input-wrap{
+  background:rgba(255,255,255,.04);border-color:rgba(216,180,120,.3);
+}
+#app[data-eden="1"] .input-wrap:focus-within{ border-color:rgba(242,220,171,.6);background:rgba(255,255,255,.06) }
+#app[data-eden="1"] #input::placeholder{ color:rgba(242,220,171,.4);font-style:italic }
+#app[data-eden="1"] .day-divider{ display:none }
+
+/* ── state card = the existing .col-right, floated top-right per hud_reference.
+      Compact, content-sized up to a cap; State + User Detection read first,
+      the rest (Sensitivities / Relationship / Evaluator …) scroll below. ── */
+#app[data-eden="1"] .col-right{
+  position:fixed;top:clamp(12px,2vh,18px);right:clamp(10px,1.4vw,16px);
+  width:min(312px,27vw);min-width:270px;
+  z-index:24;padding:0;overflow:hidden;
+  background:var(--g-ink);backdrop-filter:blur(7px);
+  border:1px solid rgba(216,180,120,.34);border-radius:13px;
+  box-shadow:0 20px 56px rgba(0,0,0,.55);
+  transition:transform .32s var(--ease), opacity .32s var(--ease);
+}
+#app[data-eden="1"] #right-live{ overflow-y:auto;max-height:min(56vh,540px);padding:6px 0 8px }
+#app[data-eden="1"] #right-live::-webkit-scrollbar{ width:6px }
+#app[data-eden="1"] #right-live::-webkit-scrollbar-thumb{ background:rgba(216,180,120,.22);border-radius:3px }
+#app[data-eden="1"] .col-right .panel{ background:transparent;border:none;
+  border-bottom:1px solid rgba(216,180,120,.13);margin:0;padding:11px 14px }
+#app[data-eden="1"] .col-right .panel:last-child{ border-bottom:none }
+#app[data-eden="1"] .col-right h3{
+  font-family:var(--serif-display);letter-spacing:.15em;text-transform:uppercase;
+  font-size:10.5px;color:var(--g-gold-bright);margin-bottom:7px;
+}
+#app[data-eden="1"] .col-right .panel-tag{ color:var(--g-gold);border-color:rgba(216,180,120,.4) }
+#app[data-eden="1"] .col-right .emo-split{ grid-template-columns:1fr 104px }
+#app[data-eden="1"] .col-right .radar{ max-width:104px }
+
+/* collapse: slide the card off-screen right, leave only the edge tab.
+   The tab is a top-level fixed element pinned to the viewport right edge. */
+.g-panel-tab{ display:none }
+#app[data-eden="1"] .g-panel-tab{
+  display:flex;align-items:center;justify-content:center;
+  position:fixed;z-index:26;
+  top:clamp(24px,3.4vh,40px);right:0;
+  width:26px;height:46px;
+  background:var(--g-ink);color:var(--g-gold-bright);
+  border:1px solid rgba(216,180,120,.34);border-right:none;
+  border-radius:9px 0 0 9px;cursor:pointer;font-size:11px;
+  backdrop-filter:blur(7px);
+  transition:right .32s var(--ease);
+}
+#app[data-eden="1"] .g-panel-tab:hover{ color:#fff;border-color:rgba(242,220,171,.7) }
+/* expanded: tab sits just left of the card with a small gap */
+#app[data-eden="1"]:not([data-eden-panels="hidden"]) .g-panel-tab{
+  right:calc(min(312px,27vw) + clamp(10px,1.4vw,16px) + 4px);
+}
+#app[data-eden="1"]:not([data-eden-panels="hidden"]) .g-panel-tab::after{ content:"\25B6" }  /* ▶ collapse */
+#app[data-eden="1"][data-eden-panels="hidden"] .g-panel-tab::after{ content:"\25C0" }          /* ◀ expand */
+#app[data-eden="1"][data-eden-panels="hidden"] .col-right{
+  transform:translateX(calc(100% + 28px));opacity:0;pointer-events:none;
+}
+
+.panels-toggle[hidden]{ display:none }
+.eden-exit[hidden]{ display:none }
+
+/* onboarding side-nav links (on the NON-Eden dashboard) */
+.onboarding-link[hidden],.onboarding-replay[hidden]{ display:none }
+.onboarding-link[data-resume="1"]{ color:var(--eden-green) }
+.onboarding-link[data-resume="1"] .sn-ico{ color:var(--eden-green);opacity:1 }
+.onboarding-replay{
+  display:block;padding:2px 14px 8px 39px;margin-top:-4px;
+  font-family:var(--serif);font-size:11.5px;letter-spacing:.03em;
+  color:var(--text-faint);text-decoration:none;transition:color .2s;
+}
+.onboarding-replay:hover{ color:var(--gold-bright) }
+
+/* per-message marker inside the dialogue box */
+#app[data-eden="1"] .msg.msg-eden .msg-body{
+  border-color:rgba(216,180,120,.26);background:rgba(216,180,120,.06);
+  box-shadow:inset 3px 0 0 var(--g-gold);
+}
+#app[data-eden="1"] .msg.msg-eden.assistant .msg-body{ color:#efe7d2 }
+.msg-meta .mode.EDEN{ color:var(--g-gold) }
+.msg-meta .as-adam,.msg-meta .in-eden{ color:var(--g-gold);font-style:italic;opacity:.85 }
+
+@media (prefers-reduced-motion: reduce){
+  .g-bg,.g-godray,.g-haze,.g-char,.g-char .g-fig{ animation:none !important }
+  .g-bg{ transform:scale(1.02) }
+}

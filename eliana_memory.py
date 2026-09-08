@@ -1078,6 +1078,7 @@ _MEMORY_SCOPE_PATHS = (
 # derived working-state files.
 _ALL_SCOPE_PATHS = _MEMORY_SCOPE_PATHS + (
     CANONICAL_HISTORY_PATH, SESSION_CAPSULES_PATH, THINKING_STATE_PATH, LAST_EVAL_PATH,
+    MEMORY_DIR / "eden_mode.json",   # Eden-mode session flag (executor sidecar)
 )
 
 _WIPE_SCOPES = {"memories": _MEMORY_SCOPE_PATHS, "all": _ALL_SCOPE_PATHS}

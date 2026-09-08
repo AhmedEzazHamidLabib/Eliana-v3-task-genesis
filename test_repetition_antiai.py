@@ -146,7 +146,7 @@ hard("run_evaluator JSON keys unchanged",
 print(f"\n(Part 1: {fails} failure(s))")
 
 # ══════════════════════ PART 2 — real evaluator ══════════════════════
-if not os.getenv("OPENAI_API_KEY"):
+if ec.evaluator_model()["provider"] != "openai" or not os.getenv("OPENAI_API_KEY"):
     print("\n### PART 2 skipped (no OPENAI_API_KEY)\n")
     print("ALL PASS" if fails == 0 else f"{fails} FAILURE(S)")
     sys.exit(0 if fails == 0 else 1)

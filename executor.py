@@ -756,7 +756,11 @@ class TurnContext:
                  # explicit THINKING-mode escalation (mid-response regime switch)
                  "escalation_objective",
                  # canonical-history turn ids this request produced (provenance)
-                 "canonical_user_id", "canonical_assistant_id")
+                 "canonical_user_id", "canonical_assistant_id",
+                 # Eden mode: freeform in-character conversation, Grok-backed.
+                 # Set from state.eden in _dispatch_user_turn; drives preset +
+                 # system-prompt framing + the EDEN canonical mode tag.
+                 "eden")
 
     def __init__(self, text, *, request_id=None, prosody=None,
                  is_bootstrap=False, source="voice"):
@@ -795,6 +799,7 @@ class TurnContext:
         self.escalation_objective = None
         self.canonical_user_id = None
         self.canonical_assistant_id = None
+        self.eden = False
 
 
 def register_incoming_turn(state: "ElianaState", turn: TurnContext) -> TurnContext:
@@ -1073,7 +1078,7 @@ def apply_force_interrupt(state: "ElianaState", turn: "TurnContext") -> "TurnCon
         prev.pump.cancel()
     if prev.pending_eval is not None and not prev.pending_eval.done():
         prev.pending_eval.cancel()
-    if not prev.committed and (prev.route or "CONVERSATIONAL") == "CONVERSATIONAL":
+    if not prev.committed and (prev.route or "CONVERSATIONAL") in ("CONVERSATIONAL", "EDEN"):
         frag = _delivered_fragment(prev)
         if frag:
             try:
@@ -1378,6 +1383,52 @@ async def run_task_turn(turn: "TurnContext", session: Session, state: "ElianaSta
             "executed": executed, "exec_result": exec_result or ""}
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# EDEN MODE session flag — small sidecar so the "an Eden conversation is
+# underway" state survives a backend restart. It is per-session working state,
+# not curated memory: New Session / Clear Session / Clear All reset it, and
+# eliana_memory.wipe("all") deletes the file.
+# ─────────────────────────────────────────────────────────────────────────────
+_EDEN_STATE_PATH = Path(__file__).resolve().parent / "eliana_memory" / "eden_mode.json"
+
+
+def _load_eden_state() -> dict:
+    try:
+        d = json.loads(_EDEN_STATE_PATH.read_text(encoding="utf-8"))
+        return {"active": bool(d.get("active")),
+                "started_at": d.get("started_at") if isinstance(d.get("started_at"), (int, float)) else None}
+    except Exception:
+        return {"active": False, "started_at": None}
+
+
+def _persist_eden(state: "ElianaState") -> None:
+    try:
+        _EDEN_STATE_PATH.parent.mkdir(exist_ok=True)
+        _EDEN_STATE_PATH.write_text(json.dumps(state.eden), encoding="utf-8")
+    except Exception as e:  # noqa: BLE001 — never fatal
+        print(f"[eden] state persist failed (non-fatal): {e}", flush=True)
+
+
+def enter_eden(state: "ElianaState") -> dict:
+    """Enter Eden mode on the current session. Does NOT rotate, clear, or
+    consolidate — the canonical conversation is untouched. Idempotent."""
+    if not state.eden.get("started_at"):
+        state.eden["started_at"] = _time.time()
+    state.eden["active"] = True
+    _persist_eden(state)
+    print(f"[eden] entered (started_at={state.eden['started_at']})", flush=True)
+    return dict(state.eden)
+
+
+def exit_eden(state: "ElianaState") -> dict:
+    """Leave Eden mode back to normal chat. Tears down NOTHING — `started_at`
+    is kept so the same in-progress Eden conversation can be resumed later."""
+    state.eden["active"] = False
+    _persist_eden(state)
+    print("[eden] exited (conversation preserved for resume)", flush=True)
+    return dict(state.eden)
+
+
 class ElianaState:
     """
     Everything one running Eliana-JARVIS process needs to carry between
@@ -1447,6 +1498,16 @@ class ElianaState:
         # regardless of reconnect timing or canonical-history state.
         self.greeting_emitted: bool = False
 
+        # Eden mode: a per-SESSION flag (not a separate concurrent session).
+        # {"active": bool, "started_at": float|None}. `active` toggles as the
+        # player enters/leaves Eden; `started_at` (set once, on first entry)
+        # marks that an Eden conversation exists so the UI can offer "resume"
+        # instead of replaying the cutscene. Mirrored to
+        # eliana_memory/eden_mode.json so it survives a backend restart.
+        # Reset by New Session / Clear Current Session / Clear All (via
+        # _reset_transient) — those end or discard the conversation it points at.
+        self.eden: dict = _load_eden_state()
+
     # ── read-only compat views over the canonical ledger ──────────────
     # These derive from self.history — the single source of truth. Anything
     # that used to MUTATE state.*_history now commits through self.history
@@ -1483,6 +1544,10 @@ class ElianaState:
         self.turn_ledger.clear()
         self.active_turn = None
         self.pending_post_turn = None
+        # Eden is per-session working state — a rotate/clear/wipe ends or
+        # discards the conversation the "resume" marker points at.
+        self.eden = {"active": False, "started_at": None}
+        _persist_eden(self)
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -1711,19 +1776,22 @@ async def _pump_conversational(turn: TurnContext, state: ElianaState, system_pro
     memory. Commits the turn (history + off-path evaluator) on NATURAL
     completion only — never when superseded or force-interrupted."""
     ec = eliana_conversational
-    _cm = ec.conversational_model()
+    # Eden turns use the FAST Grok preset for THIS call only (preset= keeps
+    # global conversational_model() — normal Eliana's model — untouched).
+    _preset = ec.eden_model() if getattr(turn, "eden", False) else None
+    _cm = _preset or ec.conversational_model()
     # The pump is a detached task; bind its trace calls explicitly rather
     # than relying on the ContextVar propagating intact across create_task.
     tr = trace.bind(turn.trace)
     tr.span_start("final_llm", streamed=True, max_tokens=2200,
-                  model_alias=_cm["alias"], provider=_cm["provider"], model=_cm["model"])
+                  model_alias=_cm.get("alias"), provider=_cm["provider"], model=_cm["model"])
     tr.mark("final_llm.dispatch")   # pump coroutine reached the stream call
 
     def _open_stream():
         # pass the bound trace for the TTFT-split marks; tolerate a stream_model
-        # (e.g. a test double) that doesn't accept the optional 4th arg.
+        # (e.g. a test double) that doesn't accept the optional args.
         try:
-            return ec.stream_model(system_prompt, turn.raw_text, 2200, tr)
+            return ec.stream_model(system_prompt, turn.raw_text, 2200, tr, preset=_preset)
         except TypeError:
             return ec.stream_model(system_prompt, turn.raw_text, 2200)
 
@@ -1762,11 +1830,12 @@ def _commit_conversational(turn: TurnContext, state: ElianaState, response: str)
     if turn.committed:
         return
     ec = eliana_conversational
+    _mode = turn.route if getattr(turn, "route", None) in ("CONVERSATIONAL", "EDEN") else "CONVERSATIONAL"
     state.turn_version += 1
     turn.turn_version = state.turn_version
-    _commit_user_turn(turn, state, mode="CONVERSATIONAL")
+    _commit_user_turn(turn, state, mode=_mode)
     try:
-        a = state.history.commit_assistant(response, mode="CONVERSATIONAL",
+        a = state.history.commit_assistant(response, mode=_mode,
                                            request_ids=[turn.request_id])
         turn.canonical_assistant_id = a.id
     except Exception as e:
@@ -1816,8 +1885,15 @@ async def _run_conversational(turn: TurnContext, state: ElianaState):
             yield d
         return
 
-    turn.route = "CONVERSATIONAL"
-    trace.mark("route.forced", mode="CONVERSATIONAL")
+    eden = bool(getattr(turn, "eden", False))
+    turn.route = "EDEN" if eden else "CONVERSATIONAL"
+    # Panel-16 "furious" seed fires EXACTLY ONCE — only when no EDEN assistant
+    # turn exists yet in this session's canonical ledger. A later resume (Eden
+    # turns already present) never re-fires it; her state is carried forward by
+    # canonical history + eliana_affect like any conversation.
+    eden_seed = eden and not any(
+        (t.mode or "") == "EDEN" and t.role == "assistant" for t in state.history.turns)
+    trace.mark("route.forced", mode=turn.route, eden_seed=eden_seed)
     _ensure_loop_monitor()
     _tr = trace.bind(turn.trace)
     _loop_lag_read_reset()   # start a fresh lag window for this turn's pre-gen
@@ -1829,16 +1905,21 @@ async def _run_conversational(turn: TurnContext, state: ElianaState):
     _tr.mark("ctx.dispatch", crit_pool=_pool_stats(_CRIT_EXECUTOR),
              offpath_pool=_pool_stats(_OFFPATH_EXECUTOR),
              threads=threading.active_count())
+    # Eden mode shares the CONVERSATIONAL context universe exactly (same budget,
+    # same retrieval, one memory universe) — only the canonical turn tag, the
+    # model preset, and the prompt framing differ. Context build stays on the
+    # crit pool (2B.7 invariant).
     bundle = await _crit_to_thread(_make_context, "CONVERSATIONAL", turn, state)
     _tr.mark("ctx.resumed", loop_lag_ms=_loop_lag_read_reset())
     if not _committed(turn):     # superseded during retrieval -> leave no trace
         return
-    _commit_user_turn(turn, state, mode="CONVERSATIONAL")
+    _commit_user_turn(turn, state, mode=turn.route)
     _log_context(bundle)
     # carry prosody into the off-path finalize so the evaluator's USER-affect
     # estimate can use it (prosody lives on bundle.prosody, not bundle.retrieved)
     turn.ctx = dict(bundle.retrieved or {})
     turn.ctx["prosody"] = bundle.prosody
+    turn.ctx["eden"] = eden   # off-path evaluator mines Eden turns as REAL self-disclosure
     turn.history_snapshot = bundle.history_pairs
     _tr_pa = trace.bind(turn.trace)
     _tr_pa.mark("prompt_assembly.dispatch", crit_pool=_pool_stats(_CRIT_EXECUTOR),
@@ -1850,6 +1931,7 @@ async def _run_conversational(turn: TurnContext, state: ElianaState):
             turn.raw_text, bundle.history_pairs,
             {"memory_section": bundle.memory_section, "last_feedback": bundle.evaluator_feedback},
             bundle.sensitivities, None, bundle.prosody, bundle.affect,
+            eden, eden_seed,
         )
     finally:
         _tr_pa.span_end("prompt_assembly")
@@ -2209,6 +2291,18 @@ async def _dispatch_user_turn(turn: TurnContext, session: Session, state: Eliana
                 yield d
             return
 
+        # ── Eden mode: freeform in-character conversation, Grok-backed. A
+        # session flag, not a separate session. Skips intent escalation
+        # entirely — Eden turns never trigger Task/Thinking or machine actions;
+        # they flow through the SAME _run_conversational -> canonical history /
+        # memory / affect pipeline, tagged mode="EDEN". ──
+        if getattr(state, "eden", None) and state.eden.get("active"):
+            turn.eden = True
+            trace.mark("route.forced", mode="EDEN")
+            async for d in _run_conversational(turn, state):
+                yield d
+            return
+
         # ── DEFAULT: conversational. Local deterministic escalation only —
         # NO classifier LLM. ──
         trace.span_start("intent_detector")
@@ -2384,7 +2478,13 @@ if __name__ == "__main__":
         print(f"Unknown conversational model preset {e.args[0]!r}.\nAvailable: {_avail}")
         sys.exit(2)
     print(f"[MODEL] Conversational: {_alias} -> {_preset['provider']} / {_preset['model']}")
-    print("[MODEL] (Thinking, Task/Claude-Agent, evaluator, embeddings, deterministic actions unaffected)")
+    _evm = eliana_conversational.evaluator_model()
+    print(f"[MODEL] Evaluator/consolidation: {_evm['provider']} / {_evm['model']}   "
+          f"Thinking/Task: {eliana_thinking.MODEL_PROVIDER} / "
+          f"{eliana_thinking.GROK_MODEL if eliana_thinking.MODEL_PROVIDER == 'grok' else eliana_thinking.OPENAI_MODEL if eliana_thinking.MODEL_PROVIDER == 'openai' else eliana_thinking.CLAUDE_MODEL}")
+    print("[MODEL] (2026-09-07: OpenAI + Anthropic credit-blocked -> Grok defaults; "
+          "revert: ELIANA_DEFAULT_MODEL / ELIANA_DEFAULT_EVALUATOR / ELIANA_MODEL_PROVIDER. "
+          "Embeddings: OpenAI attempt -> lexical fallback, unchanged.)")
 
     if "--voice" in sys.argv:
         asyncio.run(main_voice())

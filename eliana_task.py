@@ -51,13 +51,27 @@ load_dotenv()
 
 
 # ─────────────────────────────────────────────────────────────────────────
-# PROVIDER CONFIGURATION — edit here to switch backends
+# PROVIDER CONFIGURATION
+# Default is `grok` (grok-4.3) while OpenAI + Anthropic are credit-blocked.
+# Revert with ELIANA_MODEL_PROVIDER=openai (or claude), one env var. The grok
+# model id is ELIANA_GROK_MODEL (was the invalid "grok-4-latest"). Task
+# planning is not on the conversational latency-critical path.
 # ─────────────────────────────────────────────────────────────────────────
-MODEL_PROVIDER = os.getenv("ELIANA_MODEL_PROVIDER", "claude")  # "claude" | "openai" | "grok"
+MODEL_PROVIDER = os.getenv("ELIANA_MODEL_PROVIDER", "grok")  # "claude" | "openai" | "grok"
 
 CLAUDE_MODEL = "claude-sonnet-4-5"
 OPENAI_MODEL = "gpt-4o"
-GROK_MODEL = "grok-4-latest"
+GROK_MODEL = os.getenv("ELIANA_GROK_MODEL", "grok-4.3")
+
+
+def _grok_reasoning_kwarg() -> dict:
+    """xAI reasoning_effort — reuse the ONE implementation in
+    eliana_conversational (lazy import: avoids a module-load cycle)."""
+    try:
+        import eliana_conversational as _ec
+        return _ec._reasoning_kwarg("grok", GROK_MODEL)
+    except Exception:
+        return {}
 
 
 def call_model(system: str, user_message: str, max_tokens: int = 1500) -> str:
@@ -98,6 +112,7 @@ def call_model(system: str, user_message: str, max_tokens: int = 1500) -> str:
                 {"role": "system", "content": system},
                 {"role": "user", "content": user_message},
             ],
+            **_grok_reasoning_kwarg(),
         )
         return resp.choices[0].message.content
 

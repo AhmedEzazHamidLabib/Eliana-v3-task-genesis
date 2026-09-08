@@ -32,13 +32,23 @@ async def run_preset(alias):
     t0 = time.monotonic()
     first_ms = None; n = 0; deltas = []
     complete_before_first = None
-    async for d in executor.process_user_turn(turn, session, state):
-        if d:
-            if first_ms is None:
-                first_ms = (time.monotonic() - t0) * 1000
-                eliana_trace.mark("sse.first_token")
-            n += 1
-            deltas.append(d)
+    try:
+        async for d in executor.process_user_turn(turn, session, state):
+            if d:
+                if first_ms is None:
+                    first_ms = (time.monotonic() - t0) * 1000
+                    eliana_trace.mark("sse.first_token")
+                n += 1
+                deltas.append(d)
+    except Exception as e:
+        # a provider being credit-blocked / unreachable is not a pipeline bug —
+        # skip this preset, keep testing the others.
+        eliana_trace.end_turn(pending_task=None, outcome="preset-provider-error")
+        try:
+            await session.close()
+        except Exception:
+            pass
+        return {"alias": alias, "skipped": f"provider error: {type(e).__name__}: {str(e)[:80]}"}
     total_ms = (time.monotonic() - t0) * 1000
     eliana_trace.mark("sse.done", content_chunks=n)
     full = "".join(deltas).strip()
@@ -76,12 +86,13 @@ async def run_preset(alias):
 
 async def main():
     results = []
-    for alias in ["sol", "terra", "sonnet", "haiku", "grok"]:
+    for alias in ["sol", "terra", "sonnet", "haiku", "grok", "grok-fast", "grok-reasoning"]:
         print(f"\n{'='*70}\n  {alias}\n{'='*70}")
         r = await run_preset(alias)
         results.append(r)
         print(json.dumps(r, indent=2))
     print("\n" + "="*70 + "\n  SUMMARY\n" + "="*70)
+    n_fail = n_ran = 0
     for r in results:
         if r.get("skipped"):
             print(f"  {r['alias']:8} SKIPPED ({r['skipped']})")
@@ -89,9 +100,14 @@ async def main():
         checks = [r["match"], r["streaming"], r["ttft_streamed_before_complete"],
                   r["classifier_calls"] == 0, r["gen_calls_before_first_token"] == 1,
                   r["evaluator_offpath"], r["history_receives_response"]]
+        n_ran += 1
+        if not all(checks):
+            n_fail += 1
         print(f"  {r['alias']:8} {'PASS' if all(checks) else 'FAIL'}  "
               f"{r['trace_provider']}/{r['trace_model']}  stream={r['streaming']}({r['chunks']})  "
               f"ttft={r['first_ms']}ms total={r['total_ms']}ms  clf={r['classifier_calls']}  "
               f"gen={r['gen_calls_before_first_token']}  evalOff={r['evaluator_offpath']}  histOK={r['history_receives_response']}")
+    print(f"\n{'ALL PASS' if n_fail == 0 else f'{n_fail} FAILURE(S)'}  ({n_ran} preset(s) exercised, {len(results)-n_ran} skipped)")
+    sys.exit(1 if n_fail else 0)
 
 asyncio.run(main())

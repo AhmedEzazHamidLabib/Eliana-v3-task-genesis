@@ -14,6 +14,33 @@
 <body>
 <div id="app" data-phase="idle">
 
+  <!-- ═══════════════  GENESIS SCENE  (cinematic overlay — only rendered
+       when #app[data-eden="1"]; the normal V-Model columns still exist
+       underneath and are reused, restyled/repositioned, by the CSS).
+       Layer order (back → front): bg → fx → adam → eliana → HUD → dialogue.
+       Character layers are TWO independent elements — position/scale via
+       CSS vars, idle motion via two out-of-phase keyframe sets. ═══════ -->
+  <div id="genesis" aria-hidden="true">
+    <div class="g-bg"   id="g-bg"></div>
+    <div class="g-fx"   id="g-fx"><span class="g-godray"></span><span class="g-haze"></span></div>
+    <div class="g-char g-adam"   id="g-adam"><span class="g-fig"><img alt="" id="g-adam-img" /></span></div>
+    <div class="g-char g-eliana" id="g-eliana"><span class="g-fig"><img alt="" id="g-eliana-img" /></span></div>
+
+    <div class="g-hud" id="g-hud">
+      <div class="g-hud-head">
+        <div class="g-hud-chapter" id="g-hud-chapter">GENESIS</div>
+        <div class="g-hud-daytime" id="g-hud-daytime">Day 1 · Morning</div>
+        <div class="g-hud-place"   id="g-hud-place">The Riverbank</div>
+      </div>
+    </div>
+
+    <button class="g-leave" id="g-leave" type="button" title="Return to the V-Model interface (this conversation is kept)">&#9668; Leave the Riverbank</button>
+  </div>
+
+  <!-- state-panel collapse tab — a top-level child (NOT inside #genesis or
+       .col-right: the card slides via transform, which traps fixed children) -->
+  <button class="g-panel-tab" id="g-panel-tab" type="button" title="Collapse / expand the state panel"></button>
+
   <!-- ═══════════════  LEFT · V-MODEL STAGE  ═══════════════ -->
   <aside class="col col-left">
     <div class="avatar-stage" id="avatar-stage">
@@ -45,6 +72,12 @@
            href="/ui/genesis_cutscene/cutscene.html" title="Play the Genesis prologue">
           <span class="sn-ico">&#10022;</span>Get to know Eliana
         </a>
+        <!-- secondary: only shown once an Eden session exists, so the cutscene
+             is still rewatchable after "Return to Eden" takes the primary slot -->
+        <a class="onboarding-replay" id="onboarding-replay" hidden
+           href="/ui/genesis_cutscene/cutscene.html" title="Replay the Genesis prologue from the start">
+          &#8635; Replay intro
+        </a>
       </nav>
 
       <div class="avatar-status">
@@ -73,6 +106,8 @@
         <span class="tb-label">Status</span>
         <span class="tb-value" id="tb-status">Ready</span>
       </div>
+      <button class="panels-toggle" id="panels-toggle" hidden title="Show/hide the right-hand state panel (data keeps updating either way)">Hide panel</button>
+      <button class="eden-exit" id="eden-exit" hidden title="Leave Eden mode and return to normal conversation (the Eden conversation is kept and can be resumed)">Leave Eden</button>
       <canvas class="tb-wave" id="tb-wave" width="220" height="30"></canvas>
       <div class="tb-right">
         <span class="model-pill" id="model-pill">

@@ -15,7 +15,7 @@ import os, sys, json, time, asyncio, tempfile, pathlib
 
 os.environ.setdefault("ELIANA_HISTORY_PERSIST", "0")
 os.environ.setdefault("ELIANA_CONTEXT_NO_MEMORY", "1")
-os.environ.setdefault("ELIANA_EVALUATOR_MODEL", "terra")
+os.environ.setdefault("ELIANA_EVALUATOR_MODEL", "grok-reasoning")
 sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
 
 import eliana_memory as _M
@@ -76,7 +76,7 @@ def _fake_eval(**kw):
 
 
 async def main():
-    ec.set_conversational_model("terra")
+    ec.set_conversational_model("grok-fast")
     ec.stream_model = _fake_stream
     EV.run_evaluator = _fake_eval
 

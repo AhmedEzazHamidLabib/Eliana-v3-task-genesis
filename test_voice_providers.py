@@ -24,7 +24,7 @@ import os, sys, json, time, asyncio, tempfile, pathlib, threading
 
 os.environ.setdefault("ELIANA_HISTORY_PERSIST", "0")
 os.environ.setdefault("ELIANA_CONTEXT_NO_MEMORY", "1")
-os.environ.setdefault("ELIANA_EVALUATOR_MODEL", "terra")
+os.environ.setdefault("ELIANA_EVALUATOR_MODEL", "grok-reasoning")
 os.environ["ELEVEN_LABS_API_KEY"] = "sk-test-DO-NOT-LOG-2b"       # mock; the HTTP call is stubbed
 os.environ["ELEVEN_LABS_VOICE_ID_1_MIA"] = "mia-voice-test-id"
 sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
@@ -107,7 +107,7 @@ def _fake_run_consolidation(frozen_turns, *, session_id="", model=None):
 
 
 async def main():
-    ec.set_conversational_model("terra")
+    ec.set_conversational_model("grok-fast")
     ec.stream_model = _fake_stream
     EV.run_evaluator = _fake_eval
     eliana_tts.synthesize_stream = _fake_synth
