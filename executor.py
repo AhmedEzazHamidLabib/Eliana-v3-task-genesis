@@ -77,6 +77,7 @@ from dotenv import load_dotenv
 from claude_agent_sdk import ClaudeSDKClient, ClaudeAgentOptions, PermissionResultAllow, PermissionResultDeny
 
 import eliana_conversational
+import eliana_prompts
 import eliana_thinking
 import eliana_task
 import eliana_history      # canonical semantic conversation ledger + live state
@@ -311,39 +312,8 @@ class Session:
             self.client = None
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# AUTOMATIC MODE CLASSIFIER
-#
-# Fast, cheap, top-level routing only — no SOUL_PROTOCOL, no memory, no
-# narrative, no evaluator state. Just "which of the three cognitive modes
-# does this input belong to," using the last few global turns for context.
-# Reuses eliana_conversational.call_model rather than duplicating a 4th
-# provider-branching function.
-# ─────────────────────────────────────────────────────────────────────────
-MODE_CLASSIFIER_PROMPT = """You route input between three Eliana cognitive modes.
-
-CONVERSATIONAL:
-Normal interaction with Eliana. Includes casual conversation, emotional discussion, opinions, advice, interpretation, relationship discussion, explanations, debate, and ordinary analysis that can naturally occur in conversation.
-
-A question can involve reasoning without requiring Thinking mode.
-Example:
-"Why do you think she responded like that?"
-is CONVERSATIONAL.
-
-THINKING:
-Deliberate structural reasoning is itself the primary need. Use for genuinely difficult analysis, architecture reasoning, formal logic, complex comparison, deep technical reasoning, contradiction analysis, research synthesis, or problems where high-Phi reasoning materially improves the answer.
-
-Do not route ordinary conversational interpretation into Thinking merely because the user asks "why."
-
-TASK:
-The user wants something acted upon or changed rather than merely discussed. This includes machine actions, opening or launching things, creating/modifying files or projects, running commands, searching or operating external systems, scheduling, sending, installing, deleting, changing configuration, or other executable actions.
-
-Return exactly one word:
-
-CONVERSATIONAL
-THINKING
-TASK
-"""
+# MODE_CLASSIFIER_PROMPT (fallback/debug routing only) — source of truth: eliana_prompts.py
+MODE_CLASSIFIER_PROMPT = eliana_prompts.MODE_CLASSIFIER_PROMPT
 
 VALID_MODES = {"CONVERSATIONAL", "THINKING", "TASK"}
 
@@ -2021,8 +1991,7 @@ async def _run_greeting(turn: TurnContext, state: ElianaState):
     bundle = await _crit_to_thread(
         eliana_context.build_context, "GREETING", "", state.history, None)
     _log_context(bundle)
-    seed = ("[The voice session just started. Greet the user naturally as Eliana — "
-            "warm, brief, in your own voice, one or two sentences, no menu of options.]")
+    seed = eliana_prompts.GREETING_SEED
     system_prompt = await _crit_to_thread(
         ec.build_streaming_generation, seed, bundle.history_pairs,
         {"memory_section": bundle.memory_section, "last_feedback": bundle.evaluator_feedback},

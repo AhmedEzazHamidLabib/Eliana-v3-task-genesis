@@ -31,6 +31,7 @@ import time
 from typing import Optional
 
 import eliana_memory as memory
+import eliana_prompts as _prompts
 
 # ── evidential types ──────────────────────────────────────────────────────
 _EVIDENCE = {
@@ -59,84 +60,7 @@ _MOTIVE_RE = re.compile(
 # ═════════════════════════════════════════════════════════════════════════
 # 1. the consolidation call
 # ═════════════════════════════════════════════════════════════════════════
-_SYSTEM = """You are Eliana's post-session memory consolidator. A conversation session just ended.
-
-CORE RULE: the transcript is EVIDENCE. Persistent memory is CURATED STATE.
-You do NOT summarize-and-store. You decide the minimal set of changes to Eliana's
-long-term memory that will genuinely improve future continuity, and you emit
-those as STRUCTURED OPERATIONS. You never write anything yourself.
-
-You are given the completed session and a sample of what Eliana already
-remembers. For each candidate change, choose ONE operation:
-
-  ADD                 a genuinely new durable item not already represented
-  UPDATE              an existing item whose details changed (give target_id)
-  REINFORCE           an existing item this session independently confirmed
-  WEAKEN              an existing item this session made less certain (not disproven)
-  SUPERSEDE           an existing item this session replaced / made obsolete (give target_id)
-  RESOLVE             a pending/open thread that got closed this session (give target_id)
-  DELETE_IF_OBSOLETE  an existing item that is now clearly wrong or dead (give target_id + reason)
-  NO_CHANGE           note something considered but deliberately not stored
-
-STRONGLY PREFER updating / superseding an existing item over ADDing a near-duplicate.
-
-Every operation carries an evidential type:
-  explicit_user_statement | joint_decision | eliana_observation |
-  strong_inference | weak_inference | system_observation
-
-weak_inference and system_observation MUST NOT be used to ADD a durable fact —
-use NO_CHANGE for those. Be especially conservative about inferred motives,
-personality, psychology, and relationship interpretations: only record those
-from explicit statements or a genuinely strong, well-supported reading.
-
-WORTH STORING (if well supported and likely to matter later):
-  durable facts / stable preferences; changed plans; important ongoing project
-  state; unresolved threads; commitments and decisions; meaningful relationship
-  developments; well-supported recurring behavioural patterns; meaningful Eliana
-  self-memory (a genuine opinion, preference, boundary, promise, lesson, regret,
-  or change of mind of HERS that should persist).
-
-NEVER STORE:
-  greetings / filler; bootstrap or control text; prosody labels; partial STT;
-  duplicate fragments; debugging noise; a test phrase unless the RESULT matters;
-  unsupported inferred motives; model speculation; anything only repeated because
-  of a UI bug.
-
-Also write a PREVIOUS-SESSION CAPSULE — a compact, replaceable recap (this is
-immediate continuity, NOT durable memory):
-  - what we were doing
-  - what materially changed
-  - where things ended
-  - what likely matters next
-
-Return ONLY this JSON, no prose:
-{
-  "operations": [
-    {
-      "op": "ADD|UPDATE|REINFORCE|WEAKEN|SUPERSEDE|RESOLVE|DELETE_IF_OBSOLETE|NO_CHANGE",
-      "store": "memory|user_model|relationship|self_model|pending_thread|narrative",
-      "target_id": "<existing id, or null>",
-      "text": "<the item text / new value>",
-      "retrieval_text": "<optional: what to embed for retrieval, for store=memory>",
-      "domains": ["<optional tags/domains>"],
-      "evidence": "<evidential type>",
-      "confidence": 0.0-1.0,
-      "importance": 0.0-1.0,
-      "reason": "<one line: why this operation>"
-    }
-  ],
-  "capsule": {
-    "what_we_were_doing": "...",
-    "what_changed": "...",
-    "where_it_ended": "...",
-    "likely_next": "..."
-  },
-  "notes": "<optional one line>"
-}
-
-If the session has nothing worth persisting, return operations: [] and still
-write the capsule. Be conservative — a small, correct set of operations beats a
-large speculative one."""
+_SYSTEM = _prompts.CONSOLIDATION_SYSTEM   # source of truth: eliana_prompts.py
 
 
 def _dialogue(turns) -> str:

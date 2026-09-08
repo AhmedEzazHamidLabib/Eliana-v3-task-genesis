@@ -4,7 +4,7 @@
 >
 > Source condensed from the 417k-character CLAUDE.md snapshot dated 2026-09-05; re-trimmed 2026-09-05 after voice was frozen and Genesis started.
 >
-> **Branch map (2026-09-05, commit `798171e`):** `main` = stable integration branch, frozen at the tested voice state, do not develop on it directly. `voice-working` / `voice-backup` = permanent snapshots of that same tested commit — do not modify either without explicit instruction. `genesis` = the active development branch; all new commits go here unless told otherwise. See §25 for the full policy and the exact commands. Do not push any branch unless explicitly asked. **See §25 for a 2026-09-07 exception:** the Genesis cutscene checkpoint was committed directly to `main` per explicit user instruction and mirrored to `genesis` — `main` is no longer sitting untouched at `798171e`; both branches are currently identical at `a82ab70`. **⚠ Superseded — see "Working-tree state" below: both branches have since moved to `977594d`, and a large body of uncommitted work (Grok switch, Eden, Genesis scene) now sits on `main`.**
+> **Branch map (2026-09-05, commit `798171e`):** `main` = stable integration branch, frozen at the tested voice state, do not develop on it directly. `voice-working` / `voice-backup` = permanent snapshots of that same tested commit — do not modify either without explicit instruction. `genesis` = the active development branch; all new commits go here unless told otherwise. See §25 for the full policy and the exact commands. Do not push any branch unless explicitly asked. **⚠ This 2026-09-05 map is history — see "Working-tree state" below for the real current branch state:** `main` == `genesis` == `7453b1a` (fast-forwarded); `main` is now the active branch and carries the Grok switch, Eden mode, the full Genesis scene, and (uncommitted) the prompt/provider consolidation. `voice-working` / `voice-backup` still frozen at `798171e`.
 
 ---
 
@@ -44,14 +44,12 @@ The "Get to know Eliana" onboarding entry point + 16-panel scripted cutscene pla
 
 Grok-backed freeform in-character conversation ("the woman"/Eve vs the player as Adam), post-Panel-16. Full writeup in §18. It is a per-session flag on the ONE `ElianaState` (not a separate session), routes through the real canonical-history/memory/affect pipeline (turns tagged `mode="EDEN"`), and uses the fast xAI model `grok-4.20-0309-non-reasoning` per-turn without touching the global conversational preset. The cutscene "TO BE CONTINUED" screen now hands off into it (`/?enter=eden` — the single one-line change to `ui/genesis_cutscene/`). Beat engine still NOT wired and out of scope (§26).
 
-### Working-tree state — READ THIS (reconciled 2026-09-08 after an unclean session shutdown)
+### Working-tree state — READ THIS (updated 2026-09-08)
 
-The previous session ended without committing. As of this reconciliation:
-
-- **Branch state (2026-09-08):** `main` sits at `977594d`. `genesis` is at `27dc0b9` = the committed Grok switch + Eden mode + Genesis cinematic scene + doc reconciliation (the earlier uncommitted body of work was committed to `genesis` per user instruction; `main` left clean). Nothing pushed.
-- **Uncommitted on `genesis` (on top of `27dc0b9`):** the Genesis scene **single-hero-image rework** — `beat1_scene.png` + `AvatarViewport`/`ImagePortraitRenderer` reuse, 3-layer render path + the brief compositing/grade pass both removed. Screenshotted, `test_genesis_scene.py` rewritten + green. Plan: review → commit to `genesis` → then decide the `main` merge.
-- Untracked: `ui/genesis_game_assets/characters/beat1_scene.png` (the new hero image). `ui/avatar/adam_genesis.png` remains an orphan; `beat1_adam.png`/`beat1_eliana.png`/`bg_riverbank.png` kept for reference, no longer rendered.
-- **Verified against real code:** the Grok switch and Eden mode match their write-ups exactly — `eden_model()`, `EDEN_MODE_FRAMING`, `EDEN_PANEL16_SEED`, `preset=` on `call_model`/`stream_model`, `_GROK_REASONING_EFFORT_OK`, `enter_eden`/`exit_eden` + `/api/eden/enter|exit`, `eliana_evaluator.run_evaluator(..., eden=)`. `test_genesis_scene.py` / `test_provider_switch.py` / `test_presets.py` pass (openai/anthropic skipped — credit-blocked). `test_eden_mode.py` PART 1 has one **false** failure: its "no real-store pollution" check trips whenever `eliana_memory/eden_mode.json` exists locally (gitignored, normal after any local Eden use). `test_ui.py` fails **only** on the :8770 port conflict with a running `--ui` server — not a regression.
+- **Branch state:** `main` == `genesis` == **`7453b1a`** (`main` was fast-forwarded to `genesis`; both carry the Grok switch, Eden mode, the Genesis cinematic scene, and the Genesis single-hero-image rework). `voice-working` / `voice-backup` still at `798171e`. Nothing pushed.
+- **Uncommitted on `main` (as of the last session):** the **prompt + provider consolidation** — new leaf module `eliana_prompts.py` (core file #11, §2), 7 cognition files rewired to import from it, CLAUDE_COMPACT §2/§13.1/§13.2 updated. Pure relocation — 38 baseline prompt/provider values verified byte-identical (incl. both full generation prompts + evaluator inputs). Full test suite green (see §13.2 for the prompt-touching subset). Not committed; `main`, not pushed. **See §13.2 to work on prompts directly.**
+- Untracked: `eliana_prompts.py`.
+- **Known false test failure (unchanged):** `test_eden_mode.py` PART 1 "no real-store pollution" trips whenever `eliana_memory/eden_mode.json` exists locally (gitignored, normal after any local Eden use — and set `{"active": false}` if a screenshot/`--ui` session left it `true`, or routing breaks). `test_ui.py` fails **only** on the :8770 port conflict with a running `--ui` server. `test_personhood*` / `test_conversation` need OpenAI credits (skip / qualitative-only under Grok).
 
 ### Current non-regression set
 
@@ -88,7 +86,7 @@ Preserve:
 
 ## 2. Repo architecture
 
-### Core files (10)
+### Core files (11)
 
 1. `executor.py`
 2. `eliana_conversational.py`
@@ -100,8 +98,9 @@ Preserve:
 8. `eliana_history.py`
 9. `eliana_context.py`
 10. `eliana_affect.py`
+11. `eliana_prompts.py` — **prompt content + provider-routing source of truth** (2026-09-08). Pulled out of the 10 originals because it is a cross-cutting concern, not owned by any single cognitive mode: every system prompt (SOUL_PROTOCOL, the three evaluator prompts, Thinking/Task minds, Eden framing, consolidation, classifier, greeting seed…) and every model assignment (`CONVERSATIONAL_MODELS`, `DEFAULT_CONVERSATIONAL`/`DEFAULT_EVALUATOR`/`DEFAULT_EDEN`, `offpath_config()` for Thinking+Task, `EMBEDDING_MODEL`) live here as editable constants. A leaf module (imports only `os`). The model-selection *functions* (`conversational_model()` / `evaluator_model()` / `eden_model()` / `_reasoning_kwarg()` / `set_conversational_model()`) stay in `eliana_conversational.py` and read the data from here; consuming modules re-export the constants (`ec.SOUL_PROTOCOL` etc. still resolve). Editing a `DEFAULT_*` line changes behavior — the top-of-file table is the real source of truth, not documentation. `EVALUATOR_PROMPT` is a function `evaluator_prompt(dimension_reference, emotion_reference)` there (it composes two `eliana_affect` schema strings — dependency-injected to keep the module a leaf).
 
-Keep cognitive architecture concentrated in these files. Avoid creating new core files unless there is a genuinely new architectural responsibility.
+Keep cognitive architecture concentrated in these files. Avoid creating new core files unless there is a genuinely new architectural responsibility. (`eliana_consolidation.py` is a further module not in this list — session-end memory consolidation; leave it as is.)
 
 ### Non-core / replaceable layers
 
@@ -560,6 +559,8 @@ Do not reintroduce:
 
 Reuse centralized `call_model` / `stream_model` implementations; do not create parallel provider-call stacks casually.
 
+**Prompts + provider assignments live in `eliana_prompts.py` (2026-09-08, §2 file #11).** Operational how-to in §13.2. The env-var reverts in §13.1 are unchanged (the resolution functions still read them).
+
 ## 13.1 Provider defaults — Grok fallback (2026-09-07, OpenAI + Anthropic credit-blocked)
 
 OpenAI's credit refill is failing on their end and is not resolving; Anthropic API credits are also exhausted. xAI (Grok) is the only working chat provider. All chat-completion call sites now default to Grok, **reversible via one env var each, no code revert** — swap back when OpenAI credits return.
@@ -577,6 +578,26 @@ OpenAI's credit refill is failing on their end and is not resolving; Anthropic A
 - **Measured** (real pipeline, `eliana_trace`): `grok-fast` conversational TTFT **~780 ms provider / ~1.7 s to first token** warm — in the Eden non-reasoning band (734–969 ms), i.e. a fair peer to `gpt-5.6-terra`. `grok-4.20-0309-reasoning` was measured at **6–8 s TTFT** and rejected for the critical path (kept `grok-4.3` at ~3–4.5 s for the off-path slot, which was latency-insensitive anyway). `grok-4.6` (the old `grok` preset) is ~18 s — do not use it on any hot path.
 - `_reasoning_kwarg` (the ONE place reasoning-effort lives): the `grok-4.20-0309` family (BOTH variants) reject `reasoning_effort` with HTTP 400 — never sent. `grok-4.3` / `4.5` / `4.6` accept `low|medium|high`; default `low` (env `ELIANA_GROK_REASONING_EFFORT`) — the evaluator/Thinking/Task prompts are heavily scaffolded and off-path work can stack, and the low→high TTFT delta was negligible.
 - The behavioural test suites that assert *OpenAI's* scoring/personhood (`test_repetition_antiai`, `test_evaluator_reasoning`, `test_personhood*`) now skip unless the relevant model resolves to OpenAI. `test_provider_switch.py` covers the routing + reverts.
+
+## 13.2 Working in `eliana_prompts.py` (prompt + provider source of truth, 2026-09-08)
+
+`eliana_prompts.py` is a **leaf module** (imports only `os`). It was a pure relocation — every string is byte-identical to what it replaced, every `ELIANA_*` env var still works. The other cognition files import from it and **re-export** the historical names, so `eliana_conversational.SOUL_PROTOCOL`, `eliana_evaluator.EVALUATOR_PROMPT`, `eliana_thinking.MODEL_PROVIDER`, etc. all still resolve — callers and tests did not change.
+
+**File layout, top to bottom:**
+1. **PROVIDER ASSIGNMENTS block** — a scannable comment table, then the real constants it documents:
+   - `CONVERSATIONAL_MODELS` — the A/B preset registry (`terra`/`sol`/`sonnet`/`haiku`/`grok`/`grok-fast`/`grok-reasoning`/`eden`).
+   - `DEFAULT_CONVERSATIONAL` / `DEFAULT_EVALUATOR` / `DEFAULT_EDEN` — alias each slot resolves to (overlaid with env by the functions in `eliana_conversational.py`).
+   - `OFFPATH_CLAUDE_MODEL` / `OFFPATH_OPENAI_MODEL` / `OFFPATH_GROK_MODEL` + `offpath_config()` — Thinking + Task share this (they were duplicating the block byte-for-byte). `offpath_config()` reads `ELIANA_MODEL_PROVIDER` / `ELIANA_GROK_MODEL` **fresh each call** so a module re-import reflects an env change (`test_provider_switch.py` relies on this).
+   - `EMBEDDING_MODEL`.
+2. **Prompt constants**, one per labeled `# ===` section, in cognition-flow order: `SOUL_PROTOCOL`, `CONVERSATIONAL_CONTINUITY`, `SILENT_COGNITION` (+ `AFFECTIVE_REFLECTIVE_COGNITION` alias), `VOICE_RESPONSE_STYLE`, `GEN_CLOSING` / `GEN_CLOSING_EDEN`; `EDEN_MODE_FRAMING`, `EDEN_PANEL16_SEED`; `_SHARED_MEMORY_MAINTENANCE_INSTRUCTIONS`, `evaluator_prompt()` **(function)**, `THINKING_EVALUATOR_PROMPT`, `TASK_EVALUATOR_PROMPT`, `EVALUATOR_EDEN_BLOCK`; `ELIANA_IDENTITY`, `build_thinking_mind(phi)` **(function)**, `THINKING_OUTPUT_INSTRUCTIONS`; `TASK_MIND`, `TASK_OUTPUT_SCHEMA`; `CONSOLIDATION_SYSTEM`; `MODE_CLASSIFIER_PROMPT`; `GREETING_SEED`.
+
+**To change which model a task uses:** edit one line in the PROVIDER ASSIGNMENTS block — `DEFAULT_EVALUATOR = "grok-reasoning"` → `"terra"` re-routes the evaluator; `OFFPATH_GROK_MODEL = "grok-4.3"` changes Thinking+Task's grok model. No other file. (Two resolution styles coexist: preset-alias for conversational/evaluator/Eden, provider-string for Thinking/Task — the latter preserves the `ELIANA_MODEL_PROVIDER=openai` revert. Unifying them would be a behaviour change; deliberately not done.)
+
+**To edit prompt wording:** edit the string in `eliana_prompts.py`. Every cognitive mode imports it — do **not** paste a prompt string back into a cognition file (that's the scatter this fixed). Two are functions, not constants: `evaluator_prompt(dimension_reference, emotion_reference)` (it splices two `eliana_affect` schema strings at two `""" + arg + """` seams — the full prompt text is contiguous in the function body) and `build_thinking_mind(phi)` (one `{phi:.2f}`).
+
+**Assemblers stay put.** `build_generation_prompt` / `build_streaming_generation` (conversational), `build_system_prompt` (thinking, task), `_build_evaluator_input` (evaluator) still live in their own files — they interleave the constants above with per-turn f-string interpolation (history, memory, affect, section headers). That structural scaffolding is glue, not editable content, and was deliberately left in place.
+
+**After editing prompt CONTENT** (not just relocating), run: `test_provider_switch`, `test_evaluator_model`, `test_evaluator_reasoning` (asserts substrings of `_SHARED_MEMORY_MAINTENANCE_INSTRUCTIONS` + `EVALUATOR_PROMPT` + evaluator-input framing), `test_repetition_antiai` (asserts a phrase in `CONVERSATIONAL_CONTINUITY` + repetition wording in `EVALUATOR_PROMPT`), `test_thinking_escalation`, `test_consolidation`, `test_eden_mode` (Part 1 asserts EDEN framing gating). `test_personhood*` only run when the generator resolves to OpenAI.
 
 ---
 
@@ -1119,9 +1140,9 @@ The Genesis cutscene checkpoint (entry point + 16-panel player, §18) was commit
 
 This was a one-off, explicitly-requested exception, not a policy change. The standing policy above (develop on `genesis`; keep `main`/`voice-working`/`voice-backup` untouched unless told otherwise) still applies to future work unless the user again says otherwise — confirm current branch state with `git status`/`git log` rather than trusting this note to stay current.
 
-### 2026-09-08 reconciliation: current branch reality
+### 2026-09-08: branches collapsed onto `main`
 
-`main` and `genesis` are both at **`977594d`** (one commit past the `a82ab70` the notes above cite). The Grok switch + Eden mode + Genesis scene are all **uncommitted working-tree changes on `main`**, never moved to `genesis`, never committed. See §1 "Working-tree state". Before committing this body of work, agree with the user whether it lands on `main` (like the cutscene checkpoint) or `genesis`.
+Per user instruction, the Grok switch + Eden + Genesis scene were committed to `genesis` (`27dc0b9`), then the Genesis single-hero-image rework (`7453b1a`), then **`main` was fast-forwarded to `genesis`**. `main` == `genesis` == `7453b1a` and **`main` is now the working branch** (the "develop on `genesis`" policy is effectively retired unless the user reinstates it). `voice-working` / `voice-backup` remain frozen at `798171e` — do not touch. The prompt/provider consolidation (`eliana_prompts.py`, §13.2) sits uncommitted on `main`. Nothing pushed.
 
 ---
 

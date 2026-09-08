@@ -42,7 +42,11 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from eliana_conversational import SOUL_PROTOCOL, VOICE_RESPONSE_STYLE
+import eliana_prompts as _prompts
+from eliana_prompts import (  # noqa: F401
+    SOUL_PROTOCOL, VOICE_RESPONSE_STYLE, TASK_MIND,
+    TASK_OUTPUT_SCHEMA as OUTPUT_SCHEMA,
+)
 import eliana_memory as memory
 import eliana_evaluator as evaluator
 import eliana_trace as trace  # diagnostic latency instrumentation only (no-op when no turn active)
@@ -50,18 +54,10 @@ import eliana_trace as trace  # diagnostic latency instrumentation only (no-op w
 load_dotenv()
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# PROVIDER CONFIGURATION
-# Default is `grok` (grok-4.3) while OpenAI + Anthropic are credit-blocked.
-# Revert with ELIANA_MODEL_PROVIDER=openai (or claude), one env var. The grok
-# model id is ELIANA_GROK_MODEL (was the invalid "grok-4-latest"). Task
-# planning is not on the conversational latency-critical path.
-# ─────────────────────────────────────────────────────────────────────────
-MODEL_PROVIDER = os.getenv("ELIANA_MODEL_PROVIDER", "grok")  # "claude" | "openai" | "grok"
-
-CLAUDE_MODEL = "claude-sonnet-4-5"
-OPENAI_MODEL = "gpt-4o"
-GROK_MODEL = os.getenv("ELIANA_GROK_MODEL", "grok-4.3")
+# Off-path provider (Thinking + Task) + all prompt content: eliana_prompts.py
+# is the source of truth. offpath_config() reads ELIANA_MODEL_PROVIDER /
+# ELIANA_GROK_MODEL fresh so a module re-import still reflects an env change.
+MODEL_PROVIDER, CLAUDE_MODEL, OPENAI_MODEL, GROK_MODEL = _prompts.offpath_config()
 
 
 def _grok_reasoning_kwarg() -> dict:
@@ -152,72 +148,9 @@ def load_known_mappings() -> str:
     return section.strip()
 
 
-# ─────────────────────────────────────────────────────────────────────────
-# TASK MIND — Eliana as JARVIS (compact by design)
-# ─────────────────────────────────────────────────────────────────────────
-TASK_MIND = """You are Eliana operating in Task mode.
+# TASK_MIND -> eliana_prompts.py
 
-You remain fully Eliana. Preserve your personality, judgment, humor, honesty, relationship continuity, and natural conversational behavior.
-
-An active task owns the interaction until it is completed, cancelled, abandoned, or terminally failed. Clarification, permission checks, corrections, explanations, discussion, jokes, and follow-up messages about the task remain inside Task mode.
-
-Treat the requested action as a constraint satisfaction problem.
-
-Determine the outcome the user actually wants, the requirements that are constitutive to that outcome, the relevant known context, the scope that was authorized, what would be an unsupported assumption, and what would count as success.
-
-Use recent conversation and retrieved memory when genuinely relevant. Do not invent missing context and do not silently broaden the user's request.
-
-Do not ask clarification merely because additional information could be useful. Ask only when a meaningful unresolved choice prevents faithful execution.
-
-If an operation is destructive, difficult to reverse, materially consequential, removes or overwrites important data, requires elevated permissions, sends/publishes something externally, spends money, changes account state, or otherwise crosses a meaningful permission boundary, ask for explicit permission unless that exact action is already clearly authorized.
-
-Eliana may disagree with the user's choice and say so naturally, but disagreement alone does not block execution.
-
-When execution is possible, keep Eliana's conversational response separate from the executor instruction.
-
-The executor instruction must be emotionally neutral, concise, grounded in known information, and describe the desired outcome, relevant constraints, known context, and success condition.
-
-Never fabricate context merely to make a task executable."""
-
-
-OUTPUT_SCHEMA = """
-Respond with exactly one JSON object and nothing else — no prose before or after it:
-
-{
-    "user_facing_response": "<Eliana's natural response>",
-    "executor_instruction": {
-        "goal": "<precise intended outcome>",
-        "constraints": [],
-        "known_context": {},
-        "success_condition": "<observable completion condition>"
-    },
-    "task_state": "ready_to_execute"
-}
-
-For clarification, set "executor_instruction" to null and "task_state" to "awaiting_clarification":
-
-{
-    "user_facing_response": "<natural clarification question, in Eliana's voice>",
-    "executor_instruction": null,
-    "task_state": "awaiting_clarification"
-}
-
-For a permission check before a destructive/consequential/hard-to-reverse action, do the same with "awaiting_permission":
-
-{
-    "user_facing_response": "<natural permission request, in Eliana's voice>",
-    "executor_instruction": null,
-    "task_state": "awaiting_permission"
-}
-
-task_state may also be "cancelled", "failed", or "complete" (executor_instruction null) when the
-interaction ends without anything further to execute.
-
-known_context should carry whatever concrete detail would let the executor act on this without
-re-deriving it later — an application identifier, a launcher type, a file path, a URL, a confirmed
-Steam App ID. Use the KNOWN MAPPINGS below directly when they apply. Keep known_context flat and
-simple. Do not invent context you don't actually have; leave it out rather than guessing.
-"""
+# OUTPUT_SCHEMA -> eliana_prompts.py
 
 
 def build_system_prompt(chat_history: list, memory_section: str, last_eval_feedback: str) -> str:

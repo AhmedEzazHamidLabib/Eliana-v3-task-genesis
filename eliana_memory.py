@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Optional
 
 import eliana_trace as trace  # diagnostic latency instrumentation only (no-op when no turn active)
+import eliana_prompts as _prompts  # provider-assignment + prompt source of truth (leaf module)
 
 # Off-path finalizers from overlapping turns can now run concurrently (the
 # §11 evaluator barrier is gone). Serialize every store WRITE so two
@@ -48,7 +49,7 @@ PENDING_THREADS_PATH = MEMORY_DIR / "pending_threads.jsonl"  # open loops
 AFFECT_STATE_PATH = MEMORY_DIR / "affect_state.json"       # USER + ELIANA 17D + emotions + sensitivities
 AFFECT_HISTORY_PATH = MEMORY_DIR / "affect_history.jsonl"  # per-committed-turn snapshots (for the V-model)
 
-EMBEDDING_MODEL = "text-embedding-3-small"
+EMBEDDING_MODEL = _prompts.EMBEDDING_MODEL   # source of truth: eliana_prompts.py
 
 # Cosine-similarity thresholds — the only "clustering" this uses.
 MEMORY_DUPLICATE_THRESHOLD = 0.92   # near-identical -> confirm existing (don't re-add)
