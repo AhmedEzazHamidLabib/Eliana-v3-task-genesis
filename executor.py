@@ -73,6 +73,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+# Several modules use `X | None` in signatures and the pinned SDKs need 3.10+;
+# on an older interpreter that surfaces as a confusing TypeError deep inside
+# an import, so say it plainly up front.
+if sys.version_info < (3, 11):
+    sys.exit(f"Eliana needs Python 3.11 or newer (running {sys.version.split()[0]}). "
+             "See README.md for setup.")
+
 from dotenv import load_dotenv
 from claude_agent_sdk import ClaudeSDKClient, ClaudeAgentOptions, PermissionResultAllow, PermissionResultDeny
 
@@ -97,7 +104,9 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
-PROJECT_DIR = r"C:\AIProjects\Eliana-JARVIS"
+# The repo is wherever this file lives — never a hardcoded path, so the same
+# checkout runs on Windows, macOS and Linux.
+PROJECT_DIR = str(Path(__file__).resolve().parent)
 MAX_TURNS_PER_SESSION = 8
 
 ACTION_LOG_PATH = Path(PROJECT_DIR) / "action_log.jsonl"
@@ -115,8 +124,10 @@ SDK_ENV = {"ANTHROPIC_API_KEY": _anthropic_key} if _anthropic_key else {}
 
 # Pre-approved, no prompt — only things we've actually verified are safe.
 ALLOWED_TOOLS = [
-    "Bash(start:*)",
-    "Bash(Start-Process:*)",
+    "Bash(start:*)",          # Windows
+    "Bash(Start-Process:*)",  # Windows (PowerShell)
+    "Bash(open:*)",           # macOS
+    "Bash(xdg-open:*)",       # Linux
     "Read",
     "Glob",
     "Grep",
@@ -531,22 +542,30 @@ def resolve_registered_action(text: str) -> Optional[dict]:
 
 
 def _is_process_running(process_names) -> bool:
-    """Cheap best-effort 'already running?' check (Windows tasklist)."""
+    """Cheap best-effort 'already running?' check: `tasklist` on Windows, `ps`
+    everywhere else. A case-insensitive substring match on the process name,
+    so "mafiadefinitiveedition" catches the .exe and a macOS bundle alike."""
+    if sys.platform == "win32":
+        cmd = ["tasklist", "/FO", "CSV", "/NH"]
+    else:
+        cmd = ["ps", "-A", "-o", "comm="]
     try:
-        out = subprocess.run(
-            ["tasklist", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=4,
-        ).stdout.lower()
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=4).stdout.lower()
     except Exception:
         return False
-    return any(f"{n.lower()}.exe" in out or n.lower() in out for n in process_names)
+    return any(n.lower() in out for n in process_names)
 
 
 def _launch_uri(uri: str):
-    """Hand a URI (steam://, https://, ...) to the Windows shell. Returns
+    """Hand a URI (steam://, https://, ...) to the OS default handler — what
+    `start`, `open` and `xdg-open` each do on their platform. Returns
     (ok, error_string)."""
     try:
-        os.startfile(uri)  # ShellExecute — same mechanism as `start <uri>`
+        if sys.platform == "win32":
+            os.startfile(uri)  # ShellExecute — same mechanism as `start <uri>`
+        else:
+            opener = "open" if sys.platform == "darwin" else "xdg-open"
+            subprocess.Popen([opener, uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True, ""
     except Exception as e:
         return False, str(e)
@@ -1359,12 +1378,23 @@ async def run_task_turn(turn: "TurnContext", session: Session, state: "ElianaSta
 # not curated memory: New Session / Clear Session / Clear All reset it, and
 # eliana_memory.wipe("all") deletes the file.
 # ─────────────────────────────────────────────────────────────────────────────
-_EDEN_STATE_PATH = Path(__file__).resolve().parent / "eliana_memory" / "eden_mode.json"
+# Resolved at call time from eliana_memory.MEMORY_DIR so the standard test /
+# eliana_lab store isolation (repointing MEMORY_DIR at a temp dir) covers this
+# file too — a fixed module path here was the one store that leaked into the
+# real eliana_memory/ during test runs. Set this to a Path to pin it explicitly.
+_EDEN_STATE_PATH: "Path | None" = None
+
+
+def _eden_state_path() -> Path:
+    if _EDEN_STATE_PATH is not None:
+        return Path(_EDEN_STATE_PATH)
+    import eliana_memory
+    return Path(eliana_memory.MEMORY_DIR) / "eden_mode.json"
 
 
 def _load_eden_state() -> dict:
     try:
-        d = json.loads(_EDEN_STATE_PATH.read_text(encoding="utf-8"))
+        d = json.loads(_eden_state_path().read_text(encoding="utf-8"))
         return {"active": bool(d.get("active")),
                 "started_at": d.get("started_at") if isinstance(d.get("started_at"), (int, float)) else None}
     except Exception:
@@ -1373,8 +1403,9 @@ def _load_eden_state() -> dict:
 
 def _persist_eden(state: "ElianaState") -> None:
     try:
-        _EDEN_STATE_PATH.parent.mkdir(exist_ok=True)
-        _EDEN_STATE_PATH.write_text(json.dumps(state.eden), encoding="utf-8")
+        p = _eden_state_path()
+        p.parent.mkdir(exist_ok=True)
+        p.write_text(json.dumps(state.eden), encoding="utf-8")
     except Exception as e:  # noqa: BLE001 — never fatal
         print(f"[eden] state persist failed (non-fatal): {e}", flush=True)
 

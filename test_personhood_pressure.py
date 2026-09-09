@@ -12,13 +12,13 @@ Also covers: expressive force on a flat prompt, single-turn proud concession,
 and that an obvious satirical exaggeration is not scored as a literal inference.
 
 Behavioral properties + evaluator-backed. No exact-wording assertions.
-Run:  .venv/Scripts/python.exe test_personhood_pressure.py    (needs OPENAI_API_KEY; several min)
+Run:  python test_personhood_pressure.py    (needs OPENAI_API_KEY; several min)
 """
 import os, sys, re, json, tempfile, pathlib
 
 os.environ.setdefault("ELIANA_HISTORY_PERSIST", "0")
 os.environ.setdefault("ELIANA_CONTEXT_NO_MEMORY", "1")
-sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import eliana_memory as M
 _TMP = pathlib.Path(tempfile.mkdtemp(prefix="eliana-pressure-"))

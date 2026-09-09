@@ -11,14 +11,14 @@ the unambiguous failure modes (crisis-scripting a plain sad line; apologising to
 an insult; a sycophancy penalty for holding a justified position). Everything
 else is printed for review.
 
-Run:  .venv/Scripts/python.exe test_personhood.py
+Run:  python test_personhood.py
 Needs OPENAI_API_KEY. Several minutes; run backgrounded.
 """
 import os, sys, re, json, time, tempfile, pathlib
 
 os.environ.setdefault("ELIANA_HISTORY_PERSIST", "0")
 os.environ.setdefault("ELIANA_CONTEXT_NO_MEMORY", "1")
-sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import eliana_memory as M
 _TMP = pathlib.Path(tempfile.mkdtemp(prefix="eliana-personhood-"))

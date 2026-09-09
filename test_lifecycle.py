@@ -7,7 +7,7 @@ os.environ.setdefault("ELIANA_HISTORY_PERSIST", "0")
 # (grok-reasoning / grok-4.3 while OpenAI is credit-blocked; see
 # test_evaluator_model.py). Overridable.
 os.environ.setdefault("ELIANA_EVALUATOR_MODEL", "grok-reasoning")
-sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # ── isolate ALL persistent stores into a temp dir so a test run never
 #    touches the real eliana_memory/ (evaluator + consolidation write here) ──
@@ -25,6 +25,15 @@ _H._HISTORY_PATH = _TMP / "canonical_history.jsonl"
 
 import httpx
 import executor, eliana_voice, eliana_trace
+import eliana_conversational as _ec
+
+# real conversational calls — needs the key for the resolved provider (Grok
+# by default). Skip cleanly otherwise instead of dying mid-stream.
+_KEY_FOR = {"grok": "XAI_API_KEY", "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
+_prov = _ec.conversational_model()["provider"]
+if not os.getenv(_KEY_FOR.get(_prov, ""), ""):
+    print(f"[SKIP] test_lifecycle makes real {_prov} calls — set {_KEY_FOR.get(_prov, '?')} to run it")
+    sys.exit(0)
 
 BASE = "http://127.0.0.1:8765"
 

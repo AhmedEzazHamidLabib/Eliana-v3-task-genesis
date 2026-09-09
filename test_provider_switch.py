@@ -17,7 +17,7 @@ Verifies:
   - the eden generator is unchanged (grok-4.20-0309-non-reasoning), and an A/B
     on the conversational --model still can't move the evaluator or eden.
 
-Run:  .venv/Scripts/python.exe test_provider_switch.py
+Run:  python test_provider_switch.py
 """
 import importlib
 import os

@@ -49,7 +49,7 @@ Grok-backed freeform in-character conversation ("the woman"/Eve vs the player as
 - **Branch state:** `main` == `genesis` == **`7453b1a`** (`main` was fast-forwarded to `genesis`; both carry the Grok switch, Eden mode, the Genesis cinematic scene, and the Genesis single-hero-image rework). `voice-working` / `voice-backup` still at `798171e`. Nothing pushed.
 - **Uncommitted on `main` (as of the last session):** the **prompt + provider consolidation** — new leaf module `eliana_prompts.py` (core file #11, §2), 7 cognition files rewired to import from it, CLAUDE_COMPACT §2/§13.1/§13.2 updated. Pure relocation — 38 baseline prompt/provider values verified byte-identical (incl. both full generation prompts + evaluator inputs). Full test suite green (see §13.2 for the prompt-touching subset). Not committed; `main`, not pushed. **See §13.2 to work on prompts directly.**
 - Untracked: `eliana_prompts.py`.
-- **Known false test failure (unchanged):** `test_eden_mode.py` PART 1 "no real-store pollution" trips whenever `eliana_memory/eden_mode.json` exists locally (gitignored, normal after any local Eden use — and set `{"active": false}` if a screenshot/`--ui` session left it `true`, or routing breaks). `test_ui.py` fails **only** on the :8770 port conflict with a running `--ui` server. `test_personhood*` / `test_conversation` need OpenAI credits (skip / qualitative-only under Grok).
+- **Test notes:** `test_eden_mode.py` PART 1 "no real-store pollution" used to trip whenever `eliana_memory/eden_mode.json` existed locally; fixed 2026-09-09 (`executor._eden_state_path()` now derives from `eliana_memory.MEMORY_DIR`, so the standard store isolation covers it). If a screenshot/`--ui` session leaves the real file at `{"active": true}`, set it to `false` or routing stays in Eden. `test_ui.py` fails **only** on the :8770 port conflict with a running `--ui` server. `test_personhood*` / `test_conversation` need OpenAI credits (skip / qualitative-only under Grok).
 
 ### Current non-regression set
 
@@ -1066,7 +1066,8 @@ These are durable lessons, not history for history's sake.
 
 Run with:
 ```text
-.venv/Scripts/python.exe <test_file>
+.venv/Scripts/python.exe <test_file>    # Windows
+.venv/bin/python <test_file>            # macOS / Linux
 ```
 
 Major tests:

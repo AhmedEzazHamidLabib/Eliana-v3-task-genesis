@@ -12,7 +12,7 @@ verdict must not be blindly inherited; a repeated clever motif must not get a
 high humor score. Hard-asserts only the unambiguous signals; the rest is
 printed for review.
 
-Run:  .venv/Scripts/python.exe test_evaluator_reasoning.py
+Run:  python test_evaluator_reasoning.py
 """
 import json
 import os

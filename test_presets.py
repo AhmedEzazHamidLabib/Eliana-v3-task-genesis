@@ -2,7 +2,7 @@
 Same prompt, same pipeline; only the model changes. Not a quality judgement."""
 import sys, asyncio, time, json, os, tempfile, pathlib
 os.environ.setdefault("ELIANA_HISTORY_PERSIST", "0")
-sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import eliana_memory as _M
 _TMP = pathlib.Path(tempfile.mkdtemp(prefix="eliana-presets-"))
 for _a in ("MEMORIES_PATH", "USER_MODEL_PATH", "RELATIONSHIP_PATH", "SELF_MODEL_PATH",

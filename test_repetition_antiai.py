@@ -15,7 +15,7 @@ Sequence-A/B/C/D scenarios from the checkpoint spec. Asserts the DISTINCTION
 pattern-aware one; a stack of unforced assistantisms is taxed) — not hardcoded
 values.
 
-Run:  .venv/Scripts/python.exe test_repetition_antiai.py
+Run:  python test_repetition_antiai.py
 """
 import os
 import sys

@@ -26,7 +26,7 @@ Structural checks:
     rebuilt; the collapse behavior is the same #app[data-eden-panels] toggle.
   - the existing Eden backend routing / entry-exit is untouched.
 
-Run:  .venv/Scripts/python.exe test_genesis_scene.py
+Run:  python test_genesis_scene.py
 """
 import pathlib
 import re

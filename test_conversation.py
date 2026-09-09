@@ -3,7 +3,7 @@ Drives process_user_turn directly. Prints full responses for manual review."""
 import os, tempfile, pathlib
 os.environ.setdefault("ELIANA_HISTORY_PERSIST", "0")
 import sys
-sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # isolate persistent stores — the real evaluator + consolidation write here
 import eliana_memory as _M
 _TMP = pathlib.Path(tempfile.mkdtemp(prefix="eliana-conv-"))
@@ -18,6 +18,15 @@ import eliana_affect as _AF
 _AF.reset_cache()
 import asyncio
 import executor
+import eliana_conversational as _ec
+
+# real generation + real evaluator — needs the key for whichever provider the
+# conversational preset resolves to (Grok by default). Skip cleanly otherwise.
+_KEY_FOR = {"grok": "XAI_API_KEY", "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
+_prov = _ec.conversational_model()["provider"]
+if not os.getenv(_KEY_FOR.get(_prov, ""), ""):
+    print(f"[SKIP] test_conversation makes real {_prov} calls — set {_KEY_FOR.get(_prov, '?')} to run it")
+    sys.exit(0)
 
 def clean(s): return (s or "").encode("ascii", "replace").decode("ascii")
 

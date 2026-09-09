@@ -7,14 +7,14 @@ wit substituting for judgment, generic "personality-shaped" replies. Real
 gpt-5.6-terra generation + the real off-path evaluator. Behavioral-property
 checks, not exact wording. Complements (does not replace) test_personhood.py A-K.
 
-Run:  .venv/Scripts/python.exe test_personhood_sharp.py
+Run:  python test_personhood_sharp.py
 Needs OPENAI_API_KEY. Several minutes; run backgrounded.
 """
 import os, sys, re, json, time, tempfile, pathlib
 
 os.environ.setdefault("ELIANA_HISTORY_PERSIST", "0")
 os.environ.setdefault("ELIANA_CONTEXT_NO_MEMORY", "1")
-sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import eliana_memory as M
 _TMP = pathlib.Path(tempfile.mkdtemp(prefix="eliana-sharp-"))

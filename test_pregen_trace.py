@@ -7,8 +7,9 @@ The trace render must break the window between `turn_lock.acquired` and
 
 Run:  python test_pregen_trace.py
 """
+import os
 import sys, time
-sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import eliana_trace as T
 
 fails = 0

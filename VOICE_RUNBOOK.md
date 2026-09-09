@@ -7,10 +7,19 @@ kept working. Not architecture — just the correct sequence of commands.
 
 ## HOW TO START
 
+Windows (PowerShell):
+
 ```powershell
-cd C:\AIProjects\Eliana-JARVIS
+cd <repo>
 $env:ELIANA_UI_HUME_CLM_PORT = "8765"
 .venv\Scripts\python.exe executor.py --ui
+```
+
+macOS / Linux:
+
+```bash
+cd <repo>
+ELIANA_UI_HUME_CLM_PORT=8765 .venv/bin/python executor.py --ui
 ```
 
 `ELIANA_UI_HUME_CLM_PORT = "8765"` is required whenever the ngrok tunnel is
@@ -42,7 +51,21 @@ All three must return `200` before Hume voice can work end-to-end. If the
 tunnel 502s, check 8765 first — a 502 with a healthy 8765 means a stale
 dashboard URL; a 502 with a dead 8765 means the companion CLM never started.
 
-## HOW TO KILL — IMPORTANT: kill the whole process tree, not one PID
+## HOW TO KILL
+
+### macOS / Linux
+
+`Ctrl+C` in the terminal is enough — a `python -m venv` interpreter is a single
+process. Confirm the ports are free before the next launch:
+
+```bash
+lsof -iTCP:8770 -sTCP:LISTEN; lsof -iTCP:8765 -sTCP:LISTEN
+```
+
+Both should print nothing. If something is still listening, `kill <pid>` from
+the `lsof` output.
+
+### Windows — IMPORTANT: kill the whole process tree, not one PID
 
 `.venv` here was created with the third-party `virtualenv` package. On
 Windows, `virtualenv`'s `Scripts\python.exe` is a small redirector **stub**,

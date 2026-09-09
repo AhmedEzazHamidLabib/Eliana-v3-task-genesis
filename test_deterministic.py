@@ -1,7 +1,8 @@
 """Deterministic (no-API) checks: §5 prosody split, §6 bootstrap, §7 task
 detection, §8 registered action, §1 supersession string logic."""
+import os
 import sys
-sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import executor as e
 import eliana_voice as v
 

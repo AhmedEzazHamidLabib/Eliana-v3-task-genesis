@@ -18,6 +18,15 @@ import numpy as np
 
 import eliana_aec as aec
 
+# The WebRTC canceller wheel (aec-audio-processing) only ships for Windows.
+# Everything that doesn't touch the APM itself still runs elsewhere; the
+# canceller section and the "wheel present" preflight check are skipped.
+try:
+    import aec_audio_processing  # noqa: F401
+    HAVE_WHEEL = True
+except ImportError:
+    HAVE_WHEEL = False
+
 fails = 0
 
 
@@ -82,37 +91,45 @@ check("chunked resample: no seam discontinuity", float(d.max()) < 1500, f"max ju
 
 # ── 3. the canceller: synthetic echo + double-talk ─────────────────────
 print("\n=== _EchoCanceller (WebRTC AEC3) ===")
-SR = aec.TARGET_SR
-FS = aec.FRAME_SAMPLES
-ec = aec._EchoCanceller(stream_delay_ms=40)
-check("canceller frame_bytes matches TARGET_SR", ec.frame_bytes == FS * 2, f"{ec.frame_bytes} vs {FS*2}")
 
-rng = np.random.default_rng(0)
-N = SR * 3
-far = (9000 * np.sin(2 * np.pi * 280 * np.arange(N) / SR)
-       + 3500 * np.sin(2 * np.pi * 770 * np.arange(N) / SR)).astype(np.float64)
-delay = 140
-echo = np.zeros(N)
-echo[delay:] = 0.5 * far[:-delay]
-near = np.zeros(N)
-near[int(SR * 1.2):int(SR * 2.2)] = 3600 * rng.standard_normal(int(SR * 1.0))
-mic = np.clip(echo + near + 20 * rng.standard_normal(N), -32768, 32767)
 
-out = []
-for s in range(0, N - FS, FS):
-    ec.render(far[s:s + FS].astype("<i2").tobytes())
-    o, _v = ec.capture(mic[s:s + FS].astype("<i2").tobytes())
-    out.extend(struct.unpack("<%dh" % FS, o))
-out = np.array(out, float)
-a, b = int(SR * 0.6), int(SR * 1.1)         # echo-only, post-converge
-erle = 20 * math.log10((rms(mic, a, b) + 1e-9) / (rms(out, a, b) + 1e-9))
-c, d = int(SR * 1.4), int(SR * 2.1)          # double-talk
-keep = rms(out, c, d) / (rms(mic, c, d) + 1e-9)
-print(f"   ERLE echo-only = {erle:.1f} dB   double-talk near-speech keep = {keep:.2f}")
-check("echo strongly attenuated (ERLE >= 10 dB)", erle >= 10.0, f"{erle:.1f} dB")
-check("near speech during double-talk survives (keep >= 0.25)", keep >= 0.25, f"{keep:.2f}")
-q, r = int(SR * 0.05), int(SR * 0.2)         # echo-only region should be quiet vs mic
-check("echo-only residual well below mic", rms(out, a, b) < 0.6 * rms(mic, a, b))
+def canceller_section():
+    SR = aec.TARGET_SR
+    FS = aec.FRAME_SAMPLES
+    ec = aec._EchoCanceller(stream_delay_ms=40)
+    check("canceller frame_bytes matches TARGET_SR", ec.frame_bytes == FS * 2, f"{ec.frame_bytes} vs {FS*2}")
+
+    rng = np.random.default_rng(0)
+    N = SR * 3
+    far = (9000 * np.sin(2 * np.pi * 280 * np.arange(N) / SR)
+           + 3500 * np.sin(2 * np.pi * 770 * np.arange(N) / SR)).astype(np.float64)
+    delay = 140
+    echo = np.zeros(N)
+    echo[delay:] = 0.5 * far[:-delay]
+    near = np.zeros(N)
+    near[int(SR * 1.2):int(SR * 2.2)] = 3600 * rng.standard_normal(int(SR * 1.0))
+    mic = np.clip(echo + near + 20 * rng.standard_normal(N), -32768, 32767)
+
+    out = []
+    for s in range(0, N - FS, FS):
+        ec.render(far[s:s + FS].astype("<i2").tobytes())
+        o, _v = ec.capture(mic[s:s + FS].astype("<i2").tobytes())
+        out.extend(struct.unpack("<%dh" % FS, o))
+    out = np.array(out, float)
+    a, b = int(SR * 0.6), int(SR * 1.1)         # echo-only, post-converge
+    erle = 20 * math.log10((rms(mic, a, b) + 1e-9) / (rms(out, a, b) + 1e-9))
+    c, d = int(SR * 1.4), int(SR * 2.1)          # double-talk
+    keep = rms(out, c, d) / (rms(mic, c, d) + 1e-9)
+    print(f"   ERLE echo-only = {erle:.1f} dB   double-talk near-speech keep = {keep:.2f}")
+    check("echo strongly attenuated (ERLE >= 10 dB)", erle >= 10.0, f"{erle:.1f} dB")
+    check("near speech during double-talk survives (keep >= 0.25)", keep >= 0.25, f"{keep:.2f}")
+    check("echo-only residual well below mic", rms(out, a, b) < 0.6 * rms(mic, a, b))
+
+
+if HAVE_WHEEL:
+    canceller_section()
+else:
+    print("   [SKIP] aec-audio-processing wheel not installed (Windows-only) — canceller checks need it")
 
 # ── 4. echo_likelihood classifier ─────────────────────────────────────
 print("\n=== echo_likelihood classifier ===")
@@ -155,7 +172,11 @@ importlib.reload(aec)
 check("ELIANA_AEC=0 -> preflight rejects", aec.AecMicrophoneInterface._preflight() == "ELIANA_AEC=0")
 os.environ["ELIANA_AEC"] = "1"
 importlib.reload(aec)
-check("ELIANA_AEC=1 + wheel present -> preflight passes", aec.AecMicrophoneInterface._preflight() == "")
+if HAVE_WHEEL:
+    check("ELIANA_AEC=1 + wheel present -> preflight passes", aec.AecMicrophoneInterface._preflight() == "")
+else:
+    check("ELIANA_AEC=1 without the wheel -> preflight names the missing package",
+          aec.AecMicrophoneInterface._preflight().startswith("aec-audio-processing not importable"))
 
 # ── 6. executor secondary-guard wiring ────────────────────────────────
 print("\n=== executor.note_hume_interruption secondary guard ===")

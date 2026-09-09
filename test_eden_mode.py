@@ -23,7 +23,7 @@ PART 2 (gated on XAI_API_KEY): one real Eden turn through the PRODUCTION path
   model actually backed the call, a non-empty in-character reply came back, and
   the Panel-16 seed fired on the FIRST eden turn and NOT on the second.
 
-Run:  .venv/Scripts/python.exe test_eden_mode.py
+Run:  python test_eden_mode.py
 """
 import os
 import sys
@@ -35,7 +35,7 @@ import subprocess
 
 os.environ.setdefault("ELIANA_HISTORY_PERSIST", "0")
 os.environ.setdefault("ELIANA_CONTEXT_NO_MEMORY", "1")
-sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import eliana_memory as _M
 _TMP = pathlib.Path(tempfile.mkdtemp(prefix="eliana-eden-"))
@@ -55,8 +55,11 @@ executor._EDEN_STATE_PATH = _TMP / "eden_mode.json"
 import eliana_conversational as ec
 import eliana_context as ectx
 
-REPO = pathlib.Path(r"C:\AIProjects\Eliana-JARVIS")
+REPO = pathlib.Path(__file__).resolve().parent
 HAVE_XAI = bool(os.getenv("XAI_API_KEY"))
+# snapshot of the REAL eden sidecar before anything runs (see PART 1 at the end)
+_real_eden = REPO / "eliana_memory" / "eden_mode.json"
+_REAL_EDEN_BEFORE = (_real_eden.stat().st_mtime_ns, _real_eden.read_bytes()) if _real_eden.exists() else None
 fails = 0
 
 
@@ -216,8 +219,11 @@ else:
 
 print("\n── PART 1: no real-store pollution ──")
 _real = REPO / "eliana_memory" / "eden_mode.json"
-check("this test did NOT write the real eliana_memory/eden_mode.json",
-      not _real.exists() or _real.read_text(encoding="utf-8") == "")
+# compare against the snapshot taken at import — the file may legitimately
+# exist from local Eden use; what matters is that THIS test never touched it.
+_after = (_real.stat().st_mtime_ns, _real.read_bytes()) if _real.exists() else None
+check("this test did NOT write the real eliana_memory/eden_mode.json", _after == _REAL_EDEN_BEFORE,
+      f"before={_REAL_EDEN_BEFORE and _REAL_EDEN_BEFORE[1][:40]} after={_after and _after[1][:40]}")
 
 print()
 if fails:

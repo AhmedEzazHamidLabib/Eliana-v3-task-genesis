@@ -16,7 +16,7 @@ import os, sys, json, time, asyncio, tempfile, pathlib
 os.environ.setdefault("ELIANA_HISTORY_PERSIST", "0")
 os.environ.setdefault("ELIANA_CONTEXT_NO_MEMORY", "1")
 os.environ.setdefault("ELIANA_EVALUATOR_MODEL", "grok-reasoning")
-sys.path.insert(0, r"C:\AIProjects\Eliana-JARVIS")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import eliana_memory as _M
 _TMP = pathlib.Path(tempfile.mkdtemp(prefix="eliana-barge-"))

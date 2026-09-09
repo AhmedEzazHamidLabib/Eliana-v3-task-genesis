@@ -31,6 +31,20 @@ os.environ.setdefault("ELIANA_TRACE", "0")
 
 import httpx
 
+# isolate every persistent store — New Session (rotate_session) resets the
+# Eden sidecar and the greeting path commits canonical turns; none of that may
+# land in the real eliana_memory/.
+import tempfile, pathlib
+import eliana_memory as _M
+_TMP = pathlib.Path(tempfile.mkdtemp(prefix="eliana-bootstrap-"))
+for _a in ("MEMORIES_PATH", "USER_MODEL_PATH", "RELATIONSHIP_PATH", "SELF_MODEL_PATH",
+           "PENDING_THREADS_PATH", "NARRATIVE_PATH", "LAST_EVAL_PATH", "THINKING_STATE_PATH",
+           "AFFECT_STATE_PATH", "AFFECT_HISTORY_PATH"):
+    setattr(_M, _a, _TMP / getattr(_M, _a).name)
+_M.MEMORY_DIR = _TMP
+import eliana_affect as _AF
+_AF.reset_cache()
+
 import eliana_history as H
 import eliana_voice as v
 import eliana_conversational as ec
