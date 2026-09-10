@@ -220,6 +220,7 @@ def _build_evaluator_input(
     self_model: list | None = None,
     pending_threads: list | None = None,
     eden: bool = False,
+    eden_beat: dict | None = None,
 ) -> str:
     """Every source is given an explicit semantic role so the evaluator does not
     treat background evidence as authority. The MASTER PERSONHOOD block defines
@@ -266,6 +267,16 @@ def _build_evaluator_input(
         last_feedback = last_evaluation.get("evaluation", {}).get("next_turn_feedback", "") or ""
 
     eden_text = _prompts.EVALUATOR_EDEN_BLOCK if eden else ""
+    if eden and eden_beat and eden_beat.get("status") == "open":
+        try:
+            eden_text += _prompts.EDEN_BEAT_EVALUATOR_ADDENDUM.format(
+                objective=(eden_beat.get("adam_wants") or eden_beat.get("player_objective") or "").strip(),
+                fulfilment=(eden_beat.get("fulfilment") or "").strip(),
+                turns_used=int(eden_beat.get("turns_used", 0) or 0),
+                turn_budget=int(eden_beat.get("turn_budget", 12) or 12),
+            )
+        except Exception:  # noqa: BLE001 — never break evaluation over the beat addendum
+            pass
 
     if prosody:
         top = sorted(prosody.items(), key=lambda kv: kv[1], reverse=True)[:6]
@@ -350,6 +361,7 @@ def run_evaluator(
     self_model: list | None = None,
     pending_threads: list | None = None,
     eden: bool = False,
+    eden_beat: dict | None = None,
 ) -> dict:
     """
     Never raises. On any failure (model call, JSON parsing), prints a short
@@ -367,7 +379,7 @@ def run_evaluator(
             retrieved_user_model, narrative_summary, last_evaluation, soul_protocol,
             prosody=prosody, current_affect=current_affect,
             relationship=relationship, self_model=self_model,
-            pending_threads=pending_threads, eden=eden,
+            pending_threads=pending_threads, eden=eden, eden_beat=eden_beat,
         )
         raw = _call_model(EVALUATOR_PROMPT, evaluator_input, max_tokens=1200)
         data = _extract_json(raw)
@@ -382,6 +394,17 @@ def run_evaluator(
         data.setdefault("eliana_affect_update", {"dimension_deltas": {}, "emotions": {}, "note": None})
         data.setdefault("sensitivity_adjustments", {})
         data.setdefault("evaluation", EMPTY_EVALUATION["evaluation"])
+        # Eden beat objective (item 4) — only meaningful on an Eden turn with an
+        # open beat; normalise so the executor can read it uniformly.
+        if eden and eden_beat:
+            eo = data.get("eden_objective")
+            if not isinstance(eo, dict) or eo.get("status") not in ("open", "met", "failed"):
+                eo = {"status": "open", "evidence": "", "turns_used": None}
+            data["eden_objective"] = {
+                "status": eo.get("status", "open"),
+                "evidence": (eo.get("evidence") or "")[:400],
+                "turns_used": eo.get("turns_used"),
+            }
         return data
     except Exception as e:
         print(f"[evaluator warning: {e}]")

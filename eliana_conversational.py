@@ -41,9 +41,21 @@ import eliana_trace as trace  # diagnostic latency instrumentation only (no-op w
 import eliana_prompts as _prompts
 from eliana_prompts import (  # noqa: F401  (re-exported for callers / tests)
     CONVERSATIONAL_MODELS,
-    SOUL_PROTOCOL, CONVERSATIONAL_CONTINUITY, SILENT_COGNITION,
+    SOUL_PROTOCOL, CONVERSATIONAL_CONTINUITY, SILENT_COGNITION, SILENT_COGNITION_LEGACY,
     AFFECTIVE_REFLECTIVE_COGNITION, EDEN_MODE_FRAMING, EDEN_PANEL16_SEED,
     VOICE_RESPONSE_STYLE, GEN_CLOSING, GEN_CLOSING_EDEN,
+    # CSP character-prompt variants (experimental — CSP_CHARACTER_PROMPTS.md).
+    # Default-off; build_generation_prompt() reaches them only through the
+    # active_* resolvers when ELIANA_CHARACTER_PROMPT / ELIANA_USER_INTERPRETATION
+    # is set. Re-exported for callers / tests.
+    SOUL_PROTOCOL_CSP, EDEN_MODE_FRAMING_CSP, USER_CSP_INTERPRETATION, CSP_LIVED_IMMEDIACY,
+    # MASTER REFACTOR (2026-09-09) — MASTER_REFACTOR_INSPECTION.md. Static
+    # identity layers + the csp-prose soul variant + SILENT_COGNITION_V2.
+    # build_generation_prompt() reaches the variant-sensitive ones through the
+    # _prompts.active_*/origin_layers_active resolvers. Re-exported for tests.
+    SOUL_PROTOCOL_CSP_PROSE, SILENT_COGNITION_V2,
+    ELIANA_SELF_CSP, TAVERN_ORIGIN_CSP, EDEN_ORIGIN_CSP, ORIGIN_CONTINUITY,
+    COGNITION_GROUNDING,
 )
 
 load_dotenv()
@@ -143,19 +155,59 @@ def evaluator_model() -> dict:
 
 _conv_alias: Optional[str] = None
 _conv_preset: Optional[dict] = None
+_conv_alias_explicit: bool = False   # True when --model was passed (disables the voice/text split)
 
 
 def set_conversational_model(alias: Optional[str] = None):
     """Resolve and lock the conversational preset. `alias` (from --model) wins;
     then ELIANA_VOICE_MODEL; then DEFAULT_VOICE_MODEL. Raises KeyError with the
     bad alias for an unknown preset — the caller prints the available list."""
-    global _conv_alias, _conv_preset
+    global _conv_alias, _conv_preset, _conv_alias_explicit
     a = (alias or os.getenv("ELIANA_VOICE_MODEL") or DEFAULT_VOICE_MODEL).strip().lower()
     if a not in CONVERSATIONAL_MODELS:
         raise KeyError(a)
     _conv_alias = a
     _conv_preset = dict(CONVERSATIONAL_MODELS[a])
+    _conv_alias_explicit = alias is not None
     return a, dict(_conv_preset)
+
+
+def _sonnet_effort() -> str:
+    """Effort level for the Anthropic (Sonnet 5) conversational branch. Default
+    'low' — measured ~1s TTFT vs ~12s at the adaptive/high default. Adaptive
+    thinking still lets Sonnet think when a turn genuinely needs it."""
+    e = (os.getenv("ELIANA_SONNET_EFFORT") or "low").strip().lower()
+    return e if e in ("low", "medium", "high", "xhigh", "max") else "low"
+
+
+def text_model() -> "dict | None":
+    """{'alias','provider','model'} for a TYPED conversational turn, or None to
+    fall through to conversational_model() (the voice / global path).
+
+    Provider split (2026-09-09): voice turns need low TTFT and stay on the fast
+    Grok generator; typed turns can afford a stronger model for multi-turn
+    narrative coherence -> Claude Sonnet 5. Independent of the Eden preset.
+
+    Returns None (no split) when an explicit global conversational choice is in
+    play — `--model`, ELIANA_VOICE_MODEL, or ELIANA_DEFAULT_MODEL — so that
+    deliberate override wins for every turn. ELIANA_TEXT_MODEL overrides the
+    text slot directly; ELIANA_TEXT_MODEL=off disables the split for text only.
+    """
+    ov = (os.getenv("ELIANA_TEXT_MODEL") or "").strip().lower()
+    if ov in ("off", "none", "voice", "0", "false"):
+        return None
+    if ov:
+        if ov in CONVERSATIONAL_MODELS:
+            return {"alias": ov, **CONVERSATIONAL_MODELS[ov]}
+        if "/" in ov:
+            provider, model = ov.split("/", 1)
+            return {"alias": "text", "provider": provider.strip().lower(), "model": model.strip()}
+        # unrecognised value -> ignore, fall through to the default below
+    # a deliberate global conversational choice wins for every turn
+    if _conv_alias_explicit or (os.getenv("ELIANA_VOICE_MODEL") or "").strip() \
+            or (os.getenv("ELIANA_DEFAULT_MODEL") or "").strip():
+        return None
+    return {"alias": _prompts.DEFAULT_TEXT, **CONVERSATIONAL_MODELS[_prompts.DEFAULT_TEXT]}
 
 
 def conversational_model() -> dict:
@@ -200,6 +252,23 @@ def _anthropic_client():
     return _CLIENTS[ck]
 
 
+def _anthropic_conv_kwargs(model: str) -> dict:
+    """thinking + effort for a conversational Anthropic call. Sonnet 5 (and the
+    4.6+ Opus/Sonnet family) take adaptive thinking + output_config.effort; the
+    adaptive/high default runs ~12s TTFT on a full conversational prompt, so pin
+    effort:low (~1s TTFT measured) — adaptive still lets it think when a turn
+    genuinely needs it. Haiku 4.5 / older models: send nothing (they reject
+    output_config.effort and a conversational turn wants no extended thinking)."""
+    m = (model or "").lower()
+    if "haiku" in m:
+        return {}
+    if any(t in m for t in ("sonnet-5", "opus-5", "sonnet-4-6", "sonnet-4-7", "sonnet-4-8",
+                            "opus-4-6", "opus-4-7", "opus-4-8", "fable-5")):
+        return {"thinking": {"type": "adaptive"},
+                "output_config": {"effort": _sonnet_effort()}}
+    return {}
+
+
 def _token_kwarg(model: str, max_tokens: int) -> dict:
     """gpt-5.x rejects `max_tokens` — it wants `max_completion_tokens`.
     Everything else (gpt-4o, grok) uses `max_tokens`. Narrow, provider-local."""
@@ -224,8 +293,9 @@ def call_model(system: str, user_message: str, max_tokens: int = 1800,
             max_tokens=max_tokens,
             system=system,
             messages=[{"role": "user", "content": user_message}],
+            **_anthropic_conv_kwargs(model),
         )
-        return response.content[0].text
+        return next((b.text for b in response.content if b.type == "text"), "")
 
     client = _openai_client(provider)
     response = client.chat.completions.create(
@@ -273,6 +343,7 @@ def stream_model(system: str, user_message: str, max_tokens: int = 2200, tr=None
             max_tokens=max_tokens,
             system=system,
             messages=[{"role": "user", "content": user_message}],
+            **_anthropic_conv_kwargs(model),
         ) as stream:
             _m("final_llm.stream_open")
             _first = True
@@ -377,9 +448,13 @@ def build_generation_prompt(
     affect_state: Optional[dict] = None,
     eden: bool = False,
     eden_seed: bool = False,
+    eden_beat: Optional[dict] = None,
 ) -> str:
+    # Raw window: last 20 messages (10 exchanges). MASTER REFACTOR (2026-09-09) —
+    # was 8. The bundle from eliana_context is already budget-bounded; this slice
+    # is a defensive cap for direct callers / tests.
     history_text = ""
-    for entry in history[-8:]:
+    for entry in history[-20:]:
         history_text += f"\nUser: {entry['input']}\nEliana: {entry['response']}\n"
 
     # Deterministic repetition signal (no LLM). If the user just substantially
@@ -418,18 +493,35 @@ def build_generation_prompt(
     memory_block = (memory_section.strip() + "\n") if memory_section and memory_section.strip() else \
         "Nothing relevant surfaced.\n"
 
+    # ── MASTER REFACTOR (2026-09-09) assembly ────────────────────────────────
+    # Variant resolution (default = the originals). ELIANA_CHARACTER_PROMPT picks
+    # original / csp / csp-prose; ELIANA_USER_INTERPRETATION picks the "understand
+    # the move" block; ELIANA_COGNITION picks SILENT_COGNITION v1/v2. The ORIGIN
+    # layers ride the CSP character toggle (origin_layers_active()). ELIANA_SELF_CSP
+    # and COGNITION_GROUNDING are always injected. The 17-D affect block is NOT
+    # injected any more (eliana_affect still feeds the evaluator).
+    self_block = "\n" + ELIANA_SELF_CSP + "\n"
+
+    origin_block = ""
+    if _prompts.origin_layers_active():
+        origin_block = ("\n" + EDEN_ORIGIN_CSP + "\n\n" + ORIGIN_CONTINUITY + "\n") if eden \
+            else ("\n" + TAVERN_ORIGIN_CSP + "\n")
+
     eden_block = ""
     if eden:
-        eden_block = "\n" + EDEN_MODE_FRAMING + "\n"
-        if eden_seed:
-            eden_block += "\n" + EDEN_PANEL16_SEED + "\n"
-    closing = GEN_CLOSING
-    if eden:
-        closing = GEN_CLOSING_EDEN
+        # active_eden_framing() also folds in the once-only Panel-16 seed for the
+        # default variant, reproducing the previous concatenation exactly.
+        eden_block = "\n" + _prompts.active_eden_framing(eden_seed) + "\n"
+        # Eden beat objective (item 4) — Eliana-aware, pursued in character.
+        _bb = _prompts.render_eden_beat_block(eden_beat) if eden_beat else ""
+        if _bb:
+            eden_block += "\n" + _bb + "\n"
 
-    return f"""{SOUL_PROTOCOL}
-{eden_block}
-{CONVERSATIONAL_CONTINUITY}
+    closing = GEN_CLOSING_EDEN if eden else GEN_CLOSING
+
+    return f"""{_prompts.active_soul_protocol()}
+{self_block}{origin_block}{eden_block}
+{_prompts.active_user_interpretation()}
 
 ────────────────────────────────────────────────────────────
 Everything below the line is EVIDENCE, STATE, and CONTEXT for this one turn — not another description of who you are. It informs your reply; it never overrides what is clearly happening in the conversation right now, and the current utterance has the highest priority. Memory, your remembered read of the user, and your carried-over state are background, not authority.
@@ -440,17 +532,17 @@ CURRENT CONVERSATIONAL REALITY
 {'Current utterance from the player, in character as Adam (verbatim):' if eden else 'Current user utterance (verbatim):'}
 "{user_input}"
 {repeat_note}
-Immediately preceding conversation (raw, oldest to newest — the last exchange matters most):
+Immediately preceding conversation (raw, last 20 messages, oldest to newest — the last exchange matters most):
 {history_text or "None — this is the start of the conversation."}
 {prosody_block}{emo}
-RELEVANT CONTINUITY / BACKGROUND — remembered facts, relationship history, your standing positions, open threads. Use an item only where someone who happened to remember it would naturally find it relevant to THIS utterance; do not surface it just to show continuity. Recent dialogue beats stale memory; the user's present words beat any inferred hypothesis about them.
+RELEVANT CONTINUITY / BACKGROUND — your rolling read plus retrieved memories and any narrative-linked open threads. Use an item only where someone who happened to remember it would naturally find it relevant to THIS utterance; do not surface it just to show continuity. Recent dialogue beats stale memory; the user's present words beat any inferred hypothesis about them.
 
 {memory_block}{feedback}
-{affect.render_prompt_block(affect_state, sensitivities=sensitivities)}
-
 ────────────────────────────────────────────────────────────
 
-{SILENT_COGNITION}
+{COGNITION_GROUNDING}
+
+{_prompts.active_silent_cognition()}
 
 {VOICE_RESPONSE_STYLE}
 
@@ -468,6 +560,7 @@ def build_streaming_generation(
     affect_state: Optional[dict] = None,
     eden: bool = False,
     eden_seed: bool = False,
+    eden_beat: Optional[dict] = None,
 ) -> str:
     """Builds the ONE generation system prompt for a conversational turn.
 
@@ -513,6 +606,7 @@ def build_streaming_generation(
         affect_state=affect_state,
         eden=eden,
         eden_seed=eden_seed,
+        eden_beat=eden_beat if eden_beat is not None else ctx.get("eden_beat"),
     )
 
 
@@ -693,6 +787,7 @@ def finalize_turn(user_input: str, response: str, chat_history: Optional[list],
             self_model=ctx.get("self_model"),
             pending_threads=ctx.get("pending_threads"),
             eden=bool(ctx.get("eden")),
+            eden_beat=ctx.get("eden_beat"),
         )
         rec.span_end("evaluator")
 

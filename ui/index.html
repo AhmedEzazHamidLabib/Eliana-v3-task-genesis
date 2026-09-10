@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>ELIANA · V-Model</title>
 <link rel="stylesheet" href="/ui/styles.css" />
+<!-- ═══ DEV-ONLY — Eden iteration tools (CLAUDE_COMPACT §13.6); remove before launch ═══ -->
+<link rel="stylesheet" href="/ui/dev/eden_dev_tools.css" />
 <script>
   // avatar asset manifest — see ui/avatar/manifest.json (placeholder asset;
   // required real-asset layers documented there and in the final report).
@@ -35,6 +37,11 @@
     </div>
 
     <button class="g-leave" id="g-leave" type="button" title="Return to the V-Model interface (this conversation is kept)">&#9668; Leave the Riverbank</button>
+
+    <div class="g-objective" id="g-objective" hidden>
+      <div class="g-obj-label">ADAM'S AIM <span class="g-obj-count" id="g-obj-count"></span></div>
+      <div class="g-obj-text" id="g-obj-text"></div>
+    </div>
   </div>
 
   <!-- state-panel collapse tab — a top-level child (NOT inside #genesis or
@@ -284,5 +291,7 @@
 <script src="/ui/voice-status.js"></script>
 <script src="/ui/voice-owner.js"></script>
 <script src="/ui/app.js"></script>
+<!-- ═══ DEV-ONLY — Eden iteration tools (CLAUDE_COMPACT §13.6); remove before launch ═══ -->
+<script src="/ui/dev/eden_dev_tools.js"></script>
 </body>
 </html>

@@ -223,6 +223,9 @@
       if (viewport && viewport.setPortrait) viewport.setPortrait(null);
       const inp = $("#input");
       if (inp) inp.placeholder = active ? "Say something…" : "Message Eliana…";
+      // the visible message set just changed (pre-Eden turns hidden on enter,
+      // shown again on exit) — snap the scroll so the newest turn stays in view.
+      const _box = $("#transcript"); if (_box) stickBottom(_box);
     }
     // side-nav entry. Three states:
     //   no Eden session yet   -> only "Get to know Eliana" (plays the cutscene)
@@ -282,10 +285,30 @@
     el.classList.remove("mode-flash"); void el.offsetWidth; el.classList.add("mode-flash");
   }
 
+  // Eden beat objective (item 4) — a small HUD line: the player-visible
+  // objective + turn count + resolved state. Eliana is aware of this; it is not
+  // a covert quest tracker.
+  function applyEdenBeat(s) {
+    const box = $("#g-objective"); if (!box) return;
+    const b = s && s.eden && s.eden.active && s.eden.beat;
+    if (!b) { box.hidden = true; return; }
+    box.hidden = false;
+    box.dataset.status = b.status || "open";
+    const cnt = $("#g-obj-count"), txt = $("#g-obj-text");
+    if (b.status === "met" || b.status === "failed") {
+      if (cnt) cnt.textContent = b.status === "met" ? "· done" : "· ended";
+      if (txt) txt.textContent = b.resolution || (b.status === "met" ? "Objective met." : "Scene ended.");
+    } else {
+      if (cnt) cnt.textContent = `· ${Math.min(b.turns_used || 0, b.turn_budget || 12)}/${b.turn_budget || 12}`;
+      if (txt) txt.textContent = b.player_objective || "";
+    }
+  }
+
   function applyState(s) {
     if (!s || s.error) return;
     const it = s.interaction || {};
     applyEden(s);
+    applyEdenBeat(s);
     setTextFlash($("#tb-mode"), routeName((s.cognition && s.cognition.mode) || "CONVERSATIONAL"));
     if (!micSpeaking()) {
       app.dataset.phase = it.phase || "idle";
@@ -294,14 +317,19 @@
         thinking: "Thinking", generating: "Responding", speaking: "Speaking" }[it.phase] || cap(it.phase || "ready")));
     }
     const rt = s.runtime || {};
-    // In Eden mode the generator is the Grok eden preset for that turn — show
-    // THAT, not the (unchanged) global conversational default.
-    const cm = (s.eden && s.eden.active && rt.eden_model) ? rt.eden_model : rt.conversational_model;
+    // Show the model the LAST turn ACTUALLY ran on (rt.active_model) — the
+    // voice/text split + Eden preset resolve per-turn, so the global
+    // conversational_model() is only the voice default. Falls back to the
+    // Eden/global model before the first turn.
+    const cm = rt.active_model
+      || ((s.eden && s.eden.active && rt.eden_model) ? rt.eden_model : rt.conversational_model);
     if (cm) {
       $("#model-pill-text").textContent = `${(cm.provider || "").toUpperCase()} · ${cm.model || ""}`;
+      const _kind = cm.eden ? "Eden generator" : (cm.source === "text" || cm.source === "typed")
+        ? "Text generator" : "Voice generator";
       // full text as a tooltip so a narrow, ellipsis-truncated pill stays legible
-      $("#model-pill").title = ((s.eden && s.eden.active) ? "Eden generator — " : "Conversational model — ")
-        + `${cm.provider || "?"} / ${cm.model || "?"}` + (cm.alias ? ` (${cm.alias})` : "");
+      $("#model-pill").title = `${_kind} — ${cm.provider || "?"} / ${cm.model || "?"}`
+        + (cm.alias ? ` (${cm.alias})` : "");
       $("#badge-name").textContent = cm.alias || "eliana";
     }
     // The browser client OWNS its own mic + spoken-replies intent for this
@@ -434,6 +462,9 @@
   function renderTranscript(conv) {
     const box = $("#transcript");
     for (const m of conv) {
+      // The Eden prologue turns (mode EDEN_PROLOGUE, committed at the
+      // ?enter=eden handoff) prime the model's context only — never rendered.
+      if (m.mode === "EDEN_PROLOGUE") { rendered.add(m.id); continue; }
       if (rendered.has(m.id)) {
         // a canonical turn already shown — keep its inspectability current
         if (m.inspectable) {
@@ -568,10 +599,15 @@
     const myAbort = new AbortController(); chatAbort = myAbort;
     const box = $("#transcript");
 
-    const uNode = msgNode({ id: "opt-u", role: "user", text, source, status: "final", ts: null });
+    // Tag optimistic bubbles EDEN while an Eden turn is in flight so the
+    // #app[data-eden="1"] .msg:not(.msg-eden) display:none rule doesn't hide
+    // the user's own message + Eliana's streaming reply before the canonical
+    // (mode="EDEN") turn lands and replaces them.
+    const _optMode = edenActive ? "EDEN" : undefined;
+    const uNode = msgNode({ id: "opt-u", role: "user", text, source, status: "final", ts: null, mode: _optMode });
     uNode.dataset.optimistic = "1"; uNode.removeAttribute("data-id");
     box.appendChild(uNode);
-    const sNode = msgNode({ id: "opt-a", role: "assistant", text: "", status: "streaming", ts: null });
+    const sNode = msgNode({ id: "opt-a", role: "assistant", text: "", status: "streaming", ts: null, mode: _optMode });
     sNode.dataset.optimistic = "1"; sNode.removeAttribute("data-id");
     box.appendChild(sNode);
     const bodyTextNode = sNode.querySelector(".msg-body").childNodes[0];
@@ -1067,7 +1103,8 @@
       }
     }
     const node = msgNode({ id: "hume-proj-" + Date.now() + "-" + (++humeProjSeq),
-                           role: "user", text: clean, source: "voice", status: "final", ts: null });
+                           role: "user", text: clean, source: "voice", status: "final", ts: null,
+                           mode: edenActive ? "EDEN" : undefined });
     node.dataset.optimistic = "1";
     node.dataset.humeProj = "1";
     node.dataset.humeSeq = String(humeProjSeq);

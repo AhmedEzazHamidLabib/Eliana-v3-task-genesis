@@ -219,9 +219,12 @@ r_new = A.commit_from_evaluation({"user_affect": {"emotions": {"joy": 0.85}}}, t
 check("a newer affect result still applies", r_new["applied"] is True and A.committed_turn_version() == 11)
 
 # ══════════════════════════════════════════════════════════════════════
-# 7. generation prompt carries the committed affect + sensitivity state
+# 7. MASTER REFACTOR (2026-09-09): the 17-D affect block is NO LONGER injected
+#    into the generation prompt (USER/SELF AFFECT are re-derived each turn inside
+#    SILENT_COGNITION). eliana_affect still commits/tracks the state and still
+#    feeds it to the EVALUATOR via format_current_for_evaluator().
 # ══════════════════════════════════════════════════════════════════════
-print("\n=== generation input ===")
+print("\n=== generation input (17-D block dropped from generation) ===")
 fresh()
 A.commit_from_evaluation({
     "user_affect": {"dimensions": {"valence": 0.15, "conflict": 0.8}, "emotions": {"irritation": 0.75}},
@@ -230,20 +233,18 @@ A.commit_from_evaluation({
 }, turn_version=1)
 prompt = ec.build_streaming_generation("you're not getting it", [{"input": "hi", "response": "hey"}],
                                        {"memory_section": "", "last_feedback": ""})
-check("prompt has a CURRENT SUBJECTIVE STATE block", "CURRENT SUBJECTIVE STATE" in prompt)
-check("prompt is SPARSE — not a full 17-dimension dump",
-      sum(1 for k in A.DIMENSIONS if k in prompt) <= 6,
-      f"{sum(1 for k in A.DIMENSIONS if k in prompt)} dim keys present")
-check("prompt surfaces the strongest user emotion", "irritation" in prompt)
-check("prompt surfaces Eliana's own emotion", "curiosity" in prompt)
-check("prompt carries the ADAPTED empathy sensitivity (not the static default)",
-      f"empathy {A.snapshot()['sensitivities']['empathy']:.2f}" in prompt)
-check("prompt frames stored state as continuity/evidence, not an instruction",
-      "not a script" in prompt.lower() or "not an instruction" in prompt.lower()
-      or "latent continuity" in prompt.lower())
-check("the latent SILENT COGNITION block is present",
+check("generation prompt no longer injects the 17-D CURRENT SUBJECTIVE STATE block",
+      "CURRENT SUBJECTIVE STATE" not in prompt)
+check("generation prompt does not dump dimension keys", sum(1 for k in A.DIMENSIONS if k in prompt) <= 6)
+check("generation prompt has no ATTENTION RIGHT NOW / sensitivity dashboard line",
+      "ATTENTION RIGHT NOW" not in prompt and "toward 1.0)" not in prompt)
+check("the latent SILENT COGNITION block is still present",
       "SILENT COGNITION" in prompt and "better aimed, not weaker" in prompt)
 check("no giant JSON blob dumped into the prompt", "{\"dimensions\"" not in prompt and '"turn_version"' not in prompt)
+# the state still exists and still reaches the evaluator
+ev_block = A.format_current_for_evaluator(A.snapshot())
+check("committed affect still reaches the EVALUATOR (format_current_for_evaluator)",
+      "irritation" in ev_block and "SENSITIVITIES" in ev_block)
 
 # ══════════════════════════════════════════════════════════════════════
 # 8. evaluator stays off-path: ONE latency-critical LLM call; missing eval is fine

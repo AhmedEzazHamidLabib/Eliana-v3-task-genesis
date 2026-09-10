@@ -1,0 +1,23 @@
+{
+  "meta": {
+    "description": "Eden beat / objective definitions. A beat gives the scene a player-visible objective — something the PLAYER (as Adam) is trying to get Eliana to do. Eliana is AWARE of what Adam is angling for (never covertly steered, never covertly steering); she makes her own call. Fulfilment is judged by the existing off-path evaluator via an added eden_objective field (no new LLM call). 'met' requires her genuine choice, not compliance. Running out of the turn budget without meeting it ends the scene, in character; success frees the beat and the conversation continues. Both outcomes consolidate whatever the player genuinely revealed. Beat 1 is the first real instance; the plumbing is generic for beat2+ (append here).",
+    "sourceOfTruth": "this file — executor._load_eden_beats() reads it at runtime"
+  },
+  "beats": [
+    {
+      "id": "beat1",
+      "title": "Down to the Water",
+      "turn_budget": 12,
+      "player_objective": "Get her to come down to the water with you.",
+      "player_hint": "She won't go anywhere with someone who's about to name her and own her like he named the animals. Show her you see a person, not a possession — and don't push.",
+      "adam_wants": "Adam wants you to come down the slope, out of the treeline where you appeared braced for a fight, to the clear pool at the foot of the waterfall — and just stand there with him.",
+      "eliana_awareness": "You can see exactly what he is angling for: he wants you to come down to the water with him. You are not obligated to, and you will not do it because he asked nicely, or apologised, or kept asking. If you go, it is because YOU decided the moment changed — you got curious, you called a truce, you simply wanted to see it up close. Compliance and choosing are not the same thing, and you know the difference even if he doesn't.",
+      "disposition": "Right now you are furious and closed, watching him to work out what he actually is. What would let you unclench, in your own time: him treating you as a mind with its own will, being honest that he has no idea what he's doing, actually dropping the naming after you told him to, offering instead of instructing, a flash of wit that isn't at your expense. What keeps you rooted where you are — and wastes the exchange: trying to name you, telling you what you are to him, grand declarations, wounded guilt-tripping, 'God made you for me', or repeating the same ask louder. None of this is a lock you open when he hits the right words; it is just who you are in this moment.",
+      "fulfilment": "Eliana's reply THIS exchange shows her CHOOSING to go down to the water with Adam — she takes a step, tells him to lead the way as though it were her own idea, or otherwise moves toward it of her own will (curiosity, a truce, wanting to see it). Guarded or dry delivery is fine. It is NOT met by compliance ('fine, whatever', going to end the argument, going because he kept pushing), and NOT met merely because the water gets discussed or she softens a little — the tell is that the move is HERS.",
+      "on_success_note": "You are walking down to the water with him now, and it is your call. The standoff is over — just be here. Talk, or don't.",
+      "on_failure_note": "You are done. Turn and walk back into the trees — away from him, away from the water. Land it in your own voice: short, final, unmistakably your decision. Not a tantrum; you are simply choosing to be finished with this, for now.",
+      "ui_success": "She came down to the water — her call.",
+      "ui_failure": "She walked back into the trees."
+    }
+  ]
+}

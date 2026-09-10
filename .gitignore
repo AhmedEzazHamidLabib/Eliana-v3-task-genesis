@@ -12,5 +12,10 @@ _dbg*.py
 _*_tmp.py
 eliana_lab/
 design_reference/
+csp_ab_out/
+_split_measure.py
+_beat_test.py
+_tok*.py
+_csp_probe.py
 affect_state.json
 affect_history.jsonl

@@ -108,8 +108,10 @@ check("NO emotion->pose / affect->asset mapping in the scene CODE (comments ok)"
 check("genesisAvatar is fed a fixed idle state, not live affect",
       re.search(r'genesisAvatar[\s\S]{0,400}setState\(\s*\{\s*phase:\s*["\']idle', APP) is not None
       or re.search(r'setState\(\s*\{\s*phase:\s*["\']idle["\'],\s*expression:\s*["\']neutral', APP) is not None)
-check("NO ACT / OBSERVE / ITEMS / objective UI added",
-      not re.search(r"\b(ACT|OBSERVE|ITEMS|objective|quest)\b", IDX))
+check("NO ACT / OBSERVE / ITEMS / quest adventure-game UI added",
+      # item 4 (2026-09-09) added an Eden BEAT OBJECTIVE HUD line (#g-objective) —
+      # that is authorised. Still no adventure-game verb UI / rejected beat engine.
+      not re.search(r"\b(ACT|OBSERVE|ITEMS|quest|BEAT_REGISTRY)\b", IDX))
 
 # -- 5. reuse of the existing avatar renderer for idle motion ----------
 print("\n-- idle motion via the reused ImagePortraitRenderer --")

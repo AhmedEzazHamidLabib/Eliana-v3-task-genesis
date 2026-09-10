@@ -484,12 +484,17 @@ def _runtime_view() -> dict:
         voice["elevenlabs"] = eliana_tts.status()
     except Exception:
         pass
+    # The model the LAST conversational turn actually ran on (voice/text split +
+    # Eden resolve per-turn — conversational_model() is only the voice default).
+    active_model = getattr(executor, "_LAST_CONVERSATIONAL_MODEL", None) or ec.conversational_model()
     return {
         "latency": latency,
         "source_modality": _LIVE["source"],
         "interrupted": _LIVE["interrupted"],
         "voice": voice,
-        "conversational_model": ec.conversational_model(),
+        "conversational_model": ec.conversational_model(),  # the VOICE / global default
+        "active_model": active_model,                       # what the last turn used
+        "text_model": ec.text_model(),                      # None when the split is off
         "evaluator_model": ec.evaluator_model(),
         "eden_model": ec.eden_model(),
         "ws_clients": HUB.n,
@@ -646,6 +651,26 @@ def build_ui_state(*, include_conversation: bool = True) -> dict:
 
     eden = dict(getattr(st, "eden", None) or {"active": False, "started_at": None})
     eden["exists"] = bool(eden.get("started_at"))
+    # Eden beat / objective (item 4) — merge the live {turns_used,status} with
+    # the ui_* copy from ui/eden_mode/beats.json for the objective panel.
+    _bs = eden.get("beat")
+    if isinstance(_bs, dict) and _bs.get("id"):
+        try:
+            _bd = executor._eden_beat_def(_bs["id"]) or {}
+        except Exception:
+            _bd = {}
+        eden["beat"] = {
+            "id": _bs["id"],
+            "title": _bd.get("title", ""),
+            "player_objective": _bd.get("player_objective", ""),
+            "turns_used": int(_bs.get("turns_used", 0) or 0),
+            "turn_budget": int(_bd.get("turn_budget", 12) or 12),
+            "status": _bs.get("status", "open"),
+            "resolution": (_bd.get("ui_success") if _bs.get("status") == "met"
+                           else _bd.get("ui_failure") if _bs.get("status") == "failed" else ""),
+        }
+    else:
+        eden["beat"] = None
 
     ui = {
         "kind": "ElianaUIState",
@@ -1572,6 +1597,21 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         await _broadcast_state()
         return JSONResponse({"ok": True, "eden": result})
 
+    # ═══════════════ DEV-ONLY — Eden iteration tools (CLAUDE_COMPACT §13.6) ══════
+    # Temporary. Not flag-gated. Pairs with executor._dev_eden_* and ui/dev/.
+    # Remove all three together before any real launch.
+    async def api_dev_eden_wipe(request: Request):
+        result = executor._dev_eden_wipe(state)
+        _LIVE["route"] = "CONVERSATIONAL"
+        await _broadcast_state()
+        return JSONResponse(result)
+
+    async def api_dev_eden_reset_beat(request: Request):
+        result = executor._dev_eden_reset_beat(state)
+        await _broadcast_state()
+        return JSONResponse(result)
+    # ═══════════════ end DEV-ONLY ═══════════════
+
     async def api_session_new(request: Request):
         """NEW SESSION — freeze + consolidate the completed session (ONE
         off-path call), save a capsule, clear transient state, start a clean
@@ -1662,6 +1702,8 @@ def build_ui_app(session: "executor.Session", state: "executor.ElianaState"):
         Route("/api/session/clear", api_session_clear, methods=["POST"]),
         Route("/api/eden/enter", api_eden_enter, methods=["POST"]),
         Route("/api/eden/exit", api_eden_exit, methods=["POST"]),
+        Route("/api/dev/eden/wipe", api_dev_eden_wipe, methods=["POST"]),            # DEV-ONLY §13.6
+        Route("/api/dev/eden/reset-beat", api_dev_eden_reset_beat, methods=["POST"]),  # DEV-ONLY §13.6
         Route("/api/data/clear-memories", api_data_clear_memories, methods=["POST"]),
         Route("/api/data/clear-all", api_data_clear_all, methods=["POST"]),
         WebSocketRoute("/ws", ws_endpoint),

@@ -730,7 +730,11 @@ class TurnContext:
                  # Eden mode: freeform in-character conversation, Grok-backed.
                  # Set from state.eden in _dispatch_user_turn; drives preset +
                  # system-prompt framing + the EDEN canonical mode tag.
-                 "eden")
+                 "eden",
+                 # Eden beat (item 4): True when this turn is the objective's
+                 # last one (budget spent, still open) -> _commit_conversational
+                 # exits Eden after it commits.
+                 "eden_beat_failing")
 
     def __init__(self, text, *, request_id=None, prosody=None,
                  is_bootstrap=False, source="voice"):
@@ -770,6 +774,7 @@ class TurnContext:
         self.canonical_user_id = None
         self.canonical_assistant_id = None
         self.eden = False
+        self.eden_beat_failing = False
 
 
 def register_incoming_turn(state: "ElianaState", turn: TurnContext) -> TurnContext:
@@ -1360,15 +1365,63 @@ async def run_task_turn(turn: "TurnContext", session: Session, state: "ElianaSta
 # eliana_memory.wipe("all") deletes the file.
 # ─────────────────────────────────────────────────────────────────────────────
 _EDEN_STATE_PATH = Path(__file__).resolve().parent / "eliana_memory" / "eden_mode.json"
+_EDEN_BEATS_PATH = Path(__file__).resolve().parent / "ui" / "eden_mode" / "beats.json"
+_EDEN_BEATS_CACHE: "dict | None" = None
+
+# The model the most recent conversational turn ACTUALLY generated on (voice/text
+# split + Eden preset resolve per-turn — the global conversational_model() is
+# only the voice default). Set in _pump_conversational; read by eliana_ui.
+_LAST_CONVERSATIONAL_MODEL: "dict | None" = None
+
+
+def _load_eden_beats() -> list:
+    """The beat definitions from ui/eden_mode/beats.json (item 4). Cached;
+    never raises — a missing/broken file just means no beats (Eden stays
+    freeform)."""
+    global _EDEN_BEATS_CACHE
+    if _EDEN_BEATS_CACHE is None:
+        try:
+            _EDEN_BEATS_CACHE = json.loads(_EDEN_BEATS_PATH.read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            print(f"[eden] beats.json unavailable ({e}) — Eden runs beat-free", flush=True)
+            _EDEN_BEATS_CACHE = {"beats": []}
+    return _EDEN_BEATS_CACHE.get("beats", []) or []
+
+
+def _eden_beat_def(beat_id: str) -> "dict | None":
+    return next((b for b in _load_eden_beats() if b.get("id") == beat_id), None)
+
+
+def _first_eden_beat_id() -> "str | None":
+    beats = _load_eden_beats()
+    return beats[0].get("id") if beats else None
+
+
+def _current_eden_beat(state: "ElianaState") -> tuple:
+    """(beat_def, beat_state) for the session's active beat, or (None, None).
+    beat_state is the live dict on state.eden['beat'] ({id, turns_used, status,
+    evidence}); beat_def is its ui/eden_mode/beats.json entry."""
+    bs = (getattr(state, "eden", None) or {}).get("beat")
+    if not isinstance(bs, dict) or not bs.get("id"):
+        return None, None
+    return _eden_beat_def(bs["id"]), bs
 
 
 def _load_eden_state() -> dict:
     try:
         d = json.loads(_EDEN_STATE_PATH.read_text(encoding="utf-8"))
-        return {"active": bool(d.get("active")),
-                "started_at": d.get("started_at") if isinstance(d.get("started_at"), (int, float)) else None}
+        out = {"active": bool(d.get("active")),
+               "started_at": d.get("started_at") if isinstance(d.get("started_at"), (int, float)) else None,
+               "beat": None}
+        b = d.get("beat")
+        if isinstance(b, dict) and b.get("id"):
+            out["beat"] = {"id": b["id"],
+                           "turns_used": int(b.get("turns_used", 0) or 0),
+                           "status": b.get("status") if b.get("status") in ("open", "met", "failed") else "open",
+                           "evidence": b.get("evidence") or ""}
+        return out
     except Exception:
-        return {"active": False, "started_at": None}
+        return {"active": False, "started_at": None, "beat": None}
 
 
 def _persist_eden(state: "ElianaState") -> None:
@@ -1379,12 +1432,67 @@ def _persist_eden(state: "ElianaState") -> None:
         print(f"[eden] state persist failed (non-fatal): {e}", flush=True)
 
 
+def _commit_eden_prologue(state: "ElianaState") -> bool:
+    """The 16-panel Genesis cutscene is client-side scripted playback that never
+    reaches process_user_turn, so its dialogue never lands in canonical history
+    (bug: Eden Eliana had only EDEN_PANEL16_SEED's generic summary, not what
+    actually happened). At the ?enter=eden handoff, commit a condensed prologue
+    ONCE per session so Eden generation + retrieval have the real content.
+
+    Gated purely on canonical history (mode EDEN / EDEN_PROLOGUE present) — this
+    auto-scopes to the session exactly like the Panel-16 seed: re-commits after
+    New Session (history cleared), not on a plain exit/resume. The synthetic
+    turns use mode="EDEN_PROLOGUE" so they do NOT satisfy the Panel-16 seed gate
+    and are hidden from the visible Eden transcript. Never raises; returns
+    whether it committed this call."""
+    try:
+        if any((t.mode or "") in ("EDEN", "EDEN_PROLOGUE") for t in state.history.turns):
+            return False
+        import eliana_memory as _m
+        ep = eliana_prompts
+        u = state.history.commit_user(ep.EDEN_PROLOGUE_NARRATOR_TURN,
+                                      request_ids=["eden-prologue"], mode="EDEN_PROLOGUE")
+        a = state.history.commit_assistant(ep.EDEN_PROLOGUE_ELIANA_TURN,
+                                           mode="EDEN_PROLOGUE", request_ids=["eden-prologue"])
+        src_ids = [t.id for t in (u, a) if t is not None]
+        try:
+            if not (_m.load_narrative() or "").strip():
+                _m.save_narrative(ep.EDEN_PROLOGUE_NARRATIVE)
+        except Exception as e:  # noqa: BLE001
+            print(f"[eden] prologue narrative skipped (non-fatal): {e}", flush=True)
+        for text, tags in ep.EDEN_PROLOGUE_MEMORIES:
+            try:
+                _m.add_memory(text=text, retrieval_text=text, tags=tags,
+                              importance=0.8, confidence=0.95, source_turn_ids=src_ids)
+            except Exception as e:  # noqa: BLE001
+                print(f"[eden] prologue memory skipped (non-fatal): {e}", flush=True)
+        print(f"[eden] prologue committed to canonical history ({src_ids})", flush=True)
+        return True
+    except Exception as e:  # noqa: BLE001 — never block entering Eden
+        print(f"[eden] prologue commit failed (non-fatal): {type(e).__name__}: {e}", flush=True)
+        return False
+
+
 def enter_eden(state: "ElianaState") -> dict:
     """Enter Eden mode on the current session. Does NOT rotate, clear, or
-    consolidate — the canonical conversation is untouched. Idempotent."""
+    consolidate — the canonical conversation is untouched. Idempotent.
+
+    First entry of a session also commits the Genesis-cutscene prologue into
+    canonical history + memory (_commit_eden_prologue) so Eden generation has
+    the real prologue content, not just EDEN_PANEL16_SEED's summary."""
     if not state.eden.get("started_at"):
         state.eden["started_at"] = _time.time()
     state.eden["active"] = True
+    _commit_eden_prologue(state)
+    # Start beat 1 (item 4) whenever there is no beat dict yet — fresh session,
+    # post-New-Session, or a backend restart that left the beat unset. A beat
+    # that is already open / met / failed is left alone (exit+re-enter resumes
+    # it; a resolved beat stays resolved — the dev "beat reset" tool replays it).
+    if not isinstance(state.eden.get("beat"), dict):
+        bid = _first_eden_beat_id()
+        if bid:
+            state.eden["beat"] = {"id": bid, "turns_used": 0, "status": "open", "evidence": ""}
+            print(f"[eden] beat '{bid}' started", flush=True)
     _persist_eden(state)
     print(f"[eden] entered (started_at={state.eden['started_at']})", flush=True)
     return dict(state.eden)
@@ -1397,6 +1505,66 @@ def exit_eden(state: "ElianaState") -> dict:
     _persist_eden(state)
     print("[eden] exited (conversation preserved for resume)", flush=True)
     return dict(state.eden)
+
+
+# ═════════════════════════════════════════════════════════════════════════
+# DEV-ONLY — temporary Eden iteration tools (CLAUDE_COMPACT §13.6).
+# Visible in the UI, not flag-gated. Expected to be reworked/removed before
+# any real launch — replace with proper Session & Data controls then.
+# Delete this block + ui/dev/ + the DEV-ONLY routes in eliana_ui.py to remove.
+# ═════════════════════════════════════════════════════════════════════════
+def _dev_eden_wipe(state: "ElianaState") -> dict:
+    """Reset Eden as if it was never entered — NARROWER than New Session: no
+    consolidation, no session archive/rotation, no greeting-latch reset. Tavern
+    history + all non-Eden memory are untouched. Never raises."""
+    report = {"turns_retracted": 0, "memories_removed": 0, "narrative_reset": False,
+              "sidecar_deleted": False}
+    try:
+        ids = [t.id for t in state.history.turns if (t.mode or "") in ("EDEN", "EDEN_PROLOGUE")]
+        if ids:
+            report["turns_retracted"] = state.history.retract(ids)
+    except Exception as e:  # noqa: BLE001
+        print(f"[dev] eden wipe: retract failed (non-fatal): {e}", flush=True)
+    try:
+        import eliana_memory as _m
+        report["memories_removed"] = _m.remove_memories_by_tag("prologue")
+        if (_m.load_narrative() or "").strip() == eliana_prompts.EDEN_PROLOGUE_NARRATIVE.strip():
+            _m.save_narrative("")
+            report["narrative_reset"] = True
+    except Exception as e:  # noqa: BLE001
+        print(f"[dev] eden wipe: memory cleanup failed (non-fatal): {e}", flush=True)
+    state.eden = {"active": False, "started_at": None, "beat": None}
+    try:
+        if _EDEN_STATE_PATH.exists():
+            _EDEN_STATE_PATH.unlink()
+            report["sidecar_deleted"] = True
+    except Exception as e:  # noqa: BLE001
+        print(f"[dev] eden wipe: sidecar unlink failed (non-fatal): {e}", flush=True)
+    try:
+        eliana_conversational.reset_caches()   # drop any cached _last_evaluation (may hold eden_objective)
+    except Exception:
+        pass
+    print(f"[dev] eden wiped: {report}", flush=True)
+    return {"ok": True, "eden": dict(state.eden), **report}
+
+
+def _dev_eden_reset_beat(state: "ElianaState") -> dict:
+    """Replay the current beat from turn 1 — keeps Eden entered/active, resets
+    only the beat's own progress. Never raises."""
+    bs = state.eden.get("beat") if isinstance(getattr(state, "eden", None), dict) else None
+    bid = (bs or {}).get("id") or _first_eden_beat_id()
+    if not bid:
+        return {"ok": False, "error": "no beat to reset"}
+    state.eden["beat"] = {"id": bid, "turns_used": 0, "status": "open", "evidence": ""}
+    _persist_eden(state)
+    try:
+        _le = getattr(eliana_conversational, "_last_evaluation", None)
+        if isinstance(_le, dict):
+            _le.pop("eden_objective", None)
+    except Exception:
+        pass
+    print(f"[dev] eden beat '{bid}' reset to turn 0", flush=True)
+    return {"ok": True, "eden": dict(state.eden)}
 
 
 class ElianaState:
@@ -1516,7 +1684,7 @@ class ElianaState:
         self.pending_post_turn = None
         # Eden is per-session working state — a rotate/clear/wipe ends or
         # discards the conversation the "resume" marker points at.
-        self.eden = {"active": False, "started_at": None}
+        self.eden = {"active": False, "started_at": None, "beat": None}
         _persist_eden(self)
 
 
@@ -1746,10 +1914,24 @@ async def _pump_conversational(turn: TurnContext, state: ElianaState, system_pro
     memory. Commits the turn (history + off-path evaluator) on NATURAL
     completion only — never when superseded or force-interrupted."""
     ec = eliana_conversational
-    # Eden turns use the FAST Grok preset for THIS call only (preset= keeps
-    # global conversational_model() — normal Eliana's model — untouched).
-    _preset = ec.eden_model() if getattr(turn, "eden", False) else None
+    # Per-turn generator model (preset= keeps global conversational_model()
+    # untouched — it stays the VOICE model). Priority: Eden > typed-text split >
+    # voice/global. Eden turns use the FAST Grok preset; a TYPED turn uses the
+    # text model (Sonnet 5 by default — see eliana_conversational.text_model());
+    # a VOICE turn falls through to conversational_model() (low-TTFT Grok).
+    if getattr(turn, "eden", False):
+        _preset = ec.eden_model()
+    elif getattr(turn, "source", "voice") in ("text", "typed"):
+        _preset = ec.text_model()   # None when the split is disabled / overridden
+    else:
+        _preset = None
     _cm = _preset or ec.conversational_model()
+    # Record the ACTUAL model this turn ran on so the UI pill / RUNTIME view can
+    # show what really generated (not the global VOICE default). Read by
+    # eliana_ui._runtime_view().
+    global _LAST_CONVERSATIONAL_MODEL
+    _LAST_CONVERSATIONAL_MODEL = {**_cm, "source": getattr(turn, "source", "voice"),
+                                  "eden": bool(getattr(turn, "eden", False))}
     # The pump is a detached task; bind its trace calls explicitly rather
     # than relying on the ContextVar propagating intact across create_task.
     tr = trace.bind(turn.trace)
@@ -1813,6 +1995,27 @@ def _commit_conversational(turn: TurnContext, state: ElianaState, response: str)
     turn.status = "committed"
     turn.committed = True
     turn.t_committed = _time.monotonic()
+
+    # ── Eden beat bookkeeping (item 4) ─────────────────────────────────────
+    # Count this Eliana turn against the beat budget (executor owns the count —
+    # the evaluator's is advisory). If this was the budget's last turn and the
+    # objective is still open, the scene ends now: mark failed + leave Eden. The
+    # user disclosures this turn still consolidate off-path like any Eden turn.
+    if _mode == "EDEN" and isinstance(getattr(state, "eden", None), dict) \
+            and isinstance(state.eden.get("beat"), dict):
+        _b = state.eden["beat"]
+        if _b.get("status") == "open":
+            _b["turns_used"] = int(_b.get("turns_used", 0) or 0) + 1
+        if getattr(turn, "eden_beat_failing", False) and _b.get("status") == "open":
+            _b["status"] = "failed"
+            _b["evidence"] = _b.get("evidence") or "ran out of road — she walked back into the trees rather than go down to the water with him"
+            try:
+                exit_eden(state)
+                print(f"[eden] beat '{_b['id']}' failed on budget — scene ended", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"[eden] beat exit failed (non-fatal): {e}", flush=True)
+        _persist_eden(state)
+
     _tr = turn.trace
     trace.bind(_tr).mark("evaluator.deferred")
     src_ids = [i for i in (turn.canonical_user_id, turn.canonical_assistant_id) if i]
@@ -1864,6 +2067,31 @@ async def _run_conversational(turn: TurnContext, state: ElianaState):
     eden_seed = eden and not any(
         (t.mode or "") == "EDEN" and t.role == "assistant" for t in state.history.turns)
     trace.mark("route.forced", mode=turn.route, eden_seed=eden_seed)
+
+    # ── Eden beat / objective (item 4) ──────────────────────────────────────
+    # The off-path evaluator judged the PREVIOUS turn's objective status; fold
+    # its verdict in now, then decide this turn's beat block. `failing` = the
+    # turn budget is spent and the objective is still open -> this is the
+    # scene's last turn (Eliana lands it in character, then _commit_conversational
+    # exits Eden).
+    eden_beat = None
+    turn.eden_beat_failing = False
+    if eden:
+        _bdef, _bstate = _current_eden_beat(state)
+        if _bdef and _bstate and _bstate.get("status") == "open":
+            _le = getattr(ec, "_last_evaluation", None) or {}
+            _eo = _le.get("eden_objective") if isinstance(_le, dict) else None
+            if isinstance(_eo, dict) and _eo.get("status") in ("met", "failed"):
+                _bstate["status"] = _eo["status"]
+                _bstate["evidence"] = _eo.get("evidence") or _bstate.get("evidence", "")
+                _persist_eden(state)
+                print(f"[eden] beat '{_bstate['id']}' -> {_bstate['status']} "
+                      f"({_bstate['evidence'][:80]!r})", flush=True)
+            if _bstate.get("status") == "open":
+                _used = int(_bstate.get("turns_used", 0) or 0)
+                _budget = int(_bdef.get("turn_budget", 12) or 12)
+                turn.eden_beat_failing = _used >= _budget
+                eden_beat = {**_bdef, **_bstate, "failing": turn.eden_beat_failing}
     _ensure_loop_monitor()
     _tr = trace.bind(turn.trace)
     _loop_lag_read_reset()   # start a fresh lag window for this turn's pre-gen
@@ -1890,6 +2118,7 @@ async def _run_conversational(turn: TurnContext, state: ElianaState):
     turn.ctx = dict(bundle.retrieved or {})
     turn.ctx["prosody"] = bundle.prosody
     turn.ctx["eden"] = eden   # off-path evaluator mines Eden turns as REAL self-disclosure
+    turn.ctx["eden_beat"] = eden_beat   # off-path evaluator judges the objective
     turn.history_snapshot = bundle.history_pairs
     _tr_pa = trace.bind(turn.trace)
     _tr_pa.mark("prompt_assembly.dispatch", crit_pool=_pool_stats(_CRIT_EXECUTOR),
@@ -1899,7 +2128,8 @@ async def _run_conversational(turn: TurnContext, state: ElianaState):
         system_prompt = await _crit_to_thread(
             _assemble_prompt, _tr_pa,
             turn.raw_text, bundle.history_pairs,
-            {"memory_section": bundle.memory_section, "last_feedback": bundle.evaluator_feedback},
+            {"memory_section": bundle.memory_section, "last_feedback": bundle.evaluator_feedback,
+             "eden_beat": eden_beat},
             bundle.sensitivities, None, bundle.prosody, bundle.affect,
             eden, eden_seed,
         )

@@ -799,6 +799,64 @@ def save_narrative(text: str) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────
+# Compact rolling context state  (MASTER REFACTOR, 2026-09-09 — stopgap)
+#
+# The compact [USER] / [RELATIONSHIP] / [WATCH FOR] fields the conversational
+# generation prompt consumes. This is a SIDECAR, not a maintained store yet —
+# the real maintainer (regenerate on a cadence) is separate follow-up work
+# (CLAUDE_COMPACT §29.2). For now it is: written by nobody automatically,
+# readable/settable by hand or by tests to validate the assembly. When absent
+# or partial, eliana_context falls back to a 1-line derivation from the atomic
+# stores. `narrative` here, when set, overrides load_narrative() for the
+# [NARRATIVE] field (also test-only).
+#
+# Shape: {"user": str|None, "relationship": str|None, "watch_for": str|None,
+#         "narrative": str|None}
+# ─────────────────────────────────────────────────────────────────────────
+COMPACT_STATE_PATH = MEMORY_DIR / "compact_state.json"
+
+
+def load_compact_state() -> dict:
+    _ensure_dir()
+    if COMPACT_STATE_PATH.exists():
+        try:
+            data = json.loads(COMPACT_STATE_PATH.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (json.JSONDecodeError, OSError):
+            return {}
+    return {}
+
+
+def save_compact_state(state: dict) -> None:
+    _ensure_dir()
+    with _WRITE_LOCK:
+        try:
+            COMPACT_STATE_PATH.write_text(
+                json.dumps(state or {}, indent=2, ensure_ascii=False), encoding="utf-8")
+        except OSError as e:
+            print(f"[memory warning: could not save compact state: {e}]")
+
+
+def remove_memories_by_tag(tag: str) -> int:
+    """Drop every atomic memory carrying `tag`. Returns the count removed.
+    Used by the Eden dev-wipe tool to undo the prologue commit; not a routine
+    operation. Never raises."""
+    try:
+        rows = _read_jsonl(MEMORIES_PATH)
+    except Exception:
+        return 0
+    kept = [r for r in rows if tag not in (r.get("tags") or [])]
+    removed = len(rows) - len(kept)
+    if removed:
+        _write_jsonl(MEMORIES_PATH, kept)
+        try:
+            _invalidate_store_counts_cache()
+        except Exception:
+            pass
+    return removed
+
+
+# ─────────────────────────────────────────────────────────────────────────
 # Last evaluator result
 # ─────────────────────────────────────────────────────────────────────────
 def load_last_evaluation() -> Optional[dict]:
@@ -1080,6 +1138,7 @@ _MEMORY_SCOPE_PATHS = (
 _ALL_SCOPE_PATHS = _MEMORY_SCOPE_PATHS + (
     CANONICAL_HISTORY_PATH, SESSION_CAPSULES_PATH, THINKING_STATE_PATH, LAST_EVAL_PATH,
     MEMORY_DIR / "eden_mode.json",   # Eden-mode session flag (executor sidecar)
+    COMPACT_STATE_PATH,              # compact rolling context sidecar (master refactor)
 )
 
 _WIPE_SCOPES = {"memories": _MEMORY_SCOPE_PATHS, "all": _ALL_SCOPE_PATHS}

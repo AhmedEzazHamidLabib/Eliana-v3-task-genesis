@@ -22,6 +22,7 @@ eliana_memory, (lazy) eliana_conversational}. eliana_memory stays a leaf.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -143,6 +144,14 @@ def build_context(
     turns = history.recent(n, exclude_pending_user=True)
     pairs = history.recent_pairs(n, exclude_pending_user=True)
 
+    # The Eden-cutscene prologue (mode="EDEN_PROLOGUE", committed once at the
+    # ?enter=eden handoff) primes EDEN context only — it must not surface in a
+    # Tavern turn's raw window (wrong frame/register). Its substance still
+    # reaches long-term memory via the evaluator (§15).
+    if mode_u != "EDEN":
+        turns = [t for t in turns if (t.mode or "") != "EDEN_PROLOGUE"]
+        pairs = [p for p in pairs if (p.get("mode") or "") != "EDEN_PROLOGUE"]
+
     if conversation_state is None:
         conversation_state = history.snapshot_state(retrieved.get("pending_threads") or [])
 
@@ -153,7 +162,13 @@ def build_context(
 
     memory_section = ""
     if include_memory:
-        memory_section = _compose_memory_section(retrieved, conversation_state, current_message)
+        if mode_u in ("CONVERSATIONAL", "EDEN"):
+            # MASTER REFACTOR (2026-09-09): conversational + Eden get the compact
+            # 4-field rolling read + retrieved memories, NOT the full atomic dump.
+            # THINKING / TASK / GREETING keep the original _compose_memory_section.
+            memory_section = _compose_compact_context(retrieved, conversation_state, current_message)
+        else:
+            memory_section = _compose_memory_section(retrieved, conversation_state, current_message)
 
     # last COMMITTED structured affect + adapted sensitivities. Cheap (a cached
     # dict read), no LLM call — see eliana_affect's latency contract.
@@ -258,6 +273,115 @@ def _compose_memory_section(retrieved: dict, state: "eliana_history.Conversation
 
     parts = [p for p in ([base] + extra_blocks) if p]
     return "\n\n".join(parts)
+
+
+def _one_line(s: str, limit: int = 320) -> str:
+    s = " ".join((s or "").split())
+    return s if len(s) <= limit else s[:limit - 1].rstrip() + "…"
+
+
+def _compose_compact_context(retrieved: dict, state: "eliana_history.ConversationState",
+                             current_message: str) -> str:
+    """MASTER REFACTOR (2026-09-09) — the conversational/Eden BACKGROUND block.
+
+    Four compact fields ([NARRATIVE] / [USER] / [RELATIONSHIP] / [WATCH FOR /
+    STRATEGY]) + retrieved memories (semantic retrieval, unchanged) + the
+    session capsule + narrative-linked open loops + the conversation-state hint.
+
+    The self-model bullet dump and the 17-D affect block are NOT here (they move
+    to ELIANA_SELF_CSP + SILENT_COGNITION). The four fields come from the
+    compact_state.json sidecar when set; otherwise a 1-line derivation from the
+    atomic stores so a populated session is not blank. Real cadence-based
+    maintenance of the sidecar is separate follow-up work (CLAUDE_COMPACT §29.2).
+    """
+    try:
+        cs = memory.load_compact_state() or {}
+    except Exception:
+        cs = {}
+
+    narrative = (cs.get("narrative") or retrieved.get("narrative") or "").strip()
+
+    user_line = _one_line(cs.get("user") or "")
+    if not user_line:
+        um = retrieved.get("retrieved_user_model") or []
+        user_line = _one_line("; ".join(e.get("text", "") for e in um[:2] if e.get("text")))
+    if not user_line:
+        user_line = "Not much established yet — read them from what they actually say."
+
+    rel_line = _one_line(cs.get("relationship") or "")
+    if not rel_line:
+        rl = retrieved.get("relationship") or []
+        rel_line = _one_line(rl[0].get("text", "")) if rl else ""
+    if not rel_line:
+        rel_line = "Still forming."
+
+    watch_line = _one_line(cs.get("watch_for") or "")
+    if not watch_line:
+        watch_line = "Nothing specific — respond to what's actually happening this turn."
+
+    rolling = (
+        "YOUR ROLLING READ — a compact running understanding of this conversation and this "
+        "person, carried in from before. Background and a starting point, not a script; the "
+        "live dialogue below always outranks it and the current message can revise any of it.\n\n"
+        f"[NARRATIVE]\n{narrative or 'No persistent narrative yet — this is early.'}\n\n"
+        f"[USER]\n{user_line}\n\n"
+        f"[RELATIONSHIP]\n{rel_line}\n\n"
+        f"[WATCH FOR / STRATEGY]\n{watch_line}"
+    )
+
+    blocks = [rolling]
+
+    mems = retrieved.get("retrieved_memories") or []
+    mem_lines = "\n".join(f"- {m['text']}" for m in mems if m.get("text"))
+    if mem_lines:
+        blocks.append(
+            "RELEVANT MEMORIES (retrieved for this turn — use one only where someone who "
+            "happened to remember it would naturally find it relevant here):\n" + mem_lines)
+
+    # PREVIOUS-SESSION CAPSULE — session-open continuity (kept from the full path).
+    if state is not None and getattr(state, "turn_count", 99) < 6:
+        try:
+            cap = memory.latest_session_capsule()
+        except Exception:
+            cap = None
+        if cap:
+            rendered = "\n".join(
+                f"- {label}: {(cap.get(key) or '').strip()}"
+                for label, key in (("What we were doing", "what_we_were_doing"),
+                                   ("What materially changed", "what_changed"),
+                                   ("Where things ended", "where_it_ended"),
+                                   ("What likely matters next", "likely_next"))
+                if (cap.get(key) or "").strip())
+            if rendered:
+                blocks.append(
+                    "PREVIOUS SESSION (a compact recap for continuity — the live dialogue "
+                    "above is authoritative; do not force a callback):\n" + rendered)
+
+    # OPEN LOOPS — only the threads the [NARRATIVE] field's own content touches
+    # (Part 1: not injected unless the narrative actually requires it).
+    open_threads = (state.open_threads if state is not None else []) or []
+    if open_threads and narrative:
+        nwords = set(re.findall(r"[a-z]{4,}", narrative.lower()))
+        hit = [t for t in open_threads[:8]
+               if t.get("topic") and (set(re.findall(r"[a-z]{4,}", t["topic"].lower())) & nwords)]
+        if hit:
+            blocks.append(
+                "OPEN LOOPS the narrative above touches:\n" + "\n".join(
+                    f"- {t.get('topic','')} [{t.get('status','active')}]" for t in hit[:5]))
+
+    # CONVERSATION-STATE HINT — cheap 'this'/'that' resolution aid, kept.
+    if state is not None and (state.recent_entities or state.last_substantive_user):
+        hint_bits = []
+        if state.last_substantive_user is not None:
+            hint_bits.append(f"last substantive thing the user raised: "
+                             f"\"{state.last_substantive_user.text[:120]}\"")
+        if state.recent_entities:
+            hint_bits.append("recent named things: " + ", ".join(state.recent_entities[:6]))
+        if hint_bits:
+            blocks.append("CONVERSATION-STATE HINT (weak — the dialogue above is authoritative "
+                          "for what 'this'/'that' refers to):\n- " + "\n- ".join(hint_bits))
+
+    return "\n\n".join(b for b in blocks if b)
 
 
 # ─────────────────────────────────────────────────────────────────────────

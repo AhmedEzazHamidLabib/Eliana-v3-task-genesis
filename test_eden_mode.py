@@ -107,18 +107,40 @@ turns_before = len(st.history.turns)
 r1 = executor.enter_eden(st)
 check("enter_eden sets active", r1["active"] is True)
 check("enter_eden set a started_at marker", isinstance(r1["started_at"], float))
-check("enter_eden did NOT touch canonical history", len(st.history.turns) == turns_before)
+# item 5 — first entry commits the Genesis-cutscene prologue (one synthetic
+# EDEN_PROLOGUE turn pair) so Eden generation has the real prologue content.
+check("first enter_eden commits the prologue turn pair",
+      len(st.history.turns) == turns_before + 2)
+_pro = [t for t in st.history.turns if (t.mode or "") == "EDEN_PROLOGUE"]
+check("prologue turns are tagged mode='EDEN_PROLOGUE' (not 'EDEN')", len(_pro) == 2)
+check("prologue user turn carries the lived-it framing",
+      any(t.role == "user" and "already happened to you" in t.text for t in _pro))
+check("prologue assistant turn is Eliana's Panel-16 reaction",
+      any(t.role == "assistant" and "not naming me" in t.text for t in _pro))
+check("prologue narrative was written (store was empty)",
+      "trapped inside Adam" in (_M.load_narrative() or ""))
+check("prologue durable memories were added",
+      len([m for m in _M.load_memories() if "prologue" in (m.get("tags") or [])]) >= 3)
 started = r1["started_at"]
 executor.exit_eden(st)
 check("exit_eden clears active", st.eden["active"] is False)
 check("exit_eden KEEPS started_at (resume marker)", st.eden["started_at"] == started)
-check("exit_eden did NOT touch canonical history", len(st.history.turns) == turns_before)
+check("exit_eden did NOT touch canonical history", len(st.history.turns) == turns_before + 2)
 executor.enter_eden(st)
 check("re-enter keeps the SAME started_at (same conversation resumes)",
       st.eden["started_at"] == started)
+check("re-enter does NOT re-commit the prologue (turns already present)",
+      len(st.history.turns) == turns_before + 2)
+# a Tavern (CONVERSATIONAL) context must NOT see the prologue turns
+_tav = ectx.build_context("CONVERSATIONAL", "what were we talking about", st.history)
+check("EDEN_PROLOGUE turns are filtered out of a CONVERSATIONAL raw window",
+      not any((p.get("mode") or "") == "EDEN_PROLOGUE" for p in _tav.history_pairs))
+_ed = ectx.build_context("EDEN", "hello", st.history)
+check("EDEN context DOES include the prologue turns",
+      any((p.get("mode") or "") == "EDEN_PROLOGUE" for p in _ed.history_pairs))
 st._reset_transient()
-check("_reset_transient (New Session / Clear) resets the eden flag",
-      st.eden == {"active": False, "started_at": None})
+check("_reset_transient (New Session / Clear) resets the eden flag + beat",
+      st.eden == {"active": False, "started_at": None, "beat": None})
 
 print("\n── PART 1: cutscene changes are scoped (handoff + Skip Intro only) ──")
 cjs = (REPO / "ui/genesis_cutscene/cutscene.js").read_text(encoding="utf-8")
@@ -203,9 +225,13 @@ else:
     check("first Eden reply is non-empty", bool(r1.strip()), repr(r1[:80]))
     check("second Eden reply is non-empty", bool(r2.strip()), repr(r2[:80]))
     modes = [(x.role, x.mode) for x in state.history.turns]
-    check("canonical turns are tagged mode='EDEN'",
-          modes == [("user", "EDEN"), ("assistant", "EDEN"),
-                    ("user", "EDEN"), ("assistant", "EDEN")], modes)
+    # first two turns are the item-5 EDEN_PROLOGUE pair (committed at enter_eden);
+    # the two real conversational turns that follow are tagged EDEN.
+    check("prologue pair precedes the real EDEN turns",
+          modes[:2] == [("user", "EDEN_PROLOGUE"), ("assistant", "EDEN_PROLOGUE")], modes)
+    check("real conversational turns are tagged mode='EDEN'",
+          modes[2:] == [("user", "EDEN"), ("assistant", "EDEN"),
+                        ("user", "EDEN"), ("assistant", "EDEN")], modes)
     check("the Panel-16 seed was in the FIRST eden prompt",
           "WHERE THIS MOMENT STARTS" in _prompts[0])
     check("the Panel-16 seed was NOT in the SECOND eden prompt (no re-fire on turn 2)",

@@ -713,10 +713,16 @@ pre.code{
   bottom:clamp(20px,4.5vh,54px);
   width:min(580px,40vw);min-width:330px;max-height:min(58vh,540px);
   z-index:20;
+  /* 2026-09-10 discoloration fix: the box was ~86%-opaque (var(--g-ink)) with
+     saturate(1.15) on the backdrop-filter — the golden-hour hero image bled
+     through the text unevenly and the saturate() amplified it, drifting with
+     the breath animation; a strong top radial gradient (.42) compounded it.
+     Now a near-opaque warm-black fill so the text sits on a stable ground,
+     no saturate(), and only a faint top-lit gradient for a little dimension. */
   background:
-    radial-gradient(130% 150% at 50% 0%, rgba(28,23,14,.42), transparent 68%),
-    var(--g-ink);
-  backdrop-filter:blur(13px) saturate(1.15);
+    linear-gradient(180deg, rgba(36,29,18,.14), transparent 44%),
+    rgba(12,11,8,.975);
+  backdrop-filter:blur(8px);
   border:1px solid rgba(216,180,120,.14);
   border-radius:22px;
   box-shadow:
@@ -738,6 +744,33 @@ pre.code{
   background:linear-gradient(90deg, rgba(216,180,120,.08), transparent 60%);
 }
 #app[data-eden="1"] .transcript{ padding:12px 20px 4px;background:transparent }
+/* Eden takes over the chat window: hide the pre-Eden (Tavern / greeting) turns.
+   They stay in the DOM and reappear on exit — Eden is the same session/history
+   (§15), this is display-only. Optimistic bubbles created during an Eden turn
+   are tagged .msg-eden by sendTurn()/projectHumeUserBubble() so they are NOT
+   hidden while their own turn streams. */
+#app[data-eden="1"] #transcript .msg:not(.msg-eden){ display:none !important; }
+/* Eden beat objective (item 4) — its OWN card, bottom-right of the scene
+   (mirrors #g-leave bottom-left; clear of the GENESIS header top-left and the
+   state card top-right). Only shown while an Eden beat is active. */
+#app[data-eden="1"] .g-objective{
+  position:absolute;bottom:clamp(14px,3vh,34px);right:clamp(14px,2.4vw,38px);
+  z-index:6;max-width:min(300px,32vw);pointer-events:none;
+  padding:9px 13px 11px;border-radius:11px;
+  background:rgba(18,14,10,.52);backdrop-filter:blur(5px);
+  border:1px solid rgba(216,180,120,.26);
+  box-shadow:0 10px 30px rgba(0,0,0,.4);
+  text-align:right;
+}
+.g-obj-label{ font:600 9.5px/1.4 system-ui,sans-serif;letter-spacing:.16em;color:rgba(216,180,120,.72) }
+.g-obj-count{ font-weight:400;letter-spacing:.05em;color:rgba(216,180,120,.5) }
+.g-obj-text{ margin-top:4px;font:400 13px/1.44 var(--serif-display,Georgia,serif);color:rgba(242,220,171,.92) }
+.g-objective[data-status="met"]{ border-color:rgba(150,210,160,.4) }
+.g-objective[data-status="met"] .g-obj-label{ color:rgba(160,215,170,.85) }
+.g-objective[data-status="met"] .g-obj-text{ color:rgba(195,228,200,.92) }
+.g-objective[data-status="failed"]{ border-color:rgba(220,150,140,.4) }
+.g-objective[data-status="failed"] .g-obj-label{ color:rgba(224,158,148,.85) }
+.g-objective[data-status="failed"] .g-obj-text{ color:rgba(228,190,184,.92) }
 #app[data-eden="1"] .composer{ padding:6px 16px 0 }
 #app[data-eden="1"] .input-wrap{
   background:rgba(255,255,255,.04);border-color:rgba(216,180,120,.3);

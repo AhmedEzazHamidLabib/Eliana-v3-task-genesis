@@ -297,8 +297,9 @@ async def main():
             check("PROMPT tab carries an EXACT captured provider request (not reconstructed)",
                   bool(prompt_tab.get("messages")) and prompt_tab.get("system_prompt"),
                   str(list(prompt_tab)))
-            check("  the captured system prompt is Eliana's real one (has the subjective-state block)",
-                  "CURRENT SUBJECTIVE STATE" in (prompt_tab.get("system_prompt") or ""))
+            check("  the captured system prompt is Eliana's real one (MASTER PERSONHOOD + SILENT COGNITION)",
+                  "MASTER PERSONHOOD" in (prompt_tab.get("system_prompt") or "")
+                  and "SILENT COGNITION" in (prompt_tab.get("system_prompt") or ""))
             check("  provider/model captured", prompt_tab.get("provider") and prompt_tab.get("model"))
             pblob = json.dumps(insp).lower()
             check("  no secret in the inspector payload either",

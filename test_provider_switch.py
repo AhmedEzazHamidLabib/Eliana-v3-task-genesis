@@ -137,5 +137,43 @@ check("ELIANA_GROK_MODEL=grok-4.5 -> Thinking grok model overridden",
       et.GROK_MODEL == "grok-4.5")
 os.environ.pop("ELIANA_GROK_MODEL")
 
+# ── 5. voice / text provider split (item 1, 2026-09-09) ──────────────────
+for v in ("ELIANA_TEXT_MODEL", "ELIANA_DEFAULT_MODEL", "ELIANA_VOICE_MODEL"):
+    os.environ.pop(v, None)
+ec = _fresh("eliana_conversational")
+check("text_model() defaults to Claude Sonnet 5",
+      ec.text_model() == {"alias": "sonnet", "provider": "anthropic", "model": "claude-sonnet-5"},
+      str(ec.text_model()))
+check("conversational_model() (the VOICE slot) is unchanged — still grok-fast",
+      ec.conversational_model()["model"] == "grok-4.20-0309-non-reasoning")
+check("eden_model() unchanged by the split", ec.eden_model()["provider"] == "grok")
+os.environ["ELIANA_TEXT_MODEL"] = "off"
+check("ELIANA_TEXT_MODEL=off disables the split (text follows the voice model)",
+      ec.text_model() is None)
+os.environ["ELIANA_TEXT_MODEL"] = "haiku"
+check("ELIANA_TEXT_MODEL=haiku honored", ec.text_model()["model"] == "claude-haiku-4-5")
+os.environ["ELIANA_TEXT_MODEL"] = "openai/gpt-4o"
+check("ELIANA_TEXT_MODEL=provider/model honored",
+      ec.text_model() == {"alias": "text", "provider": "openai", "model": "gpt-4o"})
+os.environ.pop("ELIANA_TEXT_MODEL")
+os.environ["ELIANA_DEFAULT_MODEL"] = "terra"
+ec = _fresh("eliana_conversational")
+check("ELIANA_DEFAULT_MODEL set -> split disabled (deliberate global choice wins)",
+      ec.text_model() is None and ec.conversational_model()["alias"] == "terra")
+os.environ.pop("ELIANA_DEFAULT_MODEL")
+ec = _fresh("eliana_conversational")
+ec.set_conversational_model("grok")   # simulate --model grok
+check("--model <alias> -> split disabled", ec.text_model() is None)
+ec.set_conversational_model()
+check("Anthropic conv kwargs: Sonnet 5 gets adaptive thinking + effort:low",
+      ec._anthropic_conv_kwargs("claude-sonnet-5")
+      == {"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}})
+check("Anthropic conv kwargs: Haiku 4.5 gets nothing (rejects output_config.effort)",
+      ec._anthropic_conv_kwargs("claude-haiku-4-5") == {})
+os.environ["ELIANA_SONNET_EFFORT"] = "medium"
+check("ELIANA_SONNET_EFFORT=medium honored",
+      ec._anthropic_conv_kwargs("claude-sonnet-5")["output_config"] == {"effort": "medium"})
+os.environ.pop("ELIANA_SONNET_EFFORT")
+
 print("\n" + ("ALL PASS" if not fails else f"{fails} FAILURE(S)"))
 sys.exit(1 if fails else 0)
