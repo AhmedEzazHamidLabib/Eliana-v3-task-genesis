@@ -621,16 +621,19 @@ pre.code{
   background-position:50% 46%;         /* faces sit a touch above centre; foreground crops first */
   background-size:cover;
   transform-origin:50% 82%;            /* scale/breathe from near the ground plane — a slow push, not a centre-zoom */
-  /* basic exposure for THIS single image (it grades a touch dark/flat on its
-     own) — not a multi-layer reconciliation pass, just a print correction. */
-  filter:brightness(1.04) saturate(1.04) contrast(1.01);
+  /* 2026-09-10: NO filter. beat1_scene.png already carries its own golden-hour
+     grade; a CSS filter on top shifted the whole scene warm+dim. The image
+     renders at its true colour/brightness now — the only darkening is the
+     light corner vignette in .g-atmos below. */
 }
-/* .ap-rim / .ap-shade are KEPT (2026-09-08 A/B): even at idle they add a warm
-   key-light pool + shadow-side depth that noticeably lift the scene, and their
-   opacity/filter breathe with the pose — part of the "alive" read, not just
-   face lighting. .ap-cool is inert here (idle only; it lights on THINKING,
-   which the scene never enters) — left in place, does nothing. No retune:
-   the rim's upper-left pool happens to sit over the lit foliage/Adam. */
+/* .ap-shade / .ap-cool are a PORTRAIT shadow-side treatment (built for the
+   single chat portrait). On this two-figure landscape .ap-shade just dimmed
+   Eliana's half of the frame and .ap-cool does nothing here — both neutralised
+   for the Eden scene (2026-09-10). .ap-rim stays: it's a `screen` blend so it
+   only ever LIGHTENS — a faint warm key pool upper-left, breathing with the
+   pose; it does not tint the image dark. */
+#genesis .ap-shade,
+#genesis .ap-cool{ opacity:0 !important; }
 
 /* ── .g-atmos ── the ONE overlay above the hero image (below the HUD at
    z-index:4). Same job as .stage-vignette over eliana_base.png: frame the
@@ -644,10 +647,16 @@ pre.code{
    Static (no animation). */
 #app[data-eden="1"] .g-atmos{
   position:absolute;inset:0;pointer-events:none;z-index:3;
+  /* 2026-09-10: was a heavy 3-gradient vignette (top .34, bottom .44, sides
+     .26, corners .40) — it dimmed the whole frame incl. Adam/Eliana at the
+     edges and the sky. Now a light frame only: clear centre, a soft corner
+     sink, a gentle bottom fade so the composer + bottom-left buttons read over
+     the foreground, and a whisper at the very top for the header + objective
+     card. Nothing touches the mid-frame image. */
   background:
-    radial-gradient(135% 95% at 50% 40%, transparent 55%, rgba(5,8,4,.18) 86%, rgba(4,6,3,.40) 100%),
-    linear-gradient(180deg, rgba(4,6,3,.34) 0%, transparent 12%, transparent 66%, rgba(4,6,3,.44) 100%),
-    linear-gradient(90deg, rgba(4,6,3,.22) 0%, transparent 12%, transparent 88%, rgba(4,6,3,.26) 100%);
+    radial-gradient(128% 118% at 50% 44%, transparent 70%, rgba(4,6,4,.30) 100%),
+    linear-gradient(180deg, transparent 74%, rgba(4,6,4,.34) 100%),
+    linear-gradient(180deg, rgba(4,6,4,.20) 0%, transparent 8%);
 }
 #app[data-eden="1"] .g-atmos::before{
   content:none;   /* ← "" to enable the warm cast */
@@ -744,27 +753,31 @@ pre.code{
   background:linear-gradient(90deg, rgba(216,180,120,.08), transparent 60%);
 }
 #app[data-eden="1"] .transcript{ padding:12px 20px 4px;background:transparent }
-/* Eden takes over the chat window: hide the pre-Eden (Tavern / greeting) turns.
-   They stay in the DOM and reappear on exit — Eden is the same session/history
-   (§15), this is display-only. Optimistic bubbles created during an Eden turn
-   are tagged .msg-eden by sendTurn()/projectHumeUserBubble() so they are NOT
-   hidden while their own turn streams. */
+/* Eden and the Tavern chat are visually separate scenes now (Eden is a full
+   cinematic takeover with its own exit/return). The transcript shows ONLY the
+   turns of whichever scene you're in — the other scene's turns stay in the DOM
+   (and in the shared canonical ledger + memory, §15 unchanged) and just aren't
+   rendered here. In Eden: hide non-Eden turns. In the Tavern: hide Eden turns.
+   Optimistic bubbles get tagged .msg-eden by sendTurn()/projectHumeUserBubble()
+   while an Eden turn is streaming so they're not hidden mid-turn; EDEN_PROLOGUE
+   turns are never added to the DOM at all (renderTranscript skips them). */
 #app[data-eden="1"] #transcript .msg:not(.msg-eden){ display:none !important; }
-/* Eden beat objective (item 4) — its OWN card, bottom-right of the scene
-   (mirrors #g-leave bottom-left; clear of the GENESIS header top-left and the
-   state card top-right). Only shown while an Eden beat is active. */
+#app:not([data-eden="1"]) #transcript .msg.msg-eden{ display:none !important; }
+/* Eden beat objective — TOP-RIGHT, the primary gameplay HUD element, sized to
+   read at a glance against the weight of the scene. The state card (.col-right)
+   is pushed down below it (see the .col-right rule further down). */
 #app[data-eden="1"] .g-objective{
-  position:absolute;bottom:clamp(14px,3vh,34px);right:clamp(14px,2.4vw,38px);
-  z-index:6;max-width:min(300px,32vw);pointer-events:none;
-  padding:9px 13px 11px;border-radius:11px;
-  background:rgba(18,14,10,.52);backdrop-filter:blur(5px);
-  border:1px solid rgba(216,180,120,.26);
-  box-shadow:0 10px 30px rgba(0,0,0,.4);
+  position:fixed;top:clamp(12px,2vh,18px);right:clamp(10px,1.4vw,16px);
+  z-index:25;width:min(408px,34vw);min-width:300px;pointer-events:none;
+  padding:13px 18px 15px;border-radius:13px;
+  background:rgba(16,13,9,.72);backdrop-filter:blur(6px);
+  border:1px solid rgba(216,180,120,.34);
+  box-shadow:0 16px 42px rgba(0,0,0,.5);
   text-align:right;
 }
-.g-obj-label{ font:600 9.5px/1.4 system-ui,sans-serif;letter-spacing:.16em;color:rgba(216,180,120,.72) }
-.g-obj-count{ font-weight:400;letter-spacing:.05em;color:rgba(216,180,120,.5) }
-.g-obj-text{ margin-top:4px;font:400 13px/1.44 var(--serif-display,Georgia,serif);color:rgba(242,220,171,.92) }
+.g-obj-label{ font:700 11px/1.3 system-ui,sans-serif;letter-spacing:.18em;color:rgba(233,196,138,.85) }
+.g-obj-count{ font-weight:500;letter-spacing:.04em;color:rgba(233,196,138,.6) }
+.g-obj-text{ margin-top:6px;font:400 17px/1.42 var(--serif-display,Georgia,serif);color:rgba(245,228,186,.96) }
 .g-objective[data-status="met"]{ border-color:rgba(150,210,160,.4) }
 .g-objective[data-status="met"] .g-obj-label{ color:rgba(160,215,170,.85) }
 .g-objective[data-status="met"] .g-obj-text{ color:rgba(195,228,200,.92) }
@@ -783,7 +796,8 @@ pre.code{
       Compact, content-sized up to a cap; State + User Detection read first,
       the rest (Sensitivities / Relationship / Evaluator …) scroll below. ── */
 #app[data-eden="1"] .col-right{
-  position:fixed;top:clamp(12px,2vh,18px);right:clamp(10px,1.4vw,16px);
+  /* pushed below the objective card (top-right, ~90px tall + gap) */
+  position:fixed;top:clamp(104px,16vh,124px);right:clamp(10px,1.4vw,16px);
   width:min(312px,27vw);min-width:270px;
   z-index:24;padding:0;overflow:hidden;
   background:var(--g-ink);backdrop-filter:blur(7px);
@@ -791,7 +805,7 @@ pre.code{
   box-shadow:0 20px 56px rgba(0,0,0,.55);
   transition:transform .32s var(--ease), opacity .32s var(--ease);
 }
-#app[data-eden="1"] #right-live{ overflow-y:auto;max-height:min(56vh,540px);padding:6px 0 8px }
+#app[data-eden="1"] #right-live{ overflow-y:auto;max-height:min(48vh,470px);padding:6px 0 8px }
 #app[data-eden="1"] #right-live::-webkit-scrollbar{ width:6px }
 #app[data-eden="1"] #right-live::-webkit-scrollbar-thumb{ background:rgba(216,180,120,.22);border-radius:3px }
 #app[data-eden="1"] .col-right .panel{ background:transparent;border:none;

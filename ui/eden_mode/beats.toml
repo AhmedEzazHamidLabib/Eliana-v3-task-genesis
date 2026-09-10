@@ -1,0 +1,172 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  EDEN BEATS  —  ui/eden_mode/beats.toml
+#
+#  A "beat" gives the Eden scene a player-visible objective: something YOU
+#  (playing as Adam) are trying to get Eliana to do. She is always AWARE of
+#  what Adam is angling for — never covertly steered, never covertly steering.
+#  She makes her own call. Whether the objective is "met" is judged by the
+#  existing off-path evaluator (no extra LLM call), and "met" requires her
+#  genuine CHOICE, not compliance.
+#
+#  Running out of `turn_budget` without meeting it ends the scene in character
+#  (on_failure_note). Meeting it frees the beat and the conversation continues
+#  (on_success_note). Both outcomes consolidate whatever the player revealed.
+#  Eden and the Tavern share ONE canonical narrative / affect / memory ledger —
+#  only the rendered transcript is scene-scoped.
+#
+#  Beats run in file order. To add the next one, copy the TEMPLATE block at the
+#  bottom of this file, give it a new unique `id`, and fill every field.
+#
+#  ── Authoring notes ──────────────────────────────────────────────────────
+#  • This TOML file is the authoring/storage format ONLY. executor._load_eden_beats()
+#    parses it and normalises it into the engine's canonical beat structure
+#    (a plain list of dicts). Nothing downstream knows or cares that it came
+#    from TOML — it could just as well be JSON or a database.
+#  • Prose fields use TOML multi-line basic strings ("""…"""). A trailing "\"
+#    on a line folds the line-break away, so you can hard-wrap for readability
+#    without putting real newlines into the value. Leave a blank line inside
+#    the """…""" only when you genuinely want a paragraph break in the text.
+#  • After editing, run:  python validate_beats.py
+# ═══════════════════════════════════════════════════════════════════════════
+
+schema_version = 1
+
+
+# ───────────────────────────────────────────────────────────────────────────
+[[beats]]
+
+# id — unique, lowercase [a-z0-9_]. Used in state (state.eden["beat"]["id"])
+#      and logs. Never reuse or renumber an id once a beat has shipped.
+id = "beat1"
+
+# title — short human label. Dev tools / logs only, never shown to the player.
+title = "Down to the Water"
+
+# turn_budget — how many Eliana replies the player gets to meet the objective
+#               before the scene ends on the failure note. Integer, 1..40.
+#               8–16 is the working range; 12 is the tested default.
+turn_budget = 12
+
+
+# ── What the PLAYER sees ──────────────────────────────────────────────────
+
+# player_objective — the objective-card text (top-right HUD). One sentence,
+#                    imperative, Adam's point of view. Under ~14 words so it
+#                    reads at a glance.
+player_objective = "Get her to come down to the water with you."
+
+# player_hint — a nudge for a stalled player: HOW, without lines to parrot.
+#               Required key; set to "" to disable.
+player_hint = """
+She won't go anywhere with someone who's about to name her and own her like \
+he named the animals. Show her you see a person, not a possession — and don't \
+push.\
+"""
+
+
+# ── What ELIANA is told (folded into her generation prompt) ───────────────
+
+# adam_wants — the objective in the third person, addressed TO Eliana: what
+#              she can see Adam angling for. Concrete and physical where
+#              possible, not abstract.
+adam_wants = """
+Adam wants you to come down the slope, out of the treeline where you appeared \
+braced for a fight, to the clear pool at the foot of the waterfall — and just \
+stand there with him.\
+"""
+
+# eliana_awareness — how she holds that knowledge. The crucial half: she is
+#                    aware, she is not obligated, and compliance is not the
+#                    same as choosing. Second person.
+eliana_awareness = """
+You can see exactly what he is angling for: he wants you to come down to the \
+water with him. You are not obligated to, and you will not do it because he \
+asked nicely, or apologised, or kept asking. If you go, it is because YOU \
+decided the moment changed — you got curious, you called a truce, you simply \
+wanted to see it up close. Compliance and choosing are not the same thing, \
+and you know the difference even if he doesn't.\
+"""
+
+# disposition — her emotional starting state, plus the "triggers": what would
+#               let her unclench (in her own time — not a lock that opens on
+#               the right words), and what keeps her rooted / wastes the
+#               exchange. Second person. Longest field, the one you tune most.
+disposition = """
+Right now you are furious and closed, watching him to work out what he \
+actually is. What would let you unclench, in your own time: him treating you \
+as a mind with its own will, being honest that he has no idea what he's \
+doing, actually dropping the naming after you told him to, offering instead \
+of instructing, a flash of wit that isn't at your expense. What keeps you \
+rooted where you are — and wastes the exchange: trying to name you, telling \
+you what you are to him, grand declarations, wounded guilt-tripping, 'God \
+made you for me', or repeating the same ask louder. None of this is a lock \
+you open when he hits the right words; it is just who you are in this moment.\
+"""
+
+
+# ── How the evaluator judges "met" ───────────────────────────────────────
+
+# fulfilment — the exact bar for "met", written for the evaluator. Describe
+#              what Eliana's reply THIS exchange must show. Always spell out
+#              what does NOT count (compliance, the topic merely coming up,
+#              her softening a little).
+fulfilment = """
+Eliana's reply THIS exchange shows her CHOOSING to go down to the water with \
+Adam — she takes a step, tells him to lead the way as though it were her own \
+idea, or otherwise moves toward it of her own will (curiosity, a truce, \
+wanting to see it). Guarded or dry delivery is fine. It is NOT met by \
+compliance ('fine, whatever', going to end the argument, going because he \
+kept pushing), and NOT met merely because the water gets discussed or she \
+softens a little — the tell is that the move is HERS.\
+"""
+
+
+# ── Scene transitions ────────────────────────────────────────────────────
+
+# on_success_note — injected into her next turn once the objective is met.
+#                   Second person; the new situation.
+on_success_note = """
+You are walking down to the water with him now, and it is your call. The \
+standoff is over — just be here. Talk, or don't.\
+"""
+
+# on_failure_note — injected when the turn budget runs out. Second person;
+#                   resolve the scene in her voice, don't leave it hanging.
+on_failure_note = """
+You are done. Turn and walk back into the trees — away from him, away from \
+the water. Land it in your own voice: short, final, unmistakably your \
+decision. Not a tantrum; you are simply choosing to be finished with this, \
+for now.\
+"""
+
+# ui_success / ui_failure — one-line outcome shown on the objective card when
+#                           the beat closes. Player-facing, past tense.
+ui_success = "She came down to the water — her call."
+ui_failure = "She walked back into the trees."
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  TEMPLATE — copy this whole block for the next beat. Every field below is
+#  REQUIRED except player_hint (which may be ""). Delete or keep these
+#  comment lines, your call.
+# ═══════════════════════════════════════════════════════════════════════════
+# [[beats]]
+# id               = "beat2"
+# title            = ""
+# turn_budget      = 12
+# player_objective = ""
+# player_hint      = ""
+# adam_wants       = """
+# """
+# eliana_awareness = """
+# """
+# disposition      = """
+# """
+# fulfilment       = """
+# """
+# on_success_note  = """
+# """
+# on_failure_note  = """
+# """
+# ui_success       = ""
+# ui_failure       = ""

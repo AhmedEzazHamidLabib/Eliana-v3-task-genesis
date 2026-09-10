@@ -67,6 +67,7 @@ import subprocess
 import sys
 import threading
 import time as _time
+import tomllib
 import uuid
 from collections import deque
 from datetime import datetime, timezone
@@ -1365,8 +1366,18 @@ async def run_task_turn(turn: "TurnContext", session: Session, state: "ElianaSta
 # eliana_memory.wipe("all") deletes the file.
 # ─────────────────────────────────────────────────────────────────────────────
 _EDEN_STATE_PATH = Path(__file__).resolve().parent / "eliana_memory" / "eden_mode.json"
-_EDEN_BEATS_PATH = Path(__file__).resolve().parent / "ui" / "eden_mode" / "beats.json"
-_EDEN_BEATS_CACHE: "dict | None" = None
+_EDEN_BEATS_PATH = Path(__file__).resolve().parent / "ui" / "eden_mode" / "beats.toml"
+_EDEN_BEATS_CACHE: "list | None" = None
+
+# The engine's canonical beat structure. TOML (beats.toml) is only the
+# authoring/storage format — _load_eden_beats() parses it and normalises it
+# into a plain list of dicts with exactly these keys. Nothing downstream
+# depends on TOML: swap the file for JSON or a DB and only this function changes.
+_EDEN_BEAT_STR_FIELDS = (
+    "id", "title", "player_objective", "player_hint", "adam_wants",
+    "eliana_awareness", "disposition", "fulfilment",
+    "on_success_note", "on_failure_note", "ui_success", "ui_failure",
+)
 
 # The model the most recent conversational turn ACTUALLY generated on (voice/text
 # split + Eden preset resolve per-turn — the global conversational_model() is
@@ -1374,18 +1385,39 @@ _EDEN_BEATS_CACHE: "dict | None" = None
 _LAST_CONVERSATIONAL_MODEL: "dict | None" = None
 
 
+def _normalize_eden_beat(raw: dict) -> dict:
+    """One raw [[beats]] table -> the engine's canonical beat dict. String
+    fields are stripped (the multi-line TOML container leaves no meaningful
+    leading/trailing whitespace); turn_budget is coerced to int. Unknown keys
+    are dropped so nothing downstream can start depending on them by accident;
+    validate_beats.py is where unknown keys get flagged to the author."""
+    beat = {}
+    for k in _EDEN_BEAT_STR_FIELDS:
+        v = raw.get(k)
+        beat[k] = v.strip() if isinstance(v, str) else ("" if v is None else str(v))
+    try:
+        beat["turn_budget"] = int(raw.get("turn_budget", 12) or 12)
+    except (TypeError, ValueError):
+        beat["turn_budget"] = 12
+    return beat
+
+
 def _load_eden_beats() -> list:
-    """The beat definitions from ui/eden_mode/beats.json (item 4). Cached;
-    never raises — a missing/broken file just means no beats (Eden stays
-    freeform)."""
+    """The beat definitions from ui/eden_mode/beats.toml (item 4), normalised
+    into the engine's canonical structure. Cached; never raises — a missing or
+    broken file just means no beats (Eden stays freeform)."""
     global _EDEN_BEATS_CACHE
     if _EDEN_BEATS_CACHE is None:
         try:
-            _EDEN_BEATS_CACHE = json.loads(_EDEN_BEATS_PATH.read_text(encoding="utf-8"))
+            with _EDEN_BEATS_PATH.open("rb") as fh:
+                doc = tomllib.load(fh)
+            raw_beats = doc.get("beats") or []
+            _EDEN_BEATS_CACHE = [_normalize_eden_beat(b) for b in raw_beats
+                                 if isinstance(b, dict)]
         except Exception as e:  # noqa: BLE001
-            print(f"[eden] beats.json unavailable ({e}) — Eden runs beat-free", flush=True)
-            _EDEN_BEATS_CACHE = {"beats": []}
-    return _EDEN_BEATS_CACHE.get("beats", []) or []
+            print(f"[eden] beats.toml unavailable ({e}) — Eden runs beat-free", flush=True)
+            _EDEN_BEATS_CACHE = []
+    return _EDEN_BEATS_CACHE
 
 
 def _eden_beat_def(beat_id: str) -> "dict | None":
@@ -1400,7 +1432,7 @@ def _first_eden_beat_id() -> "str | None":
 def _current_eden_beat(state: "ElianaState") -> tuple:
     """(beat_def, beat_state) for the session's active beat, or (None, None).
     beat_state is the live dict on state.eden['beat'] ({id, turns_used, status,
-    evidence}); beat_def is its ui/eden_mode/beats.json entry."""
+    evidence}); beat_def is its canonical ui/eden_mode/beats.toml entry."""
     bs = (getattr(state, "eden", None) or {}).get("beat")
     if not isinstance(bs, dict) or not bs.get("id"):
         return None, None

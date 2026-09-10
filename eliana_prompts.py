@@ -542,12 +542,13 @@ EDEN_PROLOGUE_MEMORIES = [
 
 # ── EDEN BEAT / OBJECTIVE (item 4, 2026-09-09) ────────────────────────────
 # A beat gives the Eden scene a player-visible objective Eliana is AWARE of and
-# pursues through free conversation. Definitions live in ui/eden_mode/beats.json
-# (executor._load_eden_beats). This block is spliced into the Eden generation
-# prompt (build_generation_prompt, between the Eden framing and the continuity
-# block); the evaluator addendum below is appended to the evaluator's EDEN block.
+# pursues through free conversation. Definitions live in ui/eden_mode/beats.toml
+# (executor._load_eden_beats parses + normalises it to canonical dicts). This
+# block is spliced into the Eden generation prompt (build_generation_prompt,
+# between the Eden framing and the continuity block); the evaluator addendum
+# below is appended to the evaluator's EDEN block.
 def render_eden_beat_block(beat: "dict | None") -> str:
-    """`beat` = the beats.json entry merged with live {turns_used, status,
+    """`beat` = the canonical beat dict merged with live {turns_used, status,
     failing}. The scene has an objective the PLAYER (Adam) is working toward;
     Eliana KNOWS what he's angling for and makes her own call (never covertly
     steered, never covertly steering). Returns "" when no beat is open."""

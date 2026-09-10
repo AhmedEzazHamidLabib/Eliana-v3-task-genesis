@@ -176,6 +176,8 @@ CSS = Path("ui/styles.css").read_text(encoding="utf-8")
 APP = Path("ui/app.js").read_text(encoding="utf-8")
 check("styles.css hides pre-Eden turns under [data-eden]",
       '#app[data-eden="1"] #transcript .msg:not(.msg-eden)' in CSS and "display:none" in CSS)
+check("styles.css also hides Eden turns in the Tavern view (symmetric rule — 2026-09-10 item 1)",
+      '#app:not([data-eden="1"]) #transcript .msg.msg-eden' in CSS)
 check("sendTurn tags optimistic bubbles EDEN while an Eden turn is in flight",
       "_optMode = edenActive ? \"EDEN\"" in APP and "mode: _optMode" in APP)
 check("projectHumeUserBubble tags its bubble EDEN under edenActive",
@@ -197,8 +199,9 @@ check("_compose_compact_context does NOT truncate the [NARRATIVE] field",
 # ── H. Eden beat / objective system (item 4) ────────────────────────────
 print("\n── H. Eden beat / objective (item 4) ──")
 import json as _json
-_beats = _json.load(open("ui/eden_mode/beats.json", encoding="utf-8"))["beats"]
-check("beats.json defines beat1 (player-goal framing): budget + adam_wants + eliana_awareness + fulfilment",
+import executor as _ex
+_beats = _ex._load_eden_beats()   # canonical structure (parsed + normalised from beats.toml)
+check("beats.toml defines beat1 (player-goal framing): budget + adam_wants + eliana_awareness + fulfilment",
       _beats and _beats[0]["id"] == "beat1" and _beats[0].get("turn_budget")
       and _beats[0].get("player_objective") and _beats[0].get("adam_wants")
       and _beats[0].get("eliana_awareness") and _beats[0].get("fulfilment")

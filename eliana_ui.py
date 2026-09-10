@@ -652,7 +652,7 @@ def build_ui_state(*, include_conversation: bool = True) -> dict:
     eden = dict(getattr(st, "eden", None) or {"active": False, "started_at": None})
     eden["exists"] = bool(eden.get("started_at"))
     # Eden beat / objective (item 4) — merge the live {turns_used,status} with
-    # the ui_* copy from ui/eden_mode/beats.json for the objective panel.
+    # the ui_* copy from ui/eden_mode/beats.toml for the objective panel.
     _bs = eden.get("beat")
     if isinstance(_bs, dict) and _bs.get("id"):
         try:
