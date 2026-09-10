@@ -24,7 +24,15 @@ Generate it image-to-video from `../eliana_base.png`:
 added at runtime by `figureMotionFrame()`, and baking them into the clip would
 double them.
 
-Then:
+Then install whatever the generator gave you — mp4 or webm, either is fine:
+
+```bash
+./run.sh loop ~/Downloads/whatever-it-named-it.mp4
+```
+
+That re-encodes it to 720p (or just copies it if you have no `ffmpeg`), drops
+it in this directory under the right name, and points `manifest.json` at it.
+Add `--state warm` etc. for the other seven.
 
 ```bash
 ./run.sh --open      # then add ?renderer=video to the URL

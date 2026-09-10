@@ -21,6 +21,7 @@ Modes
   voice    CLI Hume voice (local CLM + EVI microphone client)
   clm      CLM endpoint only, for first-time Hume dashboard setup
   test     run every test_*.py / test_*.js and print a scoreboard
+  loop     install a generated expression clip:  ./run.sh loop clip.mp4 [--state warm]
   doctor   check the machine and stop
 
 Flags
@@ -400,6 +401,106 @@ def run_tests() -> int:
     return 1 if failed else 0
 
 
+# ── installing a generated expression loop ─────────────────────────────────
+VIDEO_DIR = REPO / "ui" / "avatar" / "video"
+LOOP_STATES = ["neutral", "warm", "amused", "curious", "proud", "sharp", "subdued", "unsettled"]
+
+
+def _probe_duration(path: Path):
+    """Clip length in seconds via ffprobe, or None when it isn't installed."""
+    if not shutil.which("ffprobe"):
+        return None
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True, text=True, timeout=20)
+        return float(out.stdout.strip())
+    except Exception:
+        return None
+
+
+def install_loop(src: Optional[str], state: str) -> int:
+    """Put a generated clip where VideoPortraitRenderer expects it, re-encoding
+    when ffmpeg is around and copying it as-is when it isn't."""
+    hr("install an expression loop")
+    if not src:
+        fail("which file? usage:  ./run.sh loop path/to/clip.mp4 [--state warm]")
+        say("     generate it image-to-video from ui/avatar/eliana_base.png — see")
+        say("     ui/avatar/video/README.md for the prompt and settings")
+        return 2
+    source = Path(src).expanduser()
+    if not source.exists():
+        fail(f"no such file: {source}")
+        return 2
+    if state not in LOOP_STATES:
+        warn(f"'{state}' is not one of the known states ({', '.join(LOOP_STATES)}) — "
+             "installing it anyway, but nothing will select it")
+
+    VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+    dur = _probe_duration(source)
+    say(f"source   {source}  ({source.stat().st_size / 1e6:.1f} MB"
+        + (f", {dur:.1f}s)" if dur else ")"))
+    if dur and not (2.0 <= dur <= 8.0):
+        warn(f"{dur:.1f}s is outside the 3-4s the loop is designed for — it will still "
+             "play, but a long clip makes the seam more obvious")
+
+    installed = []
+    if shutil.which("ffmpeg"):
+        step("re-encoding to 720p (webm for everything, mp4 for Safari)")
+        jobs = [
+            (VIDEO_DIR / f"{state}.webm",
+             ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "34", "-row-mt", "1"]),
+            (VIDEO_DIR / f"{state}.mp4",
+             ["-c:v", "libx264", "-crf", "24", "-pix_fmt", "yuv420p"]),
+        ]
+        for out, codec in jobs:
+            cmd = (["ffmpeg", "-y", "-loglevel", "error", "-i", str(source),
+                    "-vf", "scale=-2:720", "-an"] + codec + [str(out)])
+            dbg(" ".join(cmd))
+            if subprocess.call(cmd) == 0:
+                installed.append(out)
+                ok(f"{out.name}  ({out.stat().st_size / 1e6:.1f} MB)")
+            else:
+                fail(f"ffmpeg failed writing {out.name}")
+    else:
+        warn("ffmpeg not installed — copying the file as-is instead of re-encoding")
+        say("     `brew install ffmpeg` to get a smaller file and an mp4 sibling for Safari")
+        dest = VIDEO_DIR / (state + source.suffix.lower())
+        shutil.copy(source, dest)
+        installed.append(dest)
+        ok(f"{dest.name}  ({dest.stat().st_size / 1e6:.1f} MB)")
+
+    if not installed:
+        fail("nothing was installed")
+        return 1
+
+    # point the manifest at whatever actually landed, preferring webm
+    import json
+    man_path = REPO / "ui" / "avatar" / "manifest.json"
+    man = json.loads(man_path.read_text(encoding="utf-8"))
+    chosen = next((f for f in installed if f.suffix == ".webm"), installed[0])
+    man.setdefault("video_portrait", {}).setdefault("states", {})[state] = chosen.name
+    man_path.write_text(json.dumps(man, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    ok(f"manifest: video_portrait.states.{state} -> {chosen.name}")
+
+    have = sorted((man.get("video_portrait", {}).get("states") or {}).keys())
+    say(f"     states with a loop: {', '.join(have)}")
+    missing = [s for s in LOOP_STATES if s not in have]
+    if missing:
+        say(f"     still falling back to neutral: {', '.join(missing)}")
+
+    hr("look at it")
+    if man.get("kind") != "video-portrait":
+        say("./run.sh --open      then add  ?renderer=video  to the URL")
+        say("")
+        say("Once it reads well, make it the default for good:")
+        say('  set  "kind": "video-portrait"  at the top of ui/avatar/manifest.json')
+    else:
+        say("./run.sh --open      (video is already the default renderer)")
+    return 0
+
+
 # ── doctor ─────────────────────────────────────────────────────────────────
 def doctor() -> int:
     hr("doctor")
@@ -438,7 +539,10 @@ def main(argv: List[str]) -> int:
         passthrough = []
     ap = argparse.ArgumentParser(prog="run", description="Eliana-JARVIS launcher",
                                  epilog="modes: ui (default) cli voice clm test doctor")
-    ap.add_argument("mode", nargs="?", default="ui", choices=["ui", "cli", "voice", "clm", "test", "doctor"])
+    ap.add_argument("mode", nargs="?", default="ui",
+                    choices=["ui", "cli", "voice", "clm", "test", "doctor", "loop"])
+    ap.add_argument("file", nargs="?", help="loop mode: the clip to install")
+    ap.add_argument("--state", default="neutral", help="loop mode: which emotional state this clip is")
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--open", action="store_true", help="open the browser once the UI is up")
     ap.add_argument("--model", help="conversational preset alias for executor.py")
@@ -463,6 +567,8 @@ def main(argv: List[str]) -> int:
     ensure_deps(a.reinstall)
     ensure_env()
 
+    if a.mode == "loop":
+        return install_loop(a.file, a.state)
     if a.mode == "test":
         return run_tests()
     return launch(a.mode, passthrough, a.open, not a.no_clm)
