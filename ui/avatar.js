@@ -128,6 +128,7 @@
       this.audio = 0; this.audioSm = 0;
       this.t = 0;
       this.blink = 0; this.nextBlink = 1.5 + Math.random() * 3;
+      this.breathPhase = Math.random();   // don't start every session mid-inhale
       this.gaze = { x: 0, y: 0, tx: 0, ty: 0, nextShift: 0 };
       this.headBob = 0;
       // postural "settle" (A1, cadence raised in A3) — a transient weight-shift
@@ -233,15 +234,23 @@
         ? Math.sin(this.t * 5.2) * 0.09 * (0.4 + this.audioSm) * lerp(0.6, 1.15, dyn.playfulness) : 0;
       this.headBob = approach(this.headBob, bobT, 0.08, dt);
 
-      // ── layered breathing (A1) ── a slow primary + a small faster chest
-      // component, under a very-slow envelope so the DEPTH of breath itself
-      // drifts. Peak deviation still ±0.5 (unchanged); typical is shallower.
-      // rate rises a little with arousal (calmer = slower breath), A3
+      // ── breathing (A6) ── A sine was the tell. Real breathing is not
+      // symmetric: inhale is quick and active (~40% of the cycle), exhale is
+      // slower and passive (~45%), and there is a short pause at the bottom
+      // before the next one. A sine spends equal time going up and down and
+      // never rests, which is why the old curve read as a machine even at the
+      // right rate. This is that shape instead — the rate is unchanged
+      // (bRate 1.30 ≈ 0.21 Hz ≈ 12 breaths/min, which was already correct).
       const bRate = (s.phase === "thinking" ? 0.85 : 1.30) * php.breathRate * lerp(0.90, 1.20, energy);
       const bEnv = 0.80 + 0.20 * Math.sin(this.t * 0.19 + 0.6);   // ~0.03 Hz depth drift
-      const breath = rm ? 0.5 : 0.5 + bEnv * (
-          Math.sin(this.t * bRate) * 0.44
-        + Math.sin(this.t * bRate * 2.7 + 1.1) * 0.06);
+      this.breathPhase = (this.breathPhase + dt * bRate / (2 * Math.PI)) % 1;
+      const bp = this.breathPhase;
+      // 0 at rest, 1 at full inhale; raised-cosine on each leg so there is no
+      // corner at the turnaround.
+      const bCurve = bp < 0.40 ? 0.5 - 0.5 * Math.cos(Math.PI * (bp / 0.40))
+                   : bp < 0.85 ? 0.5 + 0.5 * Math.cos(Math.PI * ((bp - 0.40) / 0.45))
+                   : 0;
+      const breath = rm ? 0.5 : 0.5 + bEnv * (bCurve - 0.5) * 0.88;
       // ── non-repeating idle drift (A1) ── 3-term incommensurate noise ──
       const sway = rm ? 0 : noise3(this.t, 0.55, [0, 1.7, 4.1]) * 0.044 * motionScale;
       const microNod = rm ? 0 : noise3(this.t, 0.63, [0.5, 2.9, 5.3]) * 0.022 * motionScale;
@@ -801,7 +810,8 @@
     // absorbs this with room to spare; a hard PNG edge is never revealed.
     const amp = k * lerp(0.50, 1.80, clamp(energy));
     m.tx     = ez(m.tx,    (p.headTx * 9.0 + (p.gazeX || 0) * 4.0) * amp, 0.055);
-    m.ty     = ez(m.ty,    (p.headTy * 7.0 - (p.breath - 0.5) * 9.0) * amp, 0.06);
+    // A6: the breath's vertical lift, raised to take over from the scale above.
+    m.ty     = ez(m.ty,    (p.headTy * 7.0 - (p.breath - 0.5) * 13.0) * amp, 0.06);
     m.roll   = ez(m.roll,  (p.headRoll || 0) * 1.7 * amp, 0.045);
     m.breath = ez(m.breath, p.breath == null ? 0.5 : p.breath, 0.07);
     m.energy = ez(m.energy, clamp(energy), 0.04);
@@ -822,7 +832,15 @@
     const scaleTau   = phase === "listening" ? 0.090
                      : phase === "thinking"  ? 0.022
                      : phase === "speaking"  ? 0.055 : 0.032;
-    const breatheAmp = r.rm ? 0.0018 : 0.011;   // A3: chest rise now reads
+    // A6: this scale was the "camera zoom" tell. The artwork is ONE opaque
+    // image — her AND the room behind her — so scaling it moves the background
+    // too, and with the pivot at her waist the top of the frame travelled ~7px
+    // per breath while her waist travelled 0. That differential is exactly the
+    // cue the eye reads as a camera push. Cut to a third: enough to suggest a
+    // chest swelling, below the threshold where the background gives it away.
+    // The lift now carries the breath instead (see m.ty above) — a uniform
+    // translate has no differential, so it does not read as a zoom.
+    const breatheAmp = r.rm ? 0.0006 : 0.0035;
     const target = phaseScale * (1 + (m.breath - 0.5) * breatheAmp);
     m.scale = ez(m.scale, target, r.rm ? 0.02 : scaleTau);
 
