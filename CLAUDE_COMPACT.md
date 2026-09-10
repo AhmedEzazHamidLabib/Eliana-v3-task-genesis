@@ -793,6 +793,9 @@ Never leak secrets into inspector state.
 Default:
 `ImagePortraitRenderer` using `ui/avatar/eliana_base.png`.
 
+Expressive (opt-in, 2026-09-10):
+- `?renderer=video` → `VideoPortraitRenderer`
+
 Fallback/dev:
 - `?renderer=svg` → `LayeredSvgRenderer`
 - `?renderer=canvas` → debug renderer
@@ -804,7 +807,42 @@ Future facial rigging should replace only the renderer/art representation while 
 
 Do not change backend cognition/affect contracts just to rig the face.
 
-Track A whole-figure animation is done. Track B facial rigging is deferred until requested.
+Track A whole-figure animation is done.
+
+### Track B — expression (2026-09-10, chat portrait only)
+
+Started on request. Chosen form is **a short seamless video loop per emotional
+state**, not a 2D rig: what reads as lifeless on a still portrait is the absence
+of blinking and micro-motion, and deforming photoreal art with layer transforms
+is the worst case for the uncanny valley, whereas a generated loop's motion is
+coherent by construction. `LayeredSvgRenderer` stays available and unused.
+
+- `VideoPortraitRenderer` (`ui/avatar.js`) plays two stacked `<video>` layers and
+  cross-fades on a state change. It reuses `figureMotionFrame()` — extracted
+  verbatim from `ImagePortraitRenderer`, now shared by both — so breath,
+  per-phase presence and the rim/shade/cool light choreography are identical
+  across the two renderers and cannot drift.
+- `EMOTION_STATE` in `ui/avatar.js` buckets the 16 emotions into 8 visual states
+  (`neutral warm amused curious proud sharp subdued unsettled`). Asset selection
+  lives in the RENDERER, never in `ui/app.js` — `test_genesis_scene.py` greps
+  app.js for emotion→asset wiring and the renderer is the correct home anyway.
+- `pose` gained three additive fields: `expression`, `expressionIntensity`,
+  `composure`. Nothing pre-existing changed and **the backend `avatar_state`
+  contract is untouched** (`test_ui.py` asserts its key set exactly).
+- **Compose-then-react.** Her committed affect only lands after a reply finishes
+  (`finalize_turn` → `commit_from_evaluation`, off-path), so mid-turn the emotion
+  on hand belongs to the PREVIOUS exchange. `composure` falls while she is
+  thinking/speaking and recovers when idle; the video renderer only changes face
+  while composure is high. She therefore never changes expression mid-sentence,
+  and the new face lands as the exchange does. View layer only.
+- **Assets are not authored yet.** `ui/avatar/video/` is empty, manifest `kind`
+  is still `image-portrait`, so this is opt-in via `?renderer=video`. A missing or
+  unplayable loop makes `init()` throw and `AvatarViewport` falls back to the flat
+  portrait — the boot chain now has an `image-portrait` step before the procedural
+  SVG for exactly this. Authoring notes: `ui/avatar/video/README.md` and
+  `manifest.json` → `video_portrait.authoring`.
+- Flip manifest `kind` to `video-portrait` to make it the default once the loops
+  read well. Genesis scene is untouched and still explicitly `image-portrait`.
 
 ### Genesis cutscene (onboarding entry point + player)
 
@@ -1083,6 +1121,11 @@ Major tests:
 - `test_affect.py`
 - `test_eden_mode.py` — Eden mode: preset scoping (global unchanged), prompt gating + Panel-16 seed-once, enter/exit/resume without history clear, cutscene one-line-diff, avatar variant; PART 2 (gated on `XAI_API_KEY`) runs a real Grok Eden turn through `process_user_turn`.
 - `test_provider_switch.py` — Grok fallback defaults (§13.1): conversational/evaluator/Thinking/Task all resolve to Grok; every revert env var (`ELIANA_DEFAULT_MODEL` / `ELIANA_DEFAULT_EVALUATOR` / `ELIANA_MODEL_PROVIDER` / `ELIANA_EVALUATOR_MODEL`) restores OpenAI; `reasoning_effort` never sent to a `grok-4.20` variant, sent to `grok-4.3`. No API calls.
+- `test_avatar_video.js` — `VideoPortraitRenderer` + the compose-then-react gate:
+  emotion bucketing, init throwing on an unusable loop (which is what makes the
+  fallback work), back-layer cross-fade, reduced motion pausing playback, the
+  narrative still override, and the viewport chain landing on the REAL flat
+  portrait rather than the procedural placeholder. Fake DOM, no browser.
 - `test_genesis_scene.py` — Genesis scene (§18, 2026-09-08 single-hero-image rework): `beat1_scene.png` exists + is an opaque landscape photo; `hud_reference.png` never rendered; `#genesis` markup = `#g-scene`→`#g-atmos`→`#g-hud`→dialogue with **NO leftover 3-layer ids/keyframes** (`g-bg`/`g-adam`/`g-eliana`/`g-fx`/`g-drift*`/`--g-grade`/`genesisParallax`…); `GENESIS_BEATS` is `{scene}` only (no `{bg,adam,eliana}`); the scene mounts a reused `AvatarViewport` (image-portrait) fed a static idle state — no bespoke per-character animation, no emotion→pose; reduced motion via `setReducedMotion(_reduceMotion)`; `.g-atmos` + `.chat-card` + `.col-right` reused; backend routing/entry-exit untouched. No API calls.
 - `test_ui.py`
 - `test_lifecycle.py`

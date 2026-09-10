@@ -98,6 +98,32 @@ button,textarea,input{font-family:inherit;color:inherit}
   animation:ap-fade .55s var(--ease);             /* no fill-mode: a throttled tab still ends up opaque */
 }
 @keyframes ap-fade{from{opacity:0}to{opacity:1}}
+/* ── VideoPortraitRenderer: a short loop per emotional state ──
+   .ap-figure gains .ap-figure-video and becomes a WRAPPER — it is still the
+   node the shared figureMotionFrame() transforms, so breath, per-phase presence
+   and parallax are identical to the flat portrait. The two <video> children
+   cross-fade inside it as her affect moves; object-position matches the still
+   portrait's background-position so the framing does not shift between the two
+   renderers. Opacity is the ONLY thing transitioned here — every other channel
+   is eased in JS, same rule as .ap-figure above. */
+.ap-figure-video{background-image:none}
+.ap-video{
+  position:absolute;inset:0;width:100%;height:100%;
+  object-fit:cover;object-position:41% 4%;
+  opacity:0;transition:opacity .25s var(--ease);
+  pointer-events:none;
+}
+/* narrative-mode still (the Eden variant) laid over a paused loop */
+.ap-still{
+  position:absolute;inset:0;
+  background-repeat:no-repeat;background-size:cover;background-position:41% 4%;
+  opacity:0;transition:opacity .25s var(--ease);
+}
+@media (prefers-reduced-motion: reduce){
+  /* the renderer also pauses playback; this kills the cross-fade itself */
+  .ap-video,.ap-still{transition:none}
+}
+
 /* warm gold key light from the upper-left. opacity + a warm/cool `filter` cast +
    a breath-linked scale + counter-parallax are ALL set per frame by
    ImagePortraitRenderer and smoothed there (eased `m.*`); no CSS transition, so

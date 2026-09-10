@@ -17,6 +17,34 @@
     }
   },
 
+  "video_portrait": {
+    "_note": "VideoPortraitRenderer (ui/avatar.js) — a short seamless loop per emotional state, cross-faded as her affect moves. The loop supplies the FACE (blinking, saccades, settling motion, the expression itself); the shared figureMotionFrame() still supplies the body language and the rim/shade/cool light choreography, exactly as it does for the flat portrait. Chosen over a layered rig because deforming photoreal art with 2D layers is the worst case for the uncanny valley, whereas a generated loop's motion is coherent by construction. NOT ACTIVE YET: top-level `kind` is still `image-portrait`, so this is opt-in via `?renderer=video` until the loops exist. Flip `kind` to `video-portrait` to make it the default — a missing or unplayable loop falls back to eliana_base.png automatically.",
+    "kind": "video-portrait",
+    "base": "/ui/avatar/video/",
+    "fallback_image": "/ui/avatar/eliana_base.png",
+    "states": {
+      "neutral": "neutral.webm"
+    },
+    "states_planned": {
+      "_note": "Authored in two passes. `neutral` alone is the pilot — it answers 'does this look alive' for the cost of one generation. The other seven are only worth making once that reads well. Emotion→state bucketing lives in EMOTION_STATE in ui/avatar.js; a state with no file here falls back to neutral at runtime, so partial coverage is always safe to ship.",
+      "warm": "affection, tenderness",
+      "amused": "joy, amusement",
+      "curious": "curiosity, surprise",
+      "proud": "pride",
+      "sharp": "irritation, anger, disgust",
+      "subdued": "sadness, guilt, boredom",
+      "unsettled": "fear, anxiety, embarrassment"
+    },
+    "authoring": {
+      "source": "image-to-video from eliana_base.png, so framing, wardrobe and key light stay continuous with the still portrait and with each other",
+      "length": "3-4s, seamless — match the last frame to the first, or cross-fade the loop point",
+      "camera": "locked. All camera-ish motion (drift, breath scale, parallax) is added at runtime by figureMotionFrame(); baking it into the clip would double it",
+      "neutral_prompt": "subtle breathing, natural blinking, slight head movement, no expression change",
+      "encode": "720p, VP9 .webm with an .mp4 sibling for Safari; budget ~1MB per loop",
+      "framing": "object-position 41% 4% in styles.css matches the still's background-position — keep the subject where eliana_base.png has her or the two renderers will jump"
+    }
+  },
+
   "genesis_scene": {
     "_note": "The persistent post-Panel-16 gameplay scene. 2026-09-08 REVISED: it is ONE flattened hero image per beat (both figures + environment, composited by the generator — one light, real shadows, no seam), rendered through the SAME AvatarViewport / ImagePortraitRenderer the normal chat portrait uses (mounted in #g-scene by ui/app.js). The idle 'breathing' is literally the eliana_base.png treatment — a subtle whole-image scale + drift — pointed at this asset; .ap-rim / .ap-shade key-light overlays are KEPT (2026-09-08 A/B: they add warmth/depth and pulse with the breath). NO separate per-character animation, NO colour-grade / contact-shadow / layer-reconciliation pass (a pre-composited photo needs none). Story/relationship BEAT selects the image (beat2_scene.png swaps in via the beat config alone). Moment-to-moment emotion → performance is a SEPARATE future system, NOT wired. The prior 3-layer approach (bg_riverbank.png + beat1_adam.png + beat1_eliana.png as separate layers) is superseded; those files are kept for reference only.",
     "asset_base": "/ui/genesis_game_assets",

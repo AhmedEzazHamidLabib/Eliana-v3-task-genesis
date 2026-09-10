@@ -64,6 +64,33 @@
   };
   const baseFor = (n) => EXPR[n] || EXPR.neutral;
 
+  // ── emotion → visual state ────────────────────────────────────────────────
+  // The 16 emotions in eliana_affect are finer-grained than any set of hand-made
+  // assets can be, and several are visually indistinguishable on a face anyway
+  // (joy and amusement; irritation, anger and disgust). A renderer that selects
+  // WHOLE assets per emotion — video loops, a sprite set, a Live2D expression —
+  // buckets them here rather than each inventing its own mapping. Renderers that
+  // pose a face numerically ignore this and keep using EXPR.
+  const EMOTION_STATE = {
+    neutral: "neutral",
+    affection: "warm", tenderness: "warm",
+    joy: "amused", amusement: "amused",
+    curiosity: "curious", surprise: "curious",
+    pride: "proud",
+    irritation: "sharp", anger: "sharp", disgust: "sharp",
+    sadness: "subdued", guilt: "subdued", boredom: "subdued",
+    fear: "unsettled", anxiety: "unsettled", embarrassment: "unsettled",
+  };
+  // Below this she reads as composed rather than as any particular emotion. Same
+  // number the backend uses to decide `expression` is worth naming at all
+  // (eliana_ui._avatar_state_from), so the two agree on when a face is "neutral".
+  const STATE_MIN_INTENSITY = 0.18;
+
+  function stateFor(expression, intensity) {
+    if (intensity != null && intensity < STATE_MIN_INTENSITY) return "neutral";
+    return EMOTION_STATE[expression] || "neutral";
+  }
+
   // ── per-phase posture signature (A2) ── whole-figure only, eased on a phase
   // change so it never snaps. tx: + leans toward the side she attends to
   // (matches the listening/speaking gaze bias); - turns away/inward.
@@ -89,6 +116,15 @@
       };
       this.s = JSON.parse(JSON.stringify(this.target));
       this.exprBase = { ...EXPR.neutral };
+      // ── composure (A5) ── Eliana's committed affect only lands AFTER a reply
+      // finishes (eliana_conversational.finalize_turn -> commit_from_evaluation
+      // runs off-path), so while she is thinking and speaking about turn N she
+      // is still carrying turn N-1's emotion. Rather than wear a confidently
+      // stale face, she composes: expression intensity eases down while she
+      // works and returns to full once she is idle again — which is also when
+      // the fresh snapshot has arrived. Reads as the exchange landing on her.
+      // Pure presentation; no cognition or backend contract is involved.
+      this.composure = 1;
       this.audio = 0; this.audioSm = 0;
       this.t = 0;
       this.blink = 0; this.nextBlink = 1.5 + Math.random() * 3;
@@ -121,6 +157,9 @@
       const rm = this.reducedMotion, s = this.s, t = this.target;
 
       s.intensity = approach(s.intensity, t.intensity, rm ? 0.12 : 0.5, dt);
+      // damp expression while she is working, restore it when she settles
+      const composureTarget = (t.phase === "thinking" || t.phase === "speaking") ? 0.45 : 1;
+      this.composure = approach(this.composure, composureTarget, rm ? 0.2 : 0.9, dt);
       for (const k of Object.keys(s.dyn))
         s.dyn[k] = approach(s.dyn[k], t.dyn[k], (k === "energy" || k === "tension") ? 0.6 : 1.15, dt);
       const wantBase = baseFor(t.expression), blendTau = rm ? 0.15 : 0.55;
@@ -208,7 +247,11 @@
       const microNod = rm ? 0 : noise3(this.t, 0.63, [0.5, 2.9, 5.3]) * 0.022 * motionScale;
 
       const b = this.exprBase;
-      const inten = 0.35 + 0.65 * s.intensity;
+      // effective intensity — what she is actually showing right now, after the
+      // composure damping above. Drives every facial channel AND the expression
+      // a video/rig renderer selects, so both stay in step.
+      const effIntensity = clamp(s.intensity * this.composure);
+      const inten = 0.35 + 0.65 * effIntensity;
       const warmth = dyn.warmth, tension = dyn.tension, conf = dyn.confidence;
 
       const mouthOpen = s.phase === "speaking"
@@ -265,6 +308,22 @@
                          - warmth * 0.15 - (s.phase === "speaking" ? 0.20 : 0)),
         warmthGlow: warmth,
         energy, tension, phase: s.phase, reducedMotion: rm,
+        // ── which emotion, by name (A5) ── every channel above is a NUMBER, so
+        // a renderer that selects whole assets per emotion (video loops, a
+        // sprite set, a Live2D expression) has nothing to key off. These two
+        // are an additive extension of the AvatarController -> pose contract:
+        // nothing that existed before changes, and the backend avatar_state
+        // contract is untouched — `expression` was already in it.
+        // `expressionIntensity` is the COMPOSURE-DAMPED value, so a renderer
+        // that falls back to neutral below a threshold gets compose-then-react
+        // for free.
+        expression: t.expression || "neutral",
+        expressionIntensity: effIntensity,
+        // 1 when she is settled (idle / listening), falling toward 0.45 while
+        // she works. An asset-swapping renderer holds its current face until
+        // this comes back up, so she never changes expression mid-sentence —
+        // the change lands right after the exchange does.
+        composure: this.composure,
       };
       this.pose = pose;
       return pose;
@@ -714,79 +773,308 @@
       this.root = this.el = this.rimEl = this.shadeEl = this.coolEl = null;
     }
     frame(p) {
+      figureMotionFrame(this, p);
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // figureMotionFrame — the whole-figure motion + light choreography, shared
+  // by every renderer that presents Eliana as ONE piece of framed artwork
+  // (the flat portrait and the video portrait). Extracted verbatim from
+  // ImagePortraitRenderer so the two can never drift apart: identical eased
+  // translation/roll/scale, identical per-phase presence, identical rim /
+  // shade / cool overlay behaviour.
+  //
+  // `r` is the renderer, and must expose: `_m` (its eased-state bag), `rm`,
+  // `el` (the transformed figure element) and `rimEl` / `shadeEl` / `coolEl`.
+  // ═══════════════════════════════════════════════════════════════════════
+  function figureMotionFrame(r, p) {
+    if (!r.el) return;
+    const m = r._m, k = r.rm ? 0.28 : 1;
+    const ez = (a, b, t) => a + (b - a) * t;
+    const energy = p.energy == null ? 0.35 : p.energy;
+    const phase = p.phase || "idle";
+
+    // whole-figure translation only (A3 — amplitudes raised from the
+    // perception floor to clearly readable; affect-energy band widened so
+    // calm vs animated reads). The .ap-figure bleed inset (-4%/-7% ≈ 30px)
+    // absorbs this with room to spare; a hard PNG edge is never revealed.
+    const amp = k * lerp(0.50, 1.80, clamp(energy));
+    m.tx     = ez(m.tx,    (p.headTx * 9.0 + (p.gazeX || 0) * 4.0) * amp, 0.055);
+    m.ty     = ez(m.ty,    (p.headTy * 7.0 - (p.breath - 0.5) * 9.0) * amp, 0.06);
+    m.roll   = ez(m.roll,  (p.headRoll || 0) * 1.7 * amp, 0.045);
+    m.breath = ez(m.breath, p.breath == null ? 0.5 : p.breath, 0.07);
+    m.energy = ez(m.energy, clamp(energy), 0.04);
+    m.rim    = ez(m.rim,   p.rim == null ? 0.4 : p.rim, 0.05);
+    m.shade  = ez(m.shade, p.shade == null ? 0.14 : p.shade, 0.05);
+    m.warm   = ez(m.warm,  p.warmthGlow == null ? 0.5 : p.warmthGlow, 0.03);
+    m.cool   = ez(m.cool,  p.coolLight == null ? 0 : p.coolLight, 0.035);
+
+    // per-phase "presence" scale + its own settle time (A2) — snaps to
+    // attention when listening, sinks back slowly into thinking, gentle life
+    // when speaking. Spread widened from ±0.6% to ±1.0% so the four states
+    // read distinctly; still well within the .ap-figure bleed inset.
+    const psRaw      = phase === "listening" ? 1.020
+                     : phase === "thinking"  ? 0.990
+                     : phase === "speaking"  ? 1.008 : 1.000;
+    // reduced motion: keep a faint state-scale for legibility, not the full ±1%
+    const phaseScale = r.rm ? 1 + (psRaw - 1) * 0.4 : psRaw;
+    const scaleTau   = phase === "listening" ? 0.090
+                     : phase === "thinking"  ? 0.022
+                     : phase === "speaking"  ? 0.055 : 0.032;
+    const breatheAmp = r.rm ? 0.0018 : 0.011;   // A3: chest rise now reads
+    const target = phaseScale * (1 + (m.breath - 0.5) * breatheAmp);
+    m.scale = ez(m.scale, target, r.rm ? 0.02 : scaleTau);
+
+    r.el.style.transform =
+      `translate3d(${m.tx.toFixed(2)}px, ${m.ty.toFixed(2)}px, 0)`
+      + ` rotate(${(m.roll * 0.7).toFixed(3)}deg)`
+      + ` scale(${m.scale.toFixed(4)})`;
+
+    // ── cinematic light choreography (A4) ── the key light + shadow are
+    // no longer near-static: the warm key breathes with her, opens on
+    // LISTENING, tracks voice energy on SPEAKING, and cools + recedes into a
+    // soft introspective wash on THINKING. Overlays only — never the pixels.
+    const par = r.rm ? 0 : 1;
+    const bSwell = r.rm ? 0 : (m.breath - 0.5);   // -0.5..0.5, 0 under rm
+    // restrained counter-parallax (A3) + a breath-linked swell of the light
+    // pool (A4): the key expands a hair as she inhales.
+    r.rimEl.style.transform =
+      `translate3d(${(-m.tx * 0.22 * par).toFixed(2)}px, ${(-m.ty * 0.16 * par).toFixed(2)}px, 0)`
+      + ` scale(${(1 + bSwell * 0.03).toFixed(4)})`;
+    r.shadeEl.style.transform =
+      `translate3d(${(m.tx * 0.12 * par).toFixed(2)}px, ${(m.ty * 0.09 * par).toFixed(2)}px, 0)`;
+    r.coolEl.style.transform =
+      `translate3d(${(-m.tx * 0.10 * par).toFixed(2)}px, ${(m.ty * 0.06 * par).toFixed(2)}px, 0)`;
+
+    // warm key opacity — base + intent + a live breath shimmer + speaking energy.
+    const rimO = 0.04 + m.rim * 0.13 + bSwell * 0.018
+                 + (phase === "speaking" ? (p.audioLevel || 0) * 0.06 : 0);
+    r.rimEl.style.opacity = clamp(rimO, 0, 0.24).toFixed(3);
+    // warm/cool cast on the key: warmer + a touch more saturated when she is
+    // warm / speaking; paler and cooler (hue toward silver) on THINKING.
+    r.rimEl.style.filter =
+      `saturate(${(1 + (m.warm - 0.5) * 0.5 - m.cool * 0.35).toFixed(3)}) `
+      + `hue-rotate(${(-m.cool * 10).toFixed(1)}deg) `
+      + `brightness(${(1 + (m.warm - 0.5) * 0.12 - m.cool * 0.10).toFixed(3)})`;
+
+    // shadow-side depth — deepens with guardedness/tension + THINKING.
+    r.shadeEl.style.opacity = clamp(0.09 + m.shade * 0.26, 0, 0.44).toFixed(3);
+    // cool introspective wash — essentially only present on THINKING / low energy.
+    r.coolEl.style.opacity = clamp(m.cool * 0.17, 0, 0.17).toFixed(3);
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // VideoPortraitRenderer — the expressive renderer (?renderer=video, or set
+  // manifest.kind to "video-portrait" once the loops exist).
+  //
+  // A short seamless video loop per emotional state, cross-faded as her affect
+  // moves. Why this and not a rig: what reads as "not alive" on a still portrait
+  // is the absence of blinking and micro-motion, and no 2D rig on a photoreal
+  // baked image produces those convincingly — deforming a photoreal face with
+  // layer transforms is the steepest part of the uncanny valley. A generated
+  // loop has real blinks, saccades and settling motion because the frames were
+  // generated together, and nothing is being bent.
+  //
+  // It reuses figureMotionFrame(), so the breath-linked scale, per-phase
+  // presence and rim/shade/cool light choreography are IDENTICAL to the flat
+  // portrait — the loop supplies the face, the shared code supplies the body
+  // language and the lighting. Same pose contract, same CSS, same overlays.
+  //
+  // Degrades honestly: if a state has no loop it falls back to neutral, and if
+  // the neutral loop itself will not load, init() throws so AvatarViewport's
+  // chain drops to ImagePortraitRenderer — exactly what ships today.
+  // ═══════════════════════════════════════════════════════════════════════
+  class VideoPortraitRenderer {
+    constructor(manifest) {
+      this.name = "portrait·video";
+      this.kind = "video-portrait";
+      this.manifest = Object.assign({}, MANIFEST_DEFAULT, manifest || {});
+      this.cfg = this.manifest.video_portrait || {};
+      this.placeholder = false;
+      this.rigged = false;
+      this.assetTag = "video portrait";
+      this.rm = false;
+      this.mount = null; this.root = null; this.el = null;
+      this.rimEl = null; this.shadeEl = null; this.coolEl = null;
+      this.stillEl = null;          // narrative-mode override (see setPortrait)
+      this.layers = [];             // the two <video>s we cross-fade between
+      this.front = 0;               // index of the one currently visible
+      this.state = null;            // emotional state on screen
+      this.pendingState = null;     // one currently loading
+      // same eased-state bag figureMotionFrame expects from the flat renderer
+      this._m = { tx: 0, ty: 0, roll: 0, scale: 1, breath: 0.5,
+                  rim: 0.4, shade: 0.14, energy: 0.35, warm: 0.5, cool: 0 };
+    }
+
+    // A state's loop URL, or null when that state has no asset authored yet.
+    _src(state) {
+      const file = (this.cfg.states || {})[state];
+      if (!file) return null;
+      return String(file).startsWith("/") ? file : (this.cfg.base || "") + file;
+    }
+
+    _mkVideo() {
+      const v = document.createElement("video");
+      v.className = "ap-video";
+      v.muted = true;            // required, or the browser blocks autoplay
+      v.defaultMuted = true;
+      v.loop = true;
+      v.playsInline = true;
+      v.preload = "auto";
+      v.setAttribute("muted", "");
+      v.setAttribute("playsinline", "");
+      return v;
+    }
+
+    // Resolve once the element has enough of the file to show a frame. Rejects
+    // on a real error or if it simply never arrives — a black rectangle where
+    // her portrait should be is worse than falling back to the still image.
+    _load(video, src, timeoutMs) {
+      return new Promise((resolve, reject) => {
+        let done = false;
+        const finish = (ok, why) => {
+          if (done) return;
+          done = true;
+          video.removeEventListener("loadeddata", onData);
+          video.removeEventListener("error", onErr);
+          ok ? resolve() : reject(new Error(why));
+        };
+        const onData = () => finish(true);
+        const onErr = () => finish(false, "decode/network error on " + src);
+        video.addEventListener("loadeddata", onData);
+        video.addEventListener("error", onErr);
+        setTimeout(() => finish(false, "timed out loading " + src), timeoutMs || 6000);
+        video.src = src;
+        video.load();
+      });
+    }
+
+    async init(mountEl) {
+      this.mount = mountEl;
+      const first = this._src("neutral");
+      if (!first) {
+        throw new Error("VideoPortraitRenderer needs manifest.video_portrait.states.neutral "
+                        + "(none declared — see ui/avatar/manifest.json)");
+      }
+      const probe = this._mkVideo();
+      if (probe.canPlayType && !probe.canPlayType("video/webm") && !probe.canPlayType("video/mp4")) {
+        throw new Error("this browser plays neither webm nor mp4");
+      }
+      // Probing BEFORE building any DOM means a failure leaves the mount clean
+      // for whichever renderer the viewport falls back to.
+      await this._load(probe, first);
+
+      const root = document.createElement("div");
+      root.className = "avatar-portrait";
+      root.dataset.asset = first;
+
+      // The transformed element is a WRAPPER, not the video itself, so the two
+      // loops cross-fade inside a single moving frame — figureMotionFrame only
+      // ever touches this one node.
+      const fig = document.createElement("div");
+      fig.className = "ap-figure ap-figure-video";
+
+      const a = probe;                 // already loaded — reuse it, don't refetch
+      const b = this._mkVideo();
+      a.style.opacity = "1";
+      fig.append(a, b);
+      this.layers = [a, b];
+      this.front = 0;
+      this.state = "neutral";
+
+      const rim = document.createElement("div"); rim.className = "ap-rim";
+      const shade = document.createElement("div"); shade.className = "ap-shade";
+      const cool = document.createElement("div"); cool.className = "ap-cool";
+
+      root.append(fig, shade, cool, rim);
+      mountEl.appendChild(root);
+      this.root = root; this.el = fig;
+      this.rimEl = rim; this.shadeEl = shade; this.coolEl = cool;
+
+      if (!this.rm) a.play().catch(() => {});   // autoplay can still be refused
+    }
+
+    // Bring `state` up on the back layer, then swap. Kept on the back layer
+    // until it can actually paint, so a switch never flashes black.
+    _switchTo(state) {
+      if (state === this.state || state === this.pendingState) return;
+      const src = this._src(state);
+      if (!src) {                                  // not authored yet
+        if (this.state !== "neutral") this._switchTo("neutral");
+        return;
+      }
+      this.pendingState = state;
+      const back = this.layers[1 - this.front];
+      this._load(back, src).then(() => {
+        if (this.pendingState !== state || !this.el) return;   // superseded
+        if (!this.rm) back.play().catch(() => {});
+        back.style.opacity = "1";
+        this.layers[this.front].style.opacity = "0";
+        this.front = 1 - this.front;
+        this.state = state;
+        this.pendingState = null;
+        if (this.root) this.root.dataset.asset = src;
+        if (this.rm) this._pauseAll();
+      }).catch(() => {
+        // leave whatever is on screen; try nothing clever
+        if (this.pendingState === state) this.pendingState = null;
+      });
+    }
+
+    _pauseAll() { for (const v of this.layers) { try { v.pause(); } catch (_) {} } }
+
+    setReducedMotion(b) {
+      this.rm = !!b;
+      if (!this.layers.length) return;
+      // A paused video holds its current frame, which IS the poster — so
+      // reduced motion genuinely stops her rather than merely slowing her.
+      if (this.rm) this._pauseAll();
+      else if (!this.stillEl) this.layers[this.front].play().catch(() => {});
+    }
+
+    // Narrative-mode portrait override (the Eden variant). A still image cannot
+    // be a loop, so it is laid over the video and the loops are paused; passing
+    // null lifts it and playback resumes.
+    setPortrait(url) {
       if (!this.el) return;
-      const m = this._m, k = this.rm ? 0.28 : 1;
-      const ez = (a, b, t) => a + (b - a) * t;
-      const energy = p.energy == null ? 0.35 : p.energy;
-      const phase = p.phase || "idle";
+      if (url) {
+        if (!this.stillEl) {
+          this.stillEl = document.createElement("div");
+          this.stillEl.className = "ap-still";
+          this.el.appendChild(this.stillEl);
+        }
+        this.stillEl.style.backgroundImage = `url("${url}")`;
+        this.stillEl.style.opacity = "1";
+        this._pauseAll();
+        if (this.root) this.root.dataset.asset = url;
+      } else if (this.stillEl) {
+        this.stillEl.remove();
+        this.stillEl = null;
+        if (!this.rm) this.layers[this.front].play().catch(() => {});
+      }
+    }
 
-      // whole-figure translation only (A3 — amplitudes raised from the
-      // perception floor to clearly readable; affect-energy band widened so
-      // calm vs animated reads). The .ap-figure bleed inset (-4%/-7% ≈ 30px)
-      // absorbs this with room to spare; a hard PNG edge is never revealed.
-      const amp = k * lerp(0.50, 1.80, clamp(energy));
-      m.tx     = ez(m.tx,    (p.headTx * 9.0 + (p.gazeX || 0) * 4.0) * amp, 0.055);
-      m.ty     = ez(m.ty,    (p.headTy * 7.0 - (p.breath - 0.5) * 9.0) * amp, 0.06);
-      m.roll   = ez(m.roll,  (p.headRoll || 0) * 1.7 * amp, 0.045);
-      m.breath = ez(m.breath, p.breath == null ? 0.5 : p.breath, 0.07);
-      m.energy = ez(m.energy, clamp(energy), 0.04);
-      m.rim    = ez(m.rim,   p.rim == null ? 0.4 : p.rim, 0.05);
-      m.shade  = ez(m.shade, p.shade == null ? 0.14 : p.shade, 0.05);
-      m.warm   = ez(m.warm,  p.warmthGlow == null ? 0.5 : p.warmthGlow, 0.03);
-      m.cool   = ez(m.cool,  p.coolLight == null ? 0 : p.coolLight, 0.035);
+    destroy() {
+      this._pauseAll();
+      for (const v of this.layers) { try { v.removeAttribute("src"); v.load(); } catch (_) {} }
+      this.layers = [];
+      if (this.root && this.root.parentNode) this.root.parentNode.removeChild(this.root);
+      this.root = this.el = this.rimEl = this.shadeEl = this.coolEl = this.stillEl = null;
+    }
 
-      // per-phase "presence" scale + its own settle time (A2) — snaps to
-      // attention when listening, sinks back slowly into thinking, gentle life
-      // when speaking. Spread widened from ±0.6% to ±1.0% so the four states
-      // read distinctly; still well within the .ap-figure bleed inset.
-      const psRaw      = phase === "listening" ? 1.020
-                       : phase === "thinking"  ? 0.990
-                       : phase === "speaking"  ? 1.008 : 1.000;
-      // reduced motion: keep a faint state-scale for legibility, not the full ±1%
-      const phaseScale = this.rm ? 1 + (psRaw - 1) * 0.4 : psRaw;
-      const scaleTau   = phase === "listening" ? 0.090
-                       : phase === "thinking"  ? 0.022
-                       : phase === "speaking"  ? 0.055 : 0.032;
-      const breatheAmp = this.rm ? 0.0018 : 0.011;   // A3: chest rise now reads
-      const target = phaseScale * (1 + (m.breath - 0.5) * breatheAmp);
-      m.scale = ez(m.scale, target, this.rm ? 0.02 : scaleTau);
-
-      this.el.style.transform =
-        `translate3d(${m.tx.toFixed(2)}px, ${m.ty.toFixed(2)}px, 0)`
-        + ` rotate(${(m.roll * 0.7).toFixed(3)}deg)`
-        + ` scale(${m.scale.toFixed(4)})`;
-
-      // ── cinematic light choreography (A4) ── the key light + shadow are
-      // no longer near-static: the warm key breathes with her, opens on
-      // LISTENING, tracks voice energy on SPEAKING, and cools + recedes into a
-      // soft introspective wash on THINKING. Overlays only — never the pixels.
-      const par = this.rm ? 0 : 1;
-      const bSwell = this.rm ? 0 : (m.breath - 0.5);   // -0.5..0.5, 0 under rm
-      // restrained counter-parallax (A3) + a breath-linked swell of the light
-      // pool (A4): the key expands a hair as she inhales.
-      this.rimEl.style.transform =
-        `translate3d(${(-m.tx * 0.22 * par).toFixed(2)}px, ${(-m.ty * 0.16 * par).toFixed(2)}px, 0)`
-        + ` scale(${(1 + bSwell * 0.03).toFixed(4)})`;
-      this.shadeEl.style.transform =
-        `translate3d(${(m.tx * 0.12 * par).toFixed(2)}px, ${(m.ty * 0.09 * par).toFixed(2)}px, 0)`;
-      this.coolEl.style.transform =
-        `translate3d(${(-m.tx * 0.10 * par).toFixed(2)}px, ${(m.ty * 0.06 * par).toFixed(2)}px, 0)`;
-
-      // warm key opacity — base + intent + a live breath shimmer + speaking energy.
-      const rimO = 0.04 + m.rim * 0.13 + bSwell * 0.018
-                   + (phase === "speaking" ? (p.audioLevel || 0) * 0.06 : 0);
-      this.rimEl.style.opacity = clamp(rimO, 0, 0.24).toFixed(3);
-      // warm/cool cast on the key: warmer + a touch more saturated when she is
-      // warm / speaking; paler and cooler (hue toward silver) on THINKING.
-      this.rimEl.style.filter =
-        `saturate(${(1 + (m.warm - 0.5) * 0.5 - m.cool * 0.35).toFixed(3)}) `
-        + `hue-rotate(${(-m.cool * 10).toFixed(1)}deg) `
-        + `brightness(${(1 + (m.warm - 0.5) * 0.12 - m.cool * 0.10).toFixed(3)})`;
-
-      // shadow-side depth — deepens with guardedness/tension + THINKING.
-      this.shadeEl.style.opacity = clamp(0.09 + m.shade * 0.26, 0, 0.44).toFixed(3);
-      // cool introspective wash — essentially only present on THINKING / low energy.
-      this.coolEl.style.opacity = clamp(m.cool * 0.17, 0, 0.17).toFixed(3);
+    frame(p) {
+      if (!this.el) return;
+      // Only change face while she is SETTLED. Her committed affect arrives
+      // after a reply finishes, so mid-turn the emotion on hand is the previous
+      // one — swapping loops on it would have her change expression in the
+      // middle of her own sentence. Holding until composure recovers means the
+      // new face appears just as the exchange lands on her, which is both the
+      // honest moment and the natural-looking one.
+      if ((p.composure == null ? 1 : p.composure) > 0.8) {
+        this._switchTo(stateFor(p.expression, p.expressionIntensity));
+      }
+      figureMotionFrame(this, p);
     }
   }
 
@@ -895,16 +1183,22 @@
       if (kind === "canvas") return new CanvasNoirRenderer();
       if (kind === "svg" || kind === "layered" || kind === "svg-layered")
         return new LayeredSvgRenderer(manifest);
+      if (kind === "video" || kind === "video-portrait")
+        return new VideoPortraitRenderer(manifest);
       return new ImagePortraitRenderer(manifest);
     }
     async _boot(kind, manifest) {
-      // primary → procedural SVG rig stand-in → canvas debug. Each fallback is
-      // self-contained so a bad asset path can never leave the stage empty.
+      // primary → the real flat portrait → procedural SVG rig stand-in → canvas
+      // debug. Each fallback is self-contained so a bad asset path can never
+      // leave the stage empty. The flat-portrait step matters: when the video
+      // loops are missing or unplayable we want the artwork that ships today,
+      // not a procedural drawing of her.
       const chain = [
         [kind, manifest],
+        ["image-portrait", manifest],
         ["svg", { asset: "generated:eliana-noir-v1", placeholder: true, kind: "svg" }],
         ["canvas", null],
-      ];
+      ].filter((step, i, all) => i === 0 || step[0] !== all[0][0]);
       let r = null, used = 0;
       for (let i = 0; i < chain.length; i++) {
         try {
@@ -967,7 +1261,8 @@
 
   global.ElianaAvatar = {
     AvatarViewport, AvatarController,
-    ImagePortraitRenderer, LayeredSvgRenderer, CanvasNoirRenderer,
-    buildElianaPlaceholderSVG, EXPR, MANIFEST_DEFAULT,
+    ImagePortraitRenderer, VideoPortraitRenderer, LayeredSvgRenderer, CanvasNoirRenderer,
+    buildElianaPlaceholderSVG, figureMotionFrame,
+    EXPR, EMOTION_STATE, stateFor, MANIFEST_DEFAULT,
   };
 })(window);
