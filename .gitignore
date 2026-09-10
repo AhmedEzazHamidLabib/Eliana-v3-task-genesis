@@ -14,3 +14,4 @@ eliana_lab/
 design_reference/
 affect_state.json
 affect_history.jsonl
+.test-logs/
