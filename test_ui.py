@@ -26,13 +26,17 @@ import eliana_memory as _M
 _TMP = pathlib.Path(tempfile.mkdtemp(prefix="eliana-ui-"))
 for _a in ("MEMORIES_PATH", "USER_MODEL_PATH", "RELATIONSHIP_PATH", "SELF_MODEL_PATH",
            "PENDING_THREADS_PATH", "NARRATIVE_PATH", "LAST_EVAL_PATH", "THINKING_STATE_PATH",
-           "AFFECT_STATE_PATH", "AFFECT_HISTORY_PATH"):
+           "AFFECT_STATE_PATH", "AFFECT_HISTORY_PATH", "RELATIONSHIP_DIMS_PATH",
+           "RELATIONSHIP_DIMS_HISTORY_PATH", "RELATIONSHIP_EVIDENCE_PENDING_PATH",
+           "RELATIONSHIP_EVIDENCE_PROCESSED_PATH", "CADENCE_PATH", "COMPACT_STATE_PATH"):
     setattr(_M, _a, _TMP / getattr(_M, _a).name)
 _M.MEMORY_DIR = _TMP
 import eliana_history as _H
 _H._HISTORY_PATH = _TMP / "canonical_history.jsonl"
 import eliana_affect as _AF
 _AF.reset_cache()
+import eliana_relationship as _REL
+_REL.reset_cache()
 
 import httpx
 import websockets
@@ -136,7 +140,8 @@ async def main():
         sc, ui = await get_json(client, "/api/state")
         check("GET /api/state -> 200", sc == 200)
         for key in ("session", "interaction", "cognition", "affect", "user_detection",
-                    "relationship", "context", "evaluation", "conversation", "avatar_state", "runtime"):
+                    "relationship", "relationship_ledger", "context", "evaluation",
+                    "conversation", "avatar_state", "runtime"):
             check(f"  ElianaUIState has '{key}'", key in ui)
         check("  USER detection labelled 'Eliana's estimate'",
               ui["user_detection"]["label"] == "Eliana's estimate")
@@ -149,9 +154,17 @@ async def main():
         check("  traditional-emotion projection exposed (primary/secondary/all shape)",
               set(ui["affect"]["eliana"]["emotions"]) >= {"primary", "secondary", "all"}
               and set(ui["user_detection"]["emotions"]) >= {"primary", "secondary", "all"})
-        check("  relationship exposes warmth/closeness/trust/regard/conflict",
+        check("  relationship (momentary affect) exposes warmth/closeness/trust/regard/conflict",
               set(ui["relationship"]["dimensions"]) ==
               {"social_warmth", "social_closeness", "trust_safety", "respect_regard", "conflict"})
+        check("  relationship_ledger (earned score) exposes the 10 story dimensions + headline",
+              set(ui["relationship_ledger"]["dimensions"]) == {
+                  "trust", "respect", "curiosity", "attraction", "intellectual_affinity",
+                  "emotional_affinity", "consistency", "vulnerability", "conflict_recovery",
+                  "shared_future_desire"}
+              and "headline" in ui["relationship_ledger"])
+        check("  ledger dimensions all start at baseline ~0.12 (nothing earned yet)",
+              all(abs(v - 0.12) < 0.001 for v in ui["relationship_ledger"]["dimensions"].values()))
 
         # ═══ 2. no secrets in UI state ═══
         blob = json.dumps(ui).lower()

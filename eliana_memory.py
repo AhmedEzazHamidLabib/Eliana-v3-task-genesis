@@ -48,6 +48,15 @@ PENDING_THREADS_PATH = MEMORY_DIR / "pending_threads.jsonl"  # open loops
 # schema are in eliana_affect.py; this module only persists what it is handed.
 AFFECT_STATE_PATH = MEMORY_DIR / "affect_state.json"       # USER + ELIANA 17D + emotions + sensitivities
 AFFECT_HISTORY_PATH = MEMORY_DIR / "affect_history.jsonl"  # per-committed-turn snapshots (for the V-model)
+# relationship-dimension LEDGER (2026-09-10) — the slow, non-decaying record of
+# what the relationship has EARNED over time. Distinct from the affect "social"
+# group (momentary feeling). Logic + schema live in eliana_relationship.py;
+# this module only persists what it is handed. See STORY_ARCHITECTURE_REWORK.
+RELATIONSHIP_DIMS_PATH = MEMORY_DIR / "relationship_dims.json"          # 10 dims + headline
+RELATIONSHIP_DIMS_HISTORY_PATH = MEMORY_DIR / "relationship_dims_history.jsonl"  # one row per applied change
+RELATIONSHIP_EVIDENCE_PENDING_PATH = MEMORY_DIR / "relationship_evidence_pending.jsonl"   # positive evidence, logged not yet judged
+RELATIONSHIP_EVIDENCE_PROCESSED_PATH = MEMORY_DIR / "relationship_evidence_processed.jsonl"  # after a digest window judged it
+CADENCE_PATH = MEMORY_DIR / "cadence.json"                 # restart-safe turn counters (digest every N, etc.)
 
 EMBEDDING_MODEL = _prompts.EMBEDDING_MODEL   # source of truth: eliana_prompts.py
 
@@ -837,6 +846,128 @@ def save_compact_state(state: dict) -> None:
             print(f"[memory warning: could not save compact state: {e}]")
 
 
+# ─────────────────────────────────────────────────────────────────────────
+# Relationship-dimension LEDGER + pending positive-evidence log + cadence
+# counters. Persistence only — all logic is in eliana_relationship.py /
+# eliana_digest.py. Same failure philosophy as every other store: warn, never
+# raise, never block a turn.
+# ─────────────────────────────────────────────────────────────────────────
+def load_relationship_dims() -> Optional[dict]:
+    _ensure_dir()
+    if RELATIONSHIP_DIMS_PATH.exists():
+        try:
+            return json.loads(RELATIONSHIP_DIMS_PATH.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return None
+    return None
+
+
+# UI display / counting — the ledger JSON is tiny and has no embeddings, so
+# this is just an alias for symmetry with the other *_light accessors.
+load_relationship_dims_light = load_relationship_dims
+
+
+def save_relationship_dims(state: dict) -> None:
+    _ensure_dir()
+    with _WRITE_LOCK:
+        tmp = _unique_tmp(RELATIONSHIP_DIMS_PATH)
+        try:
+            tmp.write_text(json.dumps(state or {}, indent=2, ensure_ascii=False), encoding="utf-8")
+            _atomic_replace(tmp, RELATIONSHIP_DIMS_PATH)
+        except OSError as e:
+            print(f"[memory warning: could not save relationship ledger: {e}]")
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+
+
+def append_relationship_dims_history(row: dict) -> None:
+    _ensure_dir()
+    with _WRITE_LOCK:
+        try:
+            with open(RELATIONSHIP_DIMS_HISTORY_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+        except OSError as e:
+            print(f"[memory warning: could not append relationship-ledger history: {e}]")
+
+
+def load_relationship_dims_history(limit: int = 0) -> list[dict]:
+    rows = _read_jsonl(RELATIONSHIP_DIMS_HISTORY_PATH)
+    return rows[-limit:] if (limit and limit > 0) else rows
+
+
+def append_pending_relationship_evidence(entry: dict) -> None:
+    """One positive-relationship-evidence row logged by the per-turn evaluator
+    (responsibility 9). Judged later, in aggregate, by the digest window —
+    NEVER credited to the score at log time."""
+    _ensure_dir()
+    with _WRITE_LOCK:
+        try:
+            with open(RELATIONSHIP_EVIDENCE_PENDING_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps({**(entry or {}), "logged_at": _now_iso()}) + "\n")
+        except OSError as e:
+            print(f"[memory warning: could not append pending relationship evidence: {e}]")
+
+
+def load_pending_relationship_evidence() -> list[dict]:
+    return _read_jsonl(RELATIONSHIP_EVIDENCE_PENDING_PATH)
+
+
+def archive_pending_relationship_evidence(window_note: str = "") -> int:
+    """Move every currently-pending evidence row into the processed log
+    (stamped with the window that consumed it) and clear the pending file.
+    Called by the digest after it has judged the window. Returns the count
+    archived. Never raises."""
+    _ensure_dir()
+    with _WRITE_LOCK:
+        try:
+            rows = _read_jsonl(RELATIONSHIP_EVIDENCE_PENDING_PATH)
+        except Exception:
+            rows = []
+        if not rows:
+            return 0
+        try:
+            stamp = _now_iso()
+            with open(RELATIONSHIP_EVIDENCE_PROCESSED_PATH, "a", encoding="utf-8") as f:
+                for r in rows:
+                    f.write(json.dumps({**r, "processed_at": stamp,
+                                        "window_note": (window_note or "")[:240]}) + "\n")
+            RELATIONSHIP_EVIDENCE_PENDING_PATH.unlink()
+        except OSError as e:
+            print(f"[memory warning: could not archive pending relationship evidence: {e}]")
+            return 0
+        return len(rows)
+
+
+def load_cadence() -> dict:
+    _ensure_dir()
+    if CADENCE_PATH.exists():
+        try:
+            data = json.loads(CADENCE_PATH.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (json.JSONDecodeError, OSError):
+            return {}
+    return {}
+
+
+def save_cadence(state: dict) -> None:
+    _ensure_dir()
+    with _WRITE_LOCK:
+        tmp = _unique_tmp(CADENCE_PATH)
+        try:
+            tmp.write_text(json.dumps(state or {}, indent=2), encoding="utf-8")
+            _atomic_replace(tmp, CADENCE_PATH)
+        except OSError as e:
+            print(f"[memory warning: could not save cadence counters: {e}]")
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+
+
 def remove_memories_by_tag(tag: str) -> int:
     """Drop every atomic memory carrying `tag`. Returns the count removed.
     Used by the Eden dev-wipe tool to undo the prologue commit; not a routine
@@ -1131,6 +1262,8 @@ def latest_session_capsule() -> Optional[dict]:
 _MEMORY_SCOPE_PATHS = (
     MEMORIES_PATH, USER_MODEL_PATH, NARRATIVE_PATH, RELATIONSHIP_PATH,
     SELF_MODEL_PATH, PENDING_THREADS_PATH, AFFECT_STATE_PATH, AFFECT_HISTORY_PATH,
+    RELATIONSHIP_DIMS_PATH, RELATIONSHIP_DIMS_HISTORY_PATH,
+    RELATIONSHIP_EVIDENCE_PENDING_PATH, RELATIONSHIP_EVIDENCE_PROCESSED_PATH,
 )
 # Everything durable + conversational — what "Clear All Stored Eliana Data"
 # removes. Adds the canonical history, session capsules, and the small
@@ -1139,6 +1272,7 @@ _ALL_SCOPE_PATHS = _MEMORY_SCOPE_PATHS + (
     CANONICAL_HISTORY_PATH, SESSION_CAPSULES_PATH, THINKING_STATE_PATH, LAST_EVAL_PATH,
     MEMORY_DIR / "eden_mode.json",   # Eden-mode session flag (executor sidecar)
     COMPACT_STATE_PATH,              # compact rolling context sidecar (master refactor)
+    CADENCE_PATH,                    # digest / rotation turn counters
 )
 
 _WIPE_SCOPES = {"memories": _MEMORY_SCOPE_PATHS, "all": _ALL_SCOPE_PATHS}
@@ -1234,6 +1368,8 @@ def store_counts() -> dict:
                    (RELATIONSHIP_PATH, "relationship"), (SELF_MODEL_PATH, "self_model"),
                    (PENDING_THREADS_PATH, "pending_threads"),
                    (AFFECT_HISTORY_PATH, "affect_history"),
+                   (RELATIONSHIP_DIMS_HISTORY_PATH, "relationship_dims_history"),
+                   (RELATIONSHIP_EVIDENCE_PENDING_PATH, "relationship_evidence_pending"),
                    (SESSION_CAPSULES_PATH, "session_capsules"),
                    (CANONICAL_HISTORY_PATH, "canonical_history")):
         try:

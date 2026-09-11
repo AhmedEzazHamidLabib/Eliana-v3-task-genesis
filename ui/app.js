@@ -40,6 +40,14 @@
   const SENS_LABEL = { phi: "Coherence", empathy: "Empathy", social_signal: "Social signal",
     humor: "Humor", agi: "AGI", response_quality: "Response quality" };
   const REL_DIMS = ["social_warmth", "trust_safety", "social_closeness", "respect_regard", "conflict"];
+  // the 10-dimension EARNED-score ledger (story architecture §5) — separate
+  // from the momentary affect dims above; this one does not decay.
+  const LEDGER_LABEL = {
+    trust: "trust", respect: "respect", curiosity: "curiosity", attraction: "attraction",
+    intellectual_affinity: "intellectual", emotional_affinity: "emotional",
+    consistency: "consistency", vulnerability: "their openness",
+    conflict_recovery: "conflict repair", shared_future_desire: "shared future",
+  };
   const EMO_ICON = {
     joy: "☺", amusement: "☺", affection: "♥", tenderness: "♥", curiosity: "?", pride: "★",
     surprise: "!", sadness: "☹", anger: "✖", irritation: "▲", disgust: "✖", fear: "△",
@@ -428,6 +436,8 @@
         <span class="mb-track"><span class="mb-fill" style="width:${(rd[k] ?? .5) * 100}%"></span></span>
         <span class="mb-v">${fmt(rd[k])}</span></div>`).join("");
 
+    renderRelationshipLedger(s.relationship_ledger);
+
     const entries = (s.relationship.entries || []).slice(-4);
     const rp = $("#panel-rel-entries");
     if (entries.length) { rp.hidden = false;
@@ -443,6 +453,28 @@
     } else vp.hidden = true;
 
     renderEvaluator(s.evaluation, s.session);
+  }
+
+  function renderRelationshipLedger(L) {
+    const panel = $("#panel-rel-ledger");
+    if (!panel) return;
+    if (!L || !L.dimensions || !Object.keys(L.dimensions).length) { panel.hidden = true; return; }
+    panel.hidden = false;
+    const base = L.baseline ?? 0.12;
+    $("#rel-headline").textContent = (L.headline == null) ? "—" : fmt(L.headline);
+    if (L.label) $("#rel-ledger-caption").textContent = L.label;
+    const d = L.dimensions;
+    const groups = (L.groups && L.groups.length) ? L.groups : [{ name: "", keys: Object.keys(d) }];
+    $("#rel-ledger-groups").innerHTML = groups.map(g => {
+      const rows = g.keys.map(k => {
+        const v = d[k] ?? base;
+        const moved = Math.abs(v - base) >= 0.02;
+        return `<div class="mb-row${moved ? " moved" : ""}"><span class="mb-k">${LEDGER_LABEL[k] || k}</span>
+          <span class="mb-track"><span class="mb-fill" style="width:${v * 100}%"></span></span>
+          <span class="mb-v">${fmt(v)}</span></div>`;
+      }).join("");
+      return (g.name ? `<div class="rel-group-h">${esc(g.name)}</div>` : "") + rows;
+    }).join("");
   }
 
   function renderEvaluator(e, session) {

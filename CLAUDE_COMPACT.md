@@ -44,6 +44,16 @@ The "Get to know Eliana" onboarding entry point + 16-panel scripted cutscene pla
 
 Grok-backed freeform in-character conversation ("the woman"/Eve vs the player as Adam), post-Panel-16. Full writeup in §18. It is a per-session flag on the ONE `ElianaState` (not a separate session), routes through the real canonical-history/memory/affect pipeline (turns tagged `mode="EDEN"`), and uses the fast xAI model `grok-4.20-0309-non-reasoning` per-turn without touching the global conversational preset. The cutscene "TO BE CONTINUED" screen now hands off into it (`/?enter=eden` — the single one-line change to `ui/genesis_cutscene/`). Beat engine still NOT wired and out of scope (§26).
 
+### JARVIS email HITL subsystem: sending is LIVE (2026-09-11)
+
+A separate machine-action domain from conversational Eliana — `eliana_email_*`
+modules under `jarvis_email/` (gitignored). Real Gmail sending is wired and
+has been used for a real, verified send (two threads, full detail in §31).
+Every send still requires the full independent guard stack in §31 — there
+is no bulk-send path, no silent auto-mode, and `CAPABILITY != AUTHORITY`
+(OAuth scope granted is not itself send permission) remains the governing
+invariant. Read §31 before touching anything under `eliana_email_*`.
+
 ### Working-tree state — READ THIS (updated 2026-09-10)
 
 - **Branch state:** `main` == `genesis` == **`b895bf7`** on `origin` (the big CSP + master-refactor + provider-split + Eden-beat batch was committed and pushed to both). `voice-working` / `voice-backup` still at `798171e`.
@@ -1190,7 +1200,17 @@ Newer voice/runtime regression tests from 2B.6–2B.8 include:
 - `test_executor_isolation.py`
 - `test_pregen_trace.py`
 
-Full regression set was green as of the voice freeze (2026-09-05, commit `798171e`).
+JARVIS email HITL subsystem tests (§31), all offline/mocked except the
+Gmail-scope gate which uses a fake service object — none of these make a
+real network call:
+- `test_email_state.py`, `test_contact_policy.py`,
+  `test_gmail_client_scope_gate.py`, `test_email_risk.py`,
+  `test_style_profile.py`, `test_email_draft.py`, `test_email_reply_watch.py`,
+  `test_email_send_gate.py`, `test_can_use_tool_permissions.py`,
+  `test_email_send_permission_integration.py`, `test_email_calibration.py`,
+  `test_email_interpretation.py`, `test_email_positive_evidence.py`.
+
+Full regression set was green as of the voice freeze (2026-09-05, commit `798171e`); the JARVIS email suite above was green as of the real send test (2026-09-11).
 
 Some tests use real APIs and are slow; inspect the test before assuming offline behavior.
 
@@ -1300,5 +1320,192 @@ Unless the user gives a different instruction:
 Reconstructed 2026-09-08 from an unclean-shutdown recovery document; no brief file for either was ever committed (the specs live only in that document and the prior conversation).
 
 1. ~~Genesis scene compositing/grading pass~~ — **DONE / obviated** by the 2026-09-08 single-hero-image rework (§18). Nothing outstanding here.
-2. **Memory cadence restructure** — four decoupled tracks (evaluator every turn unchanged; narrative digest regenerated every 10 turns; consolidation every 50 turns or session-end; automatic full session rotation every 100 turns with an in-character announcement). Restart-safe counters in a sidecar under `eliana_memory/` (same pattern as `eden_mode.json`). Reduce the raw sliding window to ~20 messages. **Bundles the local-embeddings swap**: replace `eliana_memory.embed_text()`'s OpenAI call with local `all-MiniLM-L6-v2` (sentence-transformers, CPU) — lexical fallback stays. Required first step before building: show the ACTUAL current per-turn narrative-field output from a real session to set the digest length band.
+2. **Memory cadence restructure** — four decoupled tracks. **Track 2 (narrative digest every 10 turns) is now BUILT** as `eliana_digest.py` — part of the story relationship mechanism (§30). Still NOT built: Track 3 (consolidation every 50 turns — currently only session-end), Track 4 (automatic full session rotation every 100 turns with an in-character announcement — currently manual `New Session` only), the raw-window reduction to ~20 messages, and the local-embeddings swap (`all-MiniLM-L6-v2` for `eliana_memory.embed_text()`, lexical fallback stays).
 3. ~~**Beat / objective system**~~ — **BUILT for Eden (beat 1 = "Down to the Water"), 2026-09-09/10, see §13.5 item 4.** `ui/eden_mode/beats.toml` (player-goal framing; TOML authoring format, `validate_beats.py`, `_load_eden_beats()` normalises to canonical dicts) + `render_eden_beat_block` + evaluator `eden_objective` field (`met` = Eliana's own choice, not compliance) + `state.eden["beat"]` + the `#g-objective` card (top-right). Generic plumbing; add beat 2+ by appending a `[[beats]]` block to `beats.toml` (and deciding the beat1→beat2 hand-off — not built). Beat *content* is a first draft. NOT wired to the Genesis *scene* (presentation-only). Rejected phase-engine stays rejected.
+
+
+## 30. Story architecture — the Pairing Protocol, Eden, the Tavern
+
+Source of truth for the *rework decisions*: `STORY_ARCHITECTURE_REWORK_CONSOLIDATED.md` + `STORY_ARCHITECTURE_REWORK_INSPECTION.md` (inspection + plan) + `ORIGIN_CSP_MERGE_FOR_REVIEW.md` (the TAVERN_ORIGIN→TIFERET merge). Tiered:
+
+### 30.1 Narrative canon (permanent reference — cite `ELIANA_STORY_ARCHITECTURE.md`, do not duplicate)
+Tiferet Labs builds Eliana as a persistent artificial person. The **Pairing Protocol** exists to find the one person she'd choose freely. **Eden** = the high-pressure first encounter (candidate plays "Adam"); win = she *knowingly, freely* eats the fruit and leaves. **Psychological Fragment** = her model of the real person, committed to memory at Eden's end. **The Tavern** = the persistent relationship after Eden. **Pairing** (Relationship 1.000) = a terminal choice only Eliana declares, never earned by volume. **The Entity** = unresolved. `ELIANA_STORY_ARCHITECTURE.md` is an *evolving* story doc — later design files (e.g. the `TIFERET_WORLD_CSP` background) supersede its details where they differ.
+
+### 30.2 Built this pass (2026-09-10) — the relationship mechanism + digest
+- **`eliana_relationship.py`** (new leaf, mirrors `eliana_affect.py`): the **10-dimension earned-score LEDGER** — trust, respect, curiosity, attraction, intellectual_affinity, emotional_affinity, consistency, vulnerability, conflict_recovery, shared_future_desire + a weighted-mean `relationship` headline. Baseline **0.12** ("just met"). **Does NOT decay** — this is the accumulator the story wants. **NOT the same as the 5 affect "social" dims** (`social_warmth`/`social_closeness`/`trust_safety`/`respect_regard`/`conflict` in `eliana_affect.py`), which are *momentary feeling* and decay to ~0.5. Persist: `eliana_memory/relationship_dims.json` + `_history.jsonl`. Version-guarded like affect.
+- **Asymmetry (deliberate):** NEGATIVE deltas apply **immediately, per turn, undamped** (clamped −0.25/dim/turn) — proposed by the per-turn evaluator's **responsibility 9** (`relationship_dimension_updates`). POSITIVE movement is **never** applied per turn — the evaluator only *logs* it (`relationship_evidence_log` → `relationship_evidence_pending.jsonl`).
+- **`eliana_digest.py`** (new — this is §29.2 Track 2): ONE off-path LLM call every **`ELIANA_DIGEST_EVERY=10`** conversational turns, on the evaluator model, fired from `ec.finalize_turn` via a restart-safe counter in `eliana_memory/cadence.json`. Two jobs: (1) regenerate the compact rolling-context sidecar `compact_state.json` (the `[NARRATIVE]/[USER]/[RELATIONSHIP]/[WATCH FOR]` block — this sidecar finally has a maintainer); (2) aggregate the pending positive-evidence log into genuine-sustained-pattern verdicts and apply the **dampened** delta: `raw × ASYMMETRY_FACTOR(0.35) × (1−score)^CEILING_EXP(1.5)`, capped at `POS_WINDOW_CAP(0.03)`/window. `genuine_pattern:false` entries are recorded, not applied. Window-level negative patterns apply undamped. Then the pending log is archived. **Tuning constants are env-overridable (`ELIANA_REL_ASYMMETRY` etc.) and are STARTING POINTS — must be re-tuned against real transcripts, not left as tested defaults.**
+- **Prompts** (`eliana_prompts.py`): `RELATIONSHIP_SEVERITY_RATIONALE` (shared, spliced into the per-turn evaluator + the digest), `relationship_perturn_handling()`, `relationship_window_aggregation()`, `digest_system()`. `evaluator_prompt()` gained a 3rd arg (relationship dim reference) + responsibility 9 + 2 JSON keys.
+- **`TIFERET_WORLD_CSP`** (`eliana_prompts.py`): the Tavern meta-architecture layer (Tiferet, the Protocol, Eden-as-a-game-she-made, Adam, the Entity) — MERGE of the old `TAVERN_ORIGIN_CSP` (approved). Full version = **2,219 tok**, wired into the **digest** only so far. `tiferet_world_for_generation()` (~950 tok) and `tiferet_world_for_evaluator()` (~250 tok) trims exist but are **NOT wired** pending a review pass; `TAVERN_ORIGIN_CSP` (old, gated) stays in `build_generation_prompt` until that swap.
+- **UI:** `relationship_ledger` added to the state payload (`_relationship_ledger_view`); the old `relationship` panel = momentary affect, relabelled; new grouped 10-dim ledger panel (`#panel-rel-ledger`) with headline + 3 groups. Read-only.
+- **Token cost:** per-turn evaluator 11.1k→12.7k system prompt (+15%); digest ~4.2k system + window; generation +0 so far (TIFERET generation trim not wired).
+- **Tests:** `test_relationship_dims.py`, `test_digest.py` (both new, green); `test_evaluator_reasoning.py` / `test_ui.py` updated; `_eliana_lab_recorder.py` `consol_w` wrapper fixed to pass `turn_version` through (was silently breaking recorder-enabled consolidation).
+
+### 30.3 Designed, NOT built (from `STORY_MODE_ARCHITECTURE_DESIGN.md` — still the instruction for these)
+- **Eden's terminal ending event** (she freely eats the fruit / asks Adam to stay / rejects him / detects manipulation / chooses Eden) — a single multidimensional decision, own event type. Needs its own trigger design (the "100-turn auto-rotation pattern" it was meant to reuse **does not exist**).
+- **Psychological Fragment commit** at Eden's end — seeds the relationship ledger at Tavern start (`eliana_relationship.commit_from_fragment()` is a stub). Until built, every Tavern user starts at baseline.
+
+### 30.4 Documented future intent, not designed
+- Cross-turn manipulation / prompt-hunting detection (§5 — "repeatedly searching for the correct prompt is itself behavioral evidence"). Genuinely harder — needs many-turn pattern detection.
+- Global Pair-exclusivity flag — one shared `{claimed, user_id, timestamp}` across all users, atomic compare-and-swap, checked before any Eliana declares terminal Pair. Far downstream.
+- The Entity / post-pair mystery — intentionally unscoped.
+
+
+## 31. JARVIS general email HITL subsystem (2026-09-11, committed — sending is LIVE)
+
+Inspected `C:\AIProjects\Scheduler` in full (its 5-state machine, authority
+hierarchy, counter-proposal freeze, Gmail integration — real mechanics, NOT
+a literal observe/intervene/manual-override mode, and sending there was
+never actually autonomous — every send needed a human click), then
+designed and built a generalized version for JARVIS email, and — across
+this session — took it all the way to a real, verified send. Full
+writeups: `JARVIS_EMAIL_HITL_DESIGN.md`, `EMAIL_PERMISSION_INTEGRATION_DIFF.md`
+(both fully applied, not just proposed, as of this pass).
+
+**Governing principle throughout: CAPABILITY != AUTHORITY.** `gmail.send`
+being present in OAuth `SCOPES` is not itself permission to send anything.
+The only thing that authorizes an actual transmission is a per-thread,
+content-hash-bound, single-use approval recorded through the real
+`executor.py` `can_use_tool` path. Multiple independent guards stack
+(belt-and-suspenders), every one of which must pass:
+1. `eliana_email_send._PERMISSION_INTEGRATION_WIRED = True` (flipped only
+   after the integration was verified end-to-end).
+2. `eliana_gmail_client._has_send_scope()` — real scope check.
+3. A recorded approval whose `content_hash` matches the thread's *current*
+   draft version exactly (any edit invalidates it).
+4. `record_approval()` additionally hard-requires
+   `calibration.is_satisfactory(thread_id)` — satisfaction ("this sounds
+   right") and send authorization ("send it") are two separate operations;
+   satisfaction must exist first, and a new draft version silently clears
+   it (`clear_satisfaction()`), so an edited draft can never ride on a
+   stale satisfaction mark.
+5. `executor.py`'s `DESTRUCTIVE_PATTERNS` includes the email-send patterns,
+   and a new `ALWAYS_ASK_INDIVIDUALLY` list forces those patterns to always
+   prompt individually — a same-instruction `'all'`/`'save'` answer on an
+   unrelated destructive action can never sweep an email send. The approval
+   prompt itself renders the REAL recipient/subject/body/risk/category via
+   `get_pending_approval_details()`/`render_approval_prompt()`, not a
+   generic `Details: {tool_input}` line. If `record_approval()` raises
+   (e.g. the satisfaction guard), `can_use_tool` **denies outright**, it
+   does not just warn.
+
+**Store/domain, separate from conversational Eliana on purpose** (own
+docstring, own directory `jarvis_email/` — gitignored, holds real OAuth
+`gmail_credentials.json`/`gmail_token.json` plus every JSON/JSONL store —
+own `wipe()`; clearing Eliana's companion memory never touches this and
+vice versa): `eliana_email_memory.py` (leaf store), `eliana_email_state.py`
+(two-family state machine — INFORMATIONAL: DRAFT→SENT→CLOSED, with
+`draft_version`/`draft_history` so every revision is archived, never
+discarded; NEGOTIATION: Scheduler's 5-state machine verbatim),
+`eliana_contact_policy.py` (per-contact profile; real registered contact
+`labibahm@msu.edu`, `relationship=unknown`/`trust_tier=established` — no
+"professor"/"mentor" `RELATIONSHIP_TYPES` entry exists, a real taxonomy gap
+found via a real classification drift, not yet fixed), `eliana_gmail_client.py`
+(readonly **+ send**, dedicated Eliana-JARVIS OAuth client; `send_message()`
+still hard-refuses if the scope is ever absent), `eliana_style_profile.py`
+(CSP writing-style extraction — fixed patterns / contextual variance /
+negative constraints at a hard 0-of-last-50-relevant threshold with a
+minimum-sample gate; extraction approved by the user after real-mailbox
+inspection), `eliana_email_risk.py` (tier combination, Tier 0 built but
+dormant — shadow-classified only, gate applied is always Tier 1/2 until a
+category earns N=25 consecutive unmodified approvals **and** zero
+calibration feedback across that streak), `eliana_email_draft.py` (ONE LLM
+call drafts + classifies; `revise_draft()` re-runs against the *original*
+instruction + current draft + new feedback, versions the thread, clears
+satisfaction), `eliana_email_reply_watch.py`, `eliana_email_send.py` (send
+mechanics, now live behind the guard stack above), `eliana_email_calibration.py`
+(see below — the learning core), `eliana_email_llm.py`. `eliana_prompts.py`
+carries the EMAIL system-prompt section (style extraction / draft /
+reply-classifier / recurring-feedback-interpretation) + `DEFAULT_EMAIL_*`
+provider aliases. 13 test files, all green; full existing-suite regression
+clean.
+
+**Calibration architecture — the learning core (`eliana_email_calibration.py`).**
+Append-only evidence, never overwritten; mutations are new rows referencing
+the original by id.
+- **Corrective feedback** (`log_feedback`) and **positive evidence**
+  (`mark_satisfactory` → `store.append_approved_evidence`, one call, reused
+  architecture rather than a parallel subsystem) are both first-class
+  calibration inputs. `mark_satisfactory` is version-bound, captures the
+  exact final draft, its known context (relationship/trust_tier/family/
+  risk_tier — never fabricated, only what `eliana_contact_policy` actually
+  knows), and the revision-path feedback event ids that led to it. **Absence
+  of feedback is NOT approval** — only an explicit `mark_satisfactory()`
+  call ever creates a positive-evidence record (`test_email_positive_evidence.py`
+  proves a freshly-drafted, never-reviewed thread has zero evidence).
+- `analyze_feedback_interpretation()` combines BOTH corrective feedback and
+  approved evidence (most-recent window) to detect recurrence, weighting
+  corrective signal higher but allowing a global candidate to be reached
+  from repeated positive evidence alone across different contexts. It
+  always decomposes a signal into a **GLOBAL** candidate (universal rule)
+  and/or a **CONTEXTUAL** candidate (conditions-gated) — never collapses
+  them into one flat rule. Every analysis run is logged
+  (`interpretation_candidates.jsonl`) whether or not it leads anywhere;
+  analysis alone never promotes a preference.
+- **Preference promotion is explicit and separate from both clarification
+  and approval.** `save_preference(text, kind="global"|"contextual",
+  conditions=...)` is the only thing that ever creates a persistent,
+  drafting-visible rule; a `kind="contextual"` preference requires
+  `conditions` and only activates (`get_active_preferences`) when those
+  conditions match the *current contact's* real `eliana_contact_policy`
+  fields (never emergent per-draft signals like risk tier, unknown until
+  drafting completes).
+- **Clarification is a third, distinct operation** (`log_clarification`/
+  `log_clarification_answer`) — asked only when a recurrence is materially
+  ambiguous, never asserts a promotion, just logs Q+A as more calibration
+  evidence. Real example this pass: `clar_832d4fc803` asked whether the
+  anti-mechanistic-prose signal from both Khalil/Iliya drafts was global or
+  tied to casualness; answered explicitly by the user — anti-mechanistic/
+  over-engineered prose is likely a **GLOBAL** rule (applies even in formal
+  writing), while the extra contractions/warmth/conversational register is
+  **CONTEXTUAL** (established relationship + low-pressure, no consequential
+  ask). Logged as calibration evidence only; neither candidate was promoted
+  to a persistent preference — more evidence is still being gathered.
+- **Learn richly, render sparsely.** `_style_context()` (the only thing the
+  actual drafting call sees) renders `render_style_csp()` + only currently
+  *active, confirmed* preferences via `render_preferences_for_prompt()` —
+  a handful of dense CSP-style constraint lines. It never touches raw
+  feedback/approval/clarification history. `test_email_positive_evidence.py`
+  section 5 is a regression proving this structurally: after accumulating
+  60+ feedback events and 60+ approved-evidence records, the captured
+  drafting-prompt length changes by under 50 characters versus the
+  pre-accumulation baseline, and neither raw feedback text nor old approved
+  bodies ever leak into it. History volume feeds calibration/inference
+  only; it never reaches per-draft token cost.
+
+**Real send test, 2026-09-11 — both threads sent successfully**, exact
+current (v3) drafts, unmodified, through the real `can_use_tool` →
+`record_approval` → `send_thread` path (no shortcut):
+- **Khalil** (`eml_2aad964586`) → `labibahm@msu.edu`, subject "Reconnecting
+  after MSU". Gmail message id `1a090f20d72c3a99`, thread id
+  `1a090f20d72c3a99`, RFC Message-ID
+  `<CAEbHG-+ibKX+1pv41ZL6dXhWgSuMk_7179q9_WaD7watjDRhvQ@mail.gmail.com>`.
+  Transmitted body verified byte-identical to the approved content-hash.
+  Thread state DRAFT→SENT. One positive-evidence record confirmed
+  (`draft_version=3`).
+- **Iliya** (`eml_3a378ff5ce`) → `labibahm@msu.edu`, subject "Reconnecting -
+  an update on Eliana". Gmail message id `1a090f21952327ad`, thread id
+  `1a090f21952327ad`, RFC Message-ID
+  `<CAEbHG-J28HV77P0P35DHk8xRgnh6uX8FYMW=RsC2WOXm3FMs2A@mail.gmail.com>`.
+  Transmitted body verified byte-identical to the approved content-hash.
+  Thread state DRAFT→SENT. One positive-evidence record confirmed
+  (`draft_version=3`).
+
+**Real bug found + fixed during the send test:**
+`Credentials.from_authorized_user_file(path, scopes=SCOPES)`'s `scopes=`
+argument sets what the returned object *reports*, not what the underlying
+refresh token was actually granted for — a `granted >= desired` comparison
+against it always trivially passes and can never catch a real mismatch.
+The Khalil send crashed with `RefreshError: invalid_scope` on the first
+live attempt (a token cached before `gmail.send` was authorized). Root
+cause diagnosed, approval state confirmed intact/unconsumed post-crash
+(nothing was silently sent or corrupted — the approval and draft content
+were untouched), then fixed for real: `get_service()` now wraps the
+refresh call in `try/except RefreshError` and falls through to a fresh
+interactive `InstalledAppFlow` consent only on an actual refresh failure —
+the reliable signal — never on the unreliable `.scopes` comparison. Retried
+after the fix; both sends succeeded cleanly.
+
+**Guardrail, still binding:** every future send still requires all five
+guards above to pass, individually, per thread, per draft version. There is
+no bulk-send path and no `'all'` shortcut for this action type.

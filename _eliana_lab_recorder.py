@@ -362,9 +362,9 @@ def install():
 
     _orig_consol = O["apply_consolidation"]
 
-    def consol_w(eval_result, source_turn_ids=None):
+    def consol_w(eval_result, source_turn_ids=None, **kw):
         if not RECORDER.enabled:
-            return _orig_consol(eval_result, source_turn_ids)
+            return _orig_consol(eval_result, source_turn_ids, **kw)
         RECORDER._add_event({
             "seq": RECORDER._next(), "t": _now(),
             "thread": threading.current_thread().name,
@@ -377,9 +377,11 @@ def install():
                 "self_model_updates": scrub(eval_result.get("self_model_updates") or []),
                 "pending_thread_updates": scrub(eval_result.get("pending_thread_updates") or []),
                 "narrative_summary": scrub(eval_result.get("narrative_summary") or {}),
+                "relationship_dimension_updates": scrub(eval_result.get("relationship_dimension_updates") or []),
+                "relationship_evidence_log": scrub(eval_result.get("relationship_evidence_log") or []),
             },
         })
-        return _orig_consol(eval_result, source_turn_ids)
+        return _orig_consol(eval_result, source_turn_ids, **kw)
     _ev.apply_consolidation = consol_w
 
     _orig_bc = O["build_context"]

@@ -147,6 +147,22 @@ DESTRUCTIVE_PATTERNS = [
     "pip install", "npm install", "winget install", "choco install",
     # Meta: changes to the permission/config system itself.
     ".claude/settings.json", "claude.md",
+    # JARVIS email sending (JARVIS_EMAIL_HITL_DESIGN.md) — ALWAYS ask, no
+    # exceptions. Distinct in kind from everything above: every other
+    # pattern here is REVERSIBLE-ish or purely local (a deleted file can be
+    # restored, a killed process restarted); a sent email reaches a real
+    # person and cannot be unsent. Matches the tool-call shape regardless
+    # of how it's invoked (direct Bash, a future dedicated tool).
+    "eliana_email_send", "send_thread", "gmail send", "gmail.send",
+]
+
+# Patterns that must ALWAYS ask INDIVIDUALLY — never swept by 'all', never
+# eligible for 'save'. A strict subset of DESTRUCTIVE_PATTERNS reserved for
+# outward-facing, unrecoverable actions, where a bulk-approve granted for
+# an unrelated destructive prompt earlier in the same instruction must
+# never silently also cover this. Keep this list short and deliberate.
+ALWAYS_ASK_INDIVIDUALLY = [
+    "eliana_email_send", "send_thread", "gmail send", "gmail.send",
 ]
 
 
@@ -172,6 +188,36 @@ def log_action(tool_name: str, tool_input: dict, decision: str) -> None:
     }
     with open(ACTION_LOG_PATH, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
+
+
+import re as _re
+_EMAIL_THREAD_ID_RE = _re.compile(r"\beml_[0-9a-f]{10}\b")
+
+
+def _extract_email_thread_id(tool_input: dict) -> "str | None":
+    haystack = " ".join(str(v) for v in tool_input.values())
+    m = _EMAIL_THREAD_ID_RE.search(haystack)
+    return m.group(0) if m else None
+
+
+def _print_email_approval_prompt(tool_input: dict) -> "str | None":
+    """When the matched pattern is an email-send call, render the actual
+    recipient/subject/complete-body/risk-tier/style-bucket/negative-
+    constraints block (JARVIS_EMAIL_HITL_DESIGN.md Phase 3's minimum
+    permission-surface requirement) instead of the raw command string, and
+    return the thread_id found (or None if this doesn't look like a real
+    email-send call — the generic prompt path still runs as a fallback)."""
+    thread_id = _extract_email_thread_id(tool_input)
+    if not thread_id:
+        return None
+    try:
+        import eliana_email_send as _email_send
+        details = _email_send.get_pending_approval_details(thread_id)
+        print(_email_send.render_approval_prompt(details))
+        return thread_id
+    except Exception as e:
+        print(f"[permission] could not render email approval details for {thread_id}: {e}")
+        return thread_id  # still block on individual approval even if the pretty-print failed
 
 
 def save_pending_permission(tool_name: str, tool_input: dict, pattern: str) -> None:
@@ -224,31 +270,70 @@ async def can_use_tool(tool_name: str, tool_input: dict, context=None):
         log_action(tool_name, tool_input, decision="auto-approved (no destructive pattern matched)")
         return PermissionResultAllow(updated_input=tool_input)
 
-    if can_use_tool.auto_approve_rest:
+    always_individual = pattern in ALWAYS_ASK_INDIVIDUALLY
+
+    if can_use_tool.auto_approve_rest and not always_individual:
         print(f"[auto-approved: {tool_name}] (matched destructive pattern {pattern!r}, but 'all' is active for this task)")
         log_action(tool_name, tool_input, decision=f"auto-approved via 'all' (matched {pattern!r})")
         return PermissionResultAllow(updated_input=tool_input)
 
-    if pattern in can_use_tool.saved_patterns:
+    if pattern in can_use_tool.saved_patterns and not always_individual:
         print(f"[auto-approved: {tool_name}] (matched destructive pattern {pattern!r}, previously saved for this task)")
         log_action(tool_name, tool_input, decision=f"auto-approved via saved pattern {pattern!r}")
         return PermissionResultAllow(updated_input=tool_input)
 
     print(f"\n[Permission needed] Claude Code wants to use: {tool_name}")
-    print(f"Details: {tool_input}")
+    email_thread_id = _print_email_approval_prompt(tool_input) if always_individual else None
+    if email_thread_id is None:
+        print(f"Details: {tool_input}")
     print(f"Matched destructive pattern: {pattern!r}")
+    if always_individual:
+        print("(this action type always asks individually — 'all'/'save' do not apply to it)")
     answer = input("Allow this? (y / all / save / n): ").strip().lower()
 
+    def _record_email_approval_if_applicable() -> bool:
+        # The ONE place a human's approval of a SPECIFIC recipient/subject/
+        # body gets bound to a content hash (JARVIS_EMAIL_HITL_DESIGN.md
+        # Phase 3). Runs for any approving answer (y/all/save all reach
+        # here only for a single-call approval on an always_individual
+        # pattern — their persistent side effects are already suppressed
+        # above). eliana_email_send.send_thread() refuses without this.
+        # Returns False (never raises) on failure — including the
+        # calibration guard (record_approval refuses if the draft hasn't
+        # been marked satisfactory yet) — so the caller can deny outright
+        # instead of granting a permission that would only fail later,
+        # more confusingly, inside send_thread().
+        if email_thread_id is None:
+            return True
+        try:
+            import eliana_email_send as _email_send
+            _email_send.record_approval(email_thread_id)
+            return True
+        except Exception as e:
+            print(f"[permission] approval NOT recorded for {email_thread_id}: {e}")
+            return False
+
     if answer == "all":
-        can_use_tool.auto_approve_rest = True
+        if not _record_email_approval_if_applicable():
+            log_action(tool_name, tool_input, decision=f"denied — approval could not be recorded (matched {pattern!r})")
+            return PermissionResultDeny(message="Approval could not be recorded — see printed reason.")
+        if not always_individual:
+            can_use_tool.auto_approve_rest = True
         log_action(tool_name, tool_input, decision=f"approved by user, 'all' activated (matched {pattern!r})")
         return PermissionResultAllow(updated_input=tool_input)
     if answer == "save":
-        can_use_tool.saved_patterns.add(pattern)
-        save_pending_permission(tool_name, tool_input, pattern)
+        if not _record_email_approval_if_applicable():
+            log_action(tool_name, tool_input, decision=f"denied — approval could not be recorded (matched {pattern!r})")
+            return PermissionResultDeny(message="Approval could not be recorded — see printed reason.")
+        if not always_individual:
+            can_use_tool.saved_patterns.add(pattern)
+            save_pending_permission(tool_name, tool_input, pattern)
         log_action(tool_name, tool_input, decision=f"approved by user, saved pattern {pattern!r} for review")
         return PermissionResultAllow(updated_input=tool_input)
     if answer == "y":
+        if not _record_email_approval_if_applicable():
+            log_action(tool_name, tool_input, decision=f"denied — approval could not be recorded (matched {pattern!r})")
+            return PermissionResultDeny(message="Approval could not be recorded — see printed reason.")
         log_action(tool_name, tool_input, decision=f"approved by user (matched {pattern!r})")
         return PermissionResultAllow(updated_input=tool_input)
 
@@ -1738,6 +1823,16 @@ def _reset_derived_caches() -> None:
         eliana_affect.reset_cache()
     except Exception as e:
         print(f"[session] affect cache reset skipped: {e}", flush=True)
+    try:
+        import eliana_relationship
+        eliana_relationship.reset_cache()
+    except Exception as e:
+        print(f"[session] relationship-ledger cache reset skipped: {e}", flush=True)
+    try:
+        import eliana_digest
+        eliana_digest.reset_cadence()
+    except Exception as e:
+        print(f"[session] digest cadence reset skipped: {e}", flush=True)
 
 
 async def rotate_session(state: ElianaState) -> dict:

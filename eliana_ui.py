@@ -431,12 +431,13 @@ def _context_counts() -> dict:
 
 
 def _relationship_view(affect: dict) -> dict:
+    """The MOMENTARY read — five of Eliana's affect dimensions (the "social"
+    group). These decay back toward neutral within a few turns; they are how
+    she FEELS toward this person right now, NOT what the relationship has
+    earned. The earned score is _relationship_ledger_view()."""
     dims = (affect.get("eliana") or {}).get("dimensions") or {}
     entries = []
     try:
-        # 2B.8: load_relationship_light never parses the embedding field in
-        # the first place — strip_embeddings(load_relationship()) used to pay
-        # the full parse cost and then throw the vectors away.
         for e in memory.load_relationship_light()[-8:]:
             entries.append({"text": e.get("text", ""), "kind": e.get("kind"),
                             "confidence": round(float(e.get("confidence", 0) or 0), 2),
@@ -444,10 +445,38 @@ def _relationship_view(affect: dict) -> dict:
     except Exception:
         pass
     return {
+        "label": "how she feels toward them right now (momentary — decays)",
         "dimensions": {k: round(float(dims.get(k, eliana_affect.DIM_BASELINE[k])), 3)
                        for k in _RELATIONSHIP_DIMS},
         "entries": entries,
     }
+
+
+def _relationship_ledger_view() -> dict:
+    """The EARNED score — the 10-dimension relationship ledger. Slow, does not
+    decay, only moves on real sustained evidence (negatives per-turn, positives
+    via the 10-turn digest). This is the story's `Relationship` number."""
+    try:
+        import eliana_relationship as _rel
+        st = memory.load_relationship_dims_light() or {}
+        dims = st.get("dimensions") or {}
+        out = {
+            "label": "what the relationship has earned over time (slow — no decay)",
+            "headline": round(float(st.get("headline", _rel._BASELINE)), 3),
+            "baseline": _rel._BASELINE,
+            "turn_version": st.get("turn_version", -1),
+            "dimensions": {k: round(float(dims.get(k, _rel.DIM_BASELINE[k])), 3)
+                           for k in _rel.DIMENSIONS},
+            "groups": [{"name": g, "keys": ks} for g, ks in _rel.DIM_GROUPS],
+        }
+        try:
+            out["recent_changes"] = memory.load_relationship_dims_history(limit=6)
+        except Exception:
+            out["recent_changes"] = []
+        return out
+    except Exception as e:
+        return {"label": "relationship ledger unavailable", "error": str(e),
+                "headline": None, "dimensions": {}, "groups": []}
 
 
 def _runtime_view() -> dict:
@@ -713,6 +742,7 @@ def build_ui_state(*, include_conversation: bool = True) -> dict:
             **_entity_affect_view(affect.get("user") or {}),
         },
         "relationship": _relationship_view(affect),
+        "relationship_ledger": _relationship_ledger_view(),
         "context": _context_counts(),
         "evaluation": _evaluator_view(st),
         "voice_evidence": _prosody_view(),

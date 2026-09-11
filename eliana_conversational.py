@@ -792,7 +792,7 @@ def finalize_turn(user_input: str, response: str, chat_history: Optional[list],
         rec.span_end("evaluator")
 
         rec.span_start("persist")
-        evaluator.apply_consolidation(eval_result, source_turn_ids)
+        evaluator.apply_consolidation(eval_result, source_turn_ids, turn_version=turn_version)
         _commit_evaluation(eval_result, turn_version)
         # structured affect / emotion / sensitivity update — off-path, no LLM
         # call, version-guarded, never fatal.
@@ -802,6 +802,15 @@ def finalize_turn(user_input: str, response: str, chat_history: Optional[list],
                 prosody=ctx.get("prosody"), trigger_text=user_input)
         except Exception as _ae:
             print(f"[affect warning: {_ae} — affect state left unchanged]")
+        # 10-turn rolling digest — regenerates the compact context sidecar and
+        # aggregates the positive relationship-evidence log into dampened ledger
+        # deltas. Off-path, cadence-gated (runs ~1 turn in 10), never fatal.
+        try:
+            import eliana_digest as _digest
+            _digest.note_turn_and_maybe_run(
+                updated_history, turn_version=turn_version, source_turn_ids=source_turn_ids)
+        except Exception as _de:
+            print(f"[digest warning: {_de} — compact state / ledger left unchanged]")
         rec.span_end("persist")
         return eval_result
     except Exception as e:

@@ -22,6 +22,7 @@ from dotenv import load_dotenv
 
 import eliana_memory as memory     # leaf store module — no cycle
 import eliana_affect as affect     # canonical affect schema — no cycle (affect -> memory only)
+import eliana_relationship as relationship  # 10-dim earned-score ledger — leaf (-> memory only)
 import eliana_prompts as _prompts
 import eliana_trace as trace  # diagnostic latency instrumentation only (no-op when no turn active)
 
@@ -127,7 +128,7 @@ def _call_model_impl(system: str, user_message: str, max_tokens: int,
 # by all three modes' off-path finalizers. Non-fatal per store — a failure on
 # one never blocks the others or the conversation.
 # ─────────────────────────────────────────────────────────────────────────
-def apply_consolidation(eval_result: dict, source_turn_ids=None) -> None:
+def apply_consolidation(eval_result: dict, source_turn_ids=None, turn_version=None) -> None:
     src = [i for i in (source_turn_ids or []) if i]
 
     def _with_src(u: dict) -> dict:
@@ -163,6 +164,30 @@ def apply_consolidation(eval_result: dict, source_turn_ids=None) -> None:
         except Exception as e:
             print(f"[consolidate] narrative skipped: {e}")
 
+    # RELATIONSHIP DIMENSIONS (responsibility 9). Negative deltas apply now,
+    # per-turn, undamped (eliana_relationship clamps them). Positive evidence is
+    # only LOGGED — the 10-turn digest (eliana_digest) judges it in aggregate and
+    # applies the dampened delta. Both non-fatal; most turns have neither.
+    rdu = [u for u in (eval_result.get("relationship_dimension_updates") or []) if isinstance(u, dict)]
+    if rdu:
+        try:
+            relationship.commit_negative_deltas(
+                rdu, turn_version=turn_version, source_turn_ids=src)
+        except Exception as e:
+            print(f"[consolidate] relationship negative deltas skipped: {e}")
+    for ev in (eval_result.get("relationship_evidence_log") or []):
+        if not isinstance(ev, dict) or not ev.get("dimension"):
+            continue
+        try:
+            memory.append_pending_relationship_evidence({
+                "dimension": str(ev.get("dimension", "")).strip().lower(),
+                "what_happened": (ev.get("what_happened") or "")[:600],
+                "strength": ev.get("strength", 0.0),
+                "source_turn_ids": list(src),
+            })
+        except Exception as e:
+            print(f"[consolidate] relationship evidence log skipped: {e}")
+
 
 def _extract_json(text: str) -> dict:
     try:
@@ -182,7 +207,8 @@ _SHARED_MEMORY_MAINTENANCE_INSTRUCTIONS = _prompts._SHARED_MEMORY_MAINTENANCE_IN
 # (EVALUATOR_PROMPT composes two eliana_affect schema strings, so it is a
 #  function there; the other two are plain constants.)
 EVALUATOR_PROMPT = _prompts.evaluator_prompt(
-    affect.evaluator_dimension_reference(), affect.evaluator_emotion_reference())
+    affect.evaluator_dimension_reference(), affect.evaluator_emotion_reference(),
+    relationship.evaluator_dimension_reference())
 
 
 EMPTY_EVALUATION = {
@@ -195,6 +221,8 @@ EMPTY_EVALUATION = {
     "user_affect": {"dimensions": {}, "emotions": {}, "note": None},
     "eliana_affect_update": {"dimension_deltas": {}, "emotions": {}, "note": None},
     "sensitivity_adjustments": {},
+    "relationship_dimension_updates": [],
+    "relationship_evidence_log": [],
     "evaluation": {
         "scores": {},
         "score_notes": {},
@@ -290,6 +318,11 @@ def _build_evaluator_input(
     except Exception:
         affect_text = "None committed yet (start from resting baselines)."
 
+    try:
+        relationship_dims_text = relationship.format_for_evaluator()
+    except Exception:
+        relationship_dims_text = "None committed yet (all dimensions at baseline — nothing earned)."
+
     return f"""MASTER PERSONHOOD — this is the person you are evaluating. Judge the response as a response from HER, by the constitution in responsibility 7, not by generic-assistant norms:
 {soul_protocol}
 
@@ -342,6 +375,10 @@ LAST COMMITTED STRUCTURED AFFECT STATE (the STARTING state, not the expected out
 absolutely and conservatively; propose SIGNED deltas for ELIANA from where she started):
 {affect_text}
 
+{relationship_dims_text}
+(responsibility 9 — the slow EARNED score. Propose negative deltas this turn only on real evidence;
+log positive evidence, never credit it now. Most turns: no change, nothing logged.)
+
 Note: if the user disliked the response, that is not itself proof Eliana failed. It is a cue to check whether she misunderstood, was actually wrong, lost grounding or continuity, or slid into generic-assistant behavior — versus simply holding a position the user did not like.
 """
 
@@ -393,6 +430,8 @@ def run_evaluator(
         data.setdefault("user_affect", {"dimensions": {}, "emotions": {}, "note": None})
         data.setdefault("eliana_affect_update", {"dimension_deltas": {}, "emotions": {}, "note": None})
         data.setdefault("sensitivity_adjustments", {})
+        data.setdefault("relationship_dimension_updates", [])
+        data.setdefault("relationship_evidence_log", [])
         data.setdefault("evaluation", EMPTY_EVALUATION["evaluation"])
         # Eden beat objective (item 4) — only meaningful on an Eden turn with an
         # open beat; normalise so the executor can read it uniformly.

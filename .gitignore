@@ -7,6 +7,7 @@ action_log.jsonl
 pending_permissions.json
 voice_latency_log.jsonl
 eliana_memory/
+jarvis_email/
 .aec_probe/
 _dbg*.py
 _*_tmp.py
@@ -19,3 +20,4 @@ _tok*.py
 _csp_probe.py
 affect_state.json
 affect_history.jsonl
+gmail/

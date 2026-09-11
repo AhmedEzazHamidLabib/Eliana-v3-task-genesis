@@ -29,6 +29,7 @@ from typing import Optional
 import eliana_history
 import eliana_memory as memory
 import eliana_affect  # canonical structured affect / emotion / sensitivity snapshot
+import eliana_relationship  # 10-dim earned-score ledger (slow, non-decaying)
 import eliana_trace as _trace  # diagnostic latency spans only (no-op when no turn active)
 
 # per-mode context budgets (number of canonical turns considered). Different
@@ -57,6 +58,7 @@ class ContextBundle:
     escalation_source: Optional[str] = None         # 'canonical_history' | 'explicit_subject' | 'fallback_objective' | None
     affect: Optional[dict] = None                   # last COMMITTED structured affect snapshot (eliana_affect.snapshot())
     sensitivities: Optional[dict] = None            # committed / evaluator-adapted six
+    relationship_dims: Optional[dict] = None        # last COMMITTED 10-dim earned-score ledger (eliana_relationship.snapshot())
 
     # convenience
     def recent_turn_ids(self) -> list:
@@ -178,6 +180,11 @@ def build_context(
     except Exception as e:
         print(f"[CONTEXT] affect snapshot unavailable, continuing: {e}", flush=True)
         affect_snapshot, sensitivities = None, None
+    try:
+        rel_dims_snapshot = eliana_relationship.snapshot()
+    except Exception as e:
+        print(f"[CONTEXT] relationship-ledger snapshot unavailable, continuing: {e}", flush=True)
+        rel_dims_snapshot = None
 
     return ContextBundle(
         mode=mode_u,
@@ -191,6 +198,7 @@ def build_context(
         retrieved=retrieved,
         affect=affect_snapshot,
         sensitivities=sensitivities,
+        relationship_dims=rel_dims_snapshot,
     )
 
 
@@ -330,6 +338,13 @@ def _compose_compact_context(retrieved: dict, state: "eliana_history.Conversatio
     )
 
     blocks = [rolling]
+
+    # HOW SHE STANDS WITH THEM — the slow, earned 10-dim ledger (distinct from
+    # the momentary affect block: this does not decay). One sparse line.
+    try:
+        blocks.append(eliana_relationship.render_prompt_block())
+    except Exception:
+        pass
 
     mems = retrieved.get("retrieved_memories") or []
     mem_lines = "\n".join(f"- {m['text']}" for m in mems if m.get("text"))

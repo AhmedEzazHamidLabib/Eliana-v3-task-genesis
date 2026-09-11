@@ -146,7 +146,8 @@ hard("EMPTY_EVALUATION shape intact",
      set(EV.EMPTY_EVALUATION) == {"retrieval_memories", "user_model_updates",
      "relationship_updates", "self_model_updates", "pending_thread_updates",
      "narrative_summary", "user_affect", "eliana_affect_update",
-     "sensitivity_adjustments", "evaluation"})
+     "sensitivity_adjustments", "relationship_dimension_updates",
+     "relationship_evidence_log", "evaluation"})
 
 print(f"\n  (Part 1: {fails} failure(s))")
 
