@@ -81,6 +81,7 @@ import eliana_conversational
 import eliana_prompts
 import eliana_thinking
 import eliana_task
+import eliana_email_task   # conversational email TASK driver (CLAUDE_COMPACT.md §32)
 import eliana_history      # canonical semantic conversation ledger + live state
 import eliana_context      # the one shared context-assembly layer
 import eliana_trace as trace  # diagnostic latency instrumentation only (no cognition)
@@ -241,11 +242,25 @@ def save_pending_permission(tool_name: str, tool_input: dict, pattern: str) -> N
     PENDING_PERMISSIONS_PATH.write_text(json.dumps(pending, indent=2), encoding="utf-8")
 
 
-async def can_use_tool(tool_name: str, tool_input: dict, context=None):
+async def can_use_tool(tool_name: str, tool_input: dict, context=None,
+                       preauthorized_answer: str | None = None):
     """
     Called live for anything NOT in ALLOWED_TOOLS (the SDK auto-approves
     ALLOWED_TOOLS entries before this is even reached). Risk-based, not
     blanket:
+
+    `preauthorized_answer` (y / all / save / n): lets a caller OTHER than
+    the real Claude Agent SDK subprocess — currently only
+    eliana_email_task.py's conversational send-confirmation step — supply
+    the human's answer directly instead of blocking on a terminal input().
+    It exists because that answer was already given for real, in the live
+    conversation ("Send it."), through a channel other than stdin; nothing
+    about the gate logic below changes when it's supplied — same pattern
+    matching, same record_approval() call, same ALWAYS_ASK_INDIVIDUALLY
+    enforcement, same logging. The real SDK-driven path (Session.send()'s
+    ClaudeSDKClient, whose can_use_tool= callback the SDK invokes with its
+    own (tool_name, tool_input, context) signature and never this kwarg)
+    is completely unaffected — it still always falls through to input().
 
     - Doesn't match DESTRUCTIVE_PATTERNS -> runs free-form, no prompt,
       but is unconditionally logged to action_log.jsonl. This is the
@@ -289,7 +304,11 @@ async def can_use_tool(tool_name: str, tool_input: dict, context=None):
     print(f"Matched destructive pattern: {pattern!r}")
     if always_individual:
         print("(this action type always asks individually — 'all'/'save' do not apply to it)")
-    answer = input("Allow this? (y / all / save / n): ").strip().lower()
+    if preauthorized_answer is not None:
+        answer = preauthorized_answer.strip().lower()
+        print(f"Allow this? (y / all / save / n): {answer}  [preauthorized — already given in conversation]")
+    else:
+        answer = input("Allow this? (y / all / save / n): ").strip().lower()
 
     def _record_email_approval_if_applicable() -> bool:
         # The ONE place a human's approval of a SPECIFIC recipient/subject/
@@ -1396,8 +1415,32 @@ async def run_task_turn(turn: "TurnContext", session: Session, state: "ElianaSta
     Returns a dict: {"user_facing", "state", "executed", "exec_result"} so
     the caller can speak a COMPLETION that reflects the ACTUAL result (§9).
     Canonical history commits are done by _run_task, not here.
+
+    Email requests are routed to eliana_email_task.py's dedicated
+    conversational driver instead — in-process, no generic Claude Agent
+    subprocess (§32). Either an email task is already active (the same
+    task_state lock this function's caller already honors) or the current
+    utterance looks email-shaped (eliana_email_task.looks_like_email_task,
+    a deterministic check — no LLM call spent just to decide the domain).
+    The real send still goes through THIS SAME module's can_use_tool, just
+    invoked directly rather than via Session.send()'s SDK subprocess.
     """
     text = turn.raw_text
+    email_state = state.email_task_state
+    if email_state.get("active") or eliana_email_task.looks_like_email_task(text):
+        result = await eliana_email_task.handle_turn(text, email_state, can_use_tool)
+        etstate = result.get("task_state", "complete")
+        if etstate == "awaiting_clarification":
+            task_state["active"] = True
+            task_state["status"] = "awaiting_clarification"
+        else:
+            task_state["active"] = False
+            task_state["status"] = None
+        return {"user_facing": result.get("user_facing_response", ""),
+               "state": etstate,
+               "executed": result.get("executed", False),
+               "exec_result": result.get("exec_result", "")}
+
     _tr = trace.get()
     bundle = await _crit_to_thread(_make_context, "TASK", turn, state)
     _log_context(bundle)
@@ -1714,6 +1757,16 @@ class ElianaState:
         # and input routes straight back to Task mode.
         self.task_state = {"active": False, "status": None}
 
+        # Conversational email TASK state (eliana_email_task.py, §32). Only
+        # "which thread this conversation is currently about, and — before
+        # one exists — the context gathered so far" lives here; the real
+        # durable state (draft/version/satisfaction/approval) is always
+        # re-read fresh from eliana_email_state/eliana_email_calibration by
+        # thread_id, same as the CLI-driven path. Uses the SAME task_state
+        # lock above (status "awaiting_clarification") so the existing
+        # active-task-lock routing in _dispatch_user_turn needs no changes.
+        self.email_task_state: dict = {"active": False}
+
         # Serializes the COMMIT (history append) + dispatch so two genuinely
         # concurrent turns can't interleave their history writes. Held only
         # across dispatch, not across the whole SSE stream lifecycle.
@@ -1796,6 +1849,7 @@ class ElianaState:
         """Drop per-session working state. Long-term memory and the canonical
         history file are NOT touched here (the caller decides history's fate)."""
         self.task_state = {"active": False, "status": None}
+        self.email_task_state = {"active": False}
         self.turn_ledger.clear()
         self.active_turn = None
         self.pending_post_turn = None
@@ -2635,6 +2689,14 @@ async def _dispatch_user_turn(turn: TurnContext, session: Session, state: Eliana
         escalation = detect_intent_escalation(text)
         if escalation is None and resolve_registered_action(text) is not None:
             escalation = "TASK"  # embedded imperative for a KNOWN action
+        if escalation is None and eliana_email_task.looks_like_email_task(text):
+            # _TASK_RE/_TASK_EMBEDDED_RE anchor on an imperative opener or a
+            # can/could/would-you modal; "I need to email Sarah about..." is
+            # neither (its lead-in isn't "I need YOU to") and would otherwise
+            # fall through to CONVERSATIONAL despite unambiguously being an
+            # email request — a real gap this closes narrowly (email only,
+            # not a change to the general TASK grammar other actions rely on).
+            escalation = "TASK"
         trace.span_end("intent_detector", result=escalation or "CONVERSATIONAL")
 
         if escalation == "TASK":

@@ -44,6 +44,7 @@ import eliana_email_state as state
 import eliana_contact_policy as contacts
 import eliana_email_risk as risk
 import eliana_email_calibration as calibration
+import eliana_email_format as fmt
 import eliana_prompts as _prompts
 
 
@@ -103,14 +104,19 @@ def _run_draft_call(user_msg: str, to: str) -> dict:
 
 def _finalize(thread_id: str, to: str, result: dict, style_profile: Optional[dict],
              relationship_type: str, contact_profile: dict) -> dict:
-    body = result.get("body", "") or ""
+    # Formatting normalization happens HERE — the one choke point both
+    # draft_email() and revise_draft() pass through before a body is ever
+    # stored, hashed for approval, or marked satisfactory (eliana_email_
+    # format.py). Nothing downstream may alter the body after this.
+    body = fmt.normalize_email_body(result.get("body", "") or "")
+    subject = fmt.normalize_email_subject(result.get("subject", "") or "")
     violations = check_negative_constraints(body, style_profile, relationship_type)
     gate = risk.assign_gate(
         thread_id, result.get("topic_category", "uncategorized"), result.get("topic_tier"),
         contact_profile, negative_constraint_forced=bool(violations),
         topic_tier_reason=result.get("topic_tier_reason", ""))
     family = state.Family.NEGOTIATION if result.get("family") == "NEGOTIATION" else state.Family.INFORMATIONAL
-    draft_content = {"to": result.get("to", to), "subject": result.get("subject", ""), "body": body}
+    draft_content = {"to": result.get("to", to), "subject": subject, "body": body}
     return {"draft": draft_content, "family": family, "risk": gate, "violations": violations}
 
 

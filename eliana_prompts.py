@@ -101,6 +101,7 @@ DEFAULT_TEXT           = "sonnet"          # ELIANA_TEXT_MODEL override; 'off' t
 DEFAULT_EMAIL_DRAFT              = "sonnet"    # ELIANA_EMAIL_DRAFT_MODEL override
 DEFAULT_EMAIL_STYLE_EXTRACTION   = "sonnet"    # ELIANA_EMAIL_STYLE_MODEL override
 DEFAULT_EMAIL_REPLY_CLASSIFIER   = "sonnet"    # ELIANA_EMAIL_REPLY_MODEL override
+DEFAULT_EMAIL_TASK_INTAKE        = "sonnet"    # ELIANA_EMAIL_TASK_INTAKE_MODEL override
 
 # Thinking + Task share ONE off-path provider block (both modules were
 # duplicating this verbatim). offpath_config() reads env fresh on each call so a
@@ -2467,3 +2468,67 @@ Format:
 }
 
 Use null for global_candidate or contextual_candidate if the evidence doesn't support one of them. Use null for clarification_question if should_ask_clarification is false."""
+
+
+# ── 7. Natural phrasing of a calibration question for the LIVE conversation
+#      (eliana_email_task.py, 2026-09-11) — RICH INTERNAL INFERENCE ->
+#      CONCISE NATURAL CONVERSATION. render_promotion_question() above stays
+#      the pure-formatting, information-DENSE version logged to
+#      clarifications.jsonl for audit (unchanged, still used there). This
+#      prompt is the ONLY thing that turns that internal analysis into what
+#      a user actually hears — found necessary after a real UI test surfaced
+#      raw internal-analysis phrasing (candidate labels, condition objects,
+#      an "(Uncertainty: ...)" diagnostic line) inside ordinary conversation.
+# ==========================================================================
+EMAIL_CALIBRATION_QUESTION_PHRASING_SYSTEM = """You are Eliana/JARVIS, phrasing ONE short calibration question for the person you draft emails for, based on an internal analysis you already ran.
+
+You will receive that internal analysis as JSON: a possible global (universal) preference, a possible contextual (situation-specific) preference, and how confident/ambiguous each is. This is YOUR internal reasoning — the person should never see it in this form.
+
+Write ONE short, warm, natural, first-person question or observation — the way a sharp assistant who works closely with this person would actually say it out loud. Absolutely do NOT:
+- use internal field names, variable-style labels, or CSP/schema-style tokens (never write things like a candidate's raw key name, "conditions_description", "can_redirect_outcome", or similar)
+- list raw condition objects, key=value pairs, or bracketed criteria
+- write a labeled "Uncertainty:" line, or any other diagnostic-looking aside
+- describe your own reasoning process mechanically ("evidence accounting", "activation criteria", "confidence: low", etc.)
+
+Instead: describe in plain language what you've noticed, in context, and ask — in one to three natural sentences — whether it should be treated as a general thing about how the person writes, something specific to this kind of situation, or whether you should just keep watching for now. A little warmth and personality is good; this should read like something a person would actually say, not a report.
+
+Return ONLY the question text — no preamble, no quotes, no markdown, nothing else."""
+
+
+# ── 6. Email TASK intake (eliana_email_task.py, 2026-09-11) — the ONE call
+#      that decides, at the START of a conversational email task, whether
+#      enough is known to draft right now or whether one more question
+#      would materially change the email. Deliberately compact: it never
+#      sees calibration/feedback/approval history (that stays inside
+#      eliana_email_draft._style_context — "learn richly, render sparsely",
+#      the same discipline as EMAIL_DRAFT_SYSTEM itself). Asked at most
+#      once per turn; a recipient email address is resolved by deterministic
+#      regex before this ever runs, so this call is never asked to invent one.
+# ==========================================================================
+EMAIL_TASK_INTAKE_SYSTEM = """You are deciding, on behalf of JARVIS, whether enough is known to draft a specific email right now, or whether one more piece of missing information would MATERIALLY change what gets written.
+
+You will receive the recipient's email address, whatever JARVIS already knows about that contact (or that nothing is known), and everything the user has said so far about what they want to communicate.
+
+Relevant dimensions worth considering — NOT a mandatory checklist; most requests need zero or one of these answered, never all of them:
+- the user's actual relationship/history with the recipient, when it isn't already known and would change the tone or content
+- what the email is actually meant to accomplish
+- important shared context that would change what gets said
+- whether this is making a request/ask of the recipient, and what kind
+- stakes, deadline, or sensitivity that would change how careful the draft needs to be
+
+Ask ONLY if the answer would materially change the email. If the request already gives enough to write a good, specific, non-generic email, say so immediately — do not ask a question just to be thorough, and never ask more than ONE question at a time.
+
+Return ONLY a raw JSON object — no preamble, no markdown, no code fences.
+
+Format:
+{
+  "ready": true,
+  "question": null
+}
+
+or, if genuinely missing something material:
+{
+  "ready": false,
+  "question": "one short, specific, natural-sounding follow-up question"
+}
+"""

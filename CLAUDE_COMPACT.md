@@ -44,15 +44,17 @@ The "Get to know Eliana" onboarding entry point + 16-panel scripted cutscene pla
 
 Grok-backed freeform in-character conversation ("the woman"/Eve vs the player as Adam), post-Panel-16. Full writeup in §18. It is a per-session flag on the ONE `ElianaState` (not a separate session), routes through the real canonical-history/memory/affect pipeline (turns tagged `mode="EDEN"`), and uses the fast xAI model `grok-4.20-0309-non-reasoning` per-turn without touching the global conversational preset. The cutscene "TO BE CONTINUED" screen now hands off into it (`/?enter=eden` — the single one-line change to `ui/genesis_cutscene/`). Beat engine still NOT wired and out of scope (§26).
 
-### JARVIS email HITL subsystem: sending is LIVE (2026-09-11)
+### JARVIS email subsystem: live end-to-end, including the conversational UI (2026-09-11)
 
 A separate machine-action domain from conversational Eliana — `eliana_email_*`
-modules under `jarvis_email/` (gitignored). Real Gmail sending is wired and
-has been used for a real, verified send (two threads, full detail in §31).
-Every send still requires the full independent guard stack in §31 — there
-is no bulk-send path, no silent auto-mode, and `CAPABILITY != AUTHORITY`
-(OAuth scope granted is not itself send permission) remains the governing
-invariant. Read §31 before touching anything under `eliana_email_*`.
+modules under `jarvis_email/` (gitignored). Real Gmail sending works, and is
+reachable from ordinary JARVIS conversation (typed or voice — "draft an
+email to X…", natural-language revision/satisfaction/send). Full
+architecture, invariants, and state machine in §31 (backend pipeline) and
+§32 (conversational TASK integration). `CAPABILITY != AUTHORITY` — OAuth
+scope granted is never itself send permission — and `PENDING EXPLICIT
+ACTION > generic intent classification` are the two governing invariants.
+Read §31/§32 before touching anything under `eliana_email_*`.
 
 ### Working-tree state — READ THIS (updated 2026-09-10)
 
@@ -1200,17 +1202,19 @@ Newer voice/runtime regression tests from 2B.6–2B.8 include:
 - `test_executor_isolation.py`
 - `test_pregen_trace.py`
 
-JARVIS email HITL subsystem tests (§31), all offline/mocked except the
-Gmail-scope gate which uses a fake service object — none of these make a
+JARVIS email subsystem tests (§31/§32), all offline/mocked except the
+Gmail-scope gate (fake service object) and `test_email_task.py`'s send-path
+checks (real `executor.can_use_tool`, network call mocked) — none make a
 real network call:
 - `test_email_state.py`, `test_contact_policy.py`,
   `test_gmail_client_scope_gate.py`, `test_email_risk.py`,
-  `test_style_profile.py`, `test_email_draft.py`, `test_email_reply_watch.py`,
-  `test_email_send_gate.py`, `test_can_use_tool_permissions.py`,
-  `test_email_send_permission_integration.py`, `test_email_calibration.py`,
-  `test_email_interpretation.py`, `test_email_positive_evidence.py`.
+  `test_style_profile.py`, `test_email_draft.py`, `test_email_format.py`,
+  `test_email_reply_watch.py`, `test_email_send_gate.py`,
+  `test_can_use_tool_permissions.py`, `test_email_send_permission_integration.py`,
+  `test_email_calibration.py`, `test_email_interpretation.py`,
+  `test_email_positive_evidence.py`, `test_email_task.py`.
 
-Full regression set was green as of the voice freeze (2026-09-05, commit `798171e`); the JARVIS email suite above was green as of the real send test (2026-09-11).
+Full regression set was green as of the voice freeze (2026-09-05, commit `798171e`); the JARVIS email suite above was green as of the real send test + real UI test (2026-09-11).
 
 Some tests use real APIs and are slow; inspect the test before assuming offline behavior.
 
@@ -1351,161 +1355,273 @@ Tiferet Labs builds Eliana as a persistent artificial person. The **Pairing Prot
 - The Entity / post-pair mystery — intentionally unscoped.
 
 
-## 31. JARVIS general email HITL subsystem (2026-09-11, committed — sending is LIVE)
+## 31. JARVIS email subsystem — backend pipeline
 
-Inspected `C:\AIProjects\Scheduler` in full (its 5-state machine, authority
-hierarchy, counter-proposal freeze, Gmail integration — real mechanics, NOT
-a literal observe/intervene/manual-override mode, and sending there was
-never actually autonomous — every send needed a human click), then
-designed and built a generalized version for JARVIS email, and — across
-this session — took it all the way to a real, verified send. Full
-writeups: `JARVIS_EMAIL_HITL_DESIGN.md`, `EMAIL_PERMISSION_INTEGRATION_DIFF.md`
-(both fully applied, not just proposed, as of this pass).
+Generalizes `C:\AIProjects\Scheduler`'s Gmail integration (5-state
+negotiation machine, authority hierarchy, counter-proposal freeze — real
+mechanics there too; sending was never actually autonomous, every send
+needed a human click) into a domain-agnostic email pipeline for JARVIS.
+Design docs (historical, both fully implemented): `JARVIS_EMAIL_HITL_DESIGN.md`,
+`EMAIL_PERMISSION_INTEGRATION_DIFF.md`.
 
-**Governing principle throughout: CAPABILITY != AUTHORITY.** `gmail.send`
-being present in OAuth `SCOPES` is not itself permission to send anything.
-The only thing that authorizes an actual transmission is a per-thread,
-content-hash-bound, single-use approval recorded through the real
-`executor.py` `can_use_tool` path. Multiple independent guards stack
-(belt-and-suspenders), every one of which must pass:
-1. `eliana_email_send._PERMISSION_INTEGRATION_WIRED = True` (flipped only
-   after the integration was verified end-to-end).
+### INVARIANT: CAPABILITY != AUTHORITY
+
+`gmail.send` being present in OAuth `SCOPES` is not itself permission to
+send anything. An actual transmission requires ALL of the following,
+independently, every time (belt-and-suspenders — no single flag or check
+is trusted alone):
+
+1. `eliana_email_send._PERMISSION_INTEGRATION_WIRED = True`.
 2. `eliana_gmail_client._has_send_scope()` — real scope check.
 3. A recorded approval whose `content_hash` matches the thread's *current*
-   draft version exactly (any edit invalidates it).
-4. `record_approval()` additionally hard-requires
-   `calibration.is_satisfactory(thread_id)` — satisfaction ("this sounds
-   right") and send authorization ("send it") are two separate operations;
-   satisfaction must exist first, and a new draft version silently clears
-   it (`clear_satisfaction()`), so an edited draft can never ride on a
-   stale satisfaction mark.
-5. `executor.py`'s `DESTRUCTIVE_PATTERNS` includes the email-send patterns,
-   and a new `ALWAYS_ASK_INDIVIDUALLY` list forces those patterns to always
-   prompt individually — a same-instruction `'all'`/`'save'` answer on an
-   unrelated destructive action can never sweep an email send. The approval
-   prompt itself renders the REAL recipient/subject/body/risk/category via
-   `get_pending_approval_details()`/`render_approval_prompt()`, not a
-   generic `Details: {tool_input}` line. If `record_approval()` raises
-   (e.g. the satisfaction guard), `can_use_tool` **denies outright**, it
-   does not just warn.
+   draft exactly — any edit (a new `draft_version`) invalidates it.
+4. `record_approval()` hard-requires `calibration.is_satisfactory(thread_id)`
+   first — SATISFACTION ("this sounds right") and SEND AUTHORIZATION
+   ("send it") are separate operations; a new draft version clears
+   satisfaction (`clear_satisfaction()`), so an edited draft can never ride
+   on a stale mark.
+5. `executor.py`'s `DESTRUCTIVE_PATTERNS` matches email-send calls, and
+   `ALWAYS_ASK_INDIVIDUALLY` forces them to always prompt individually — a
+   same-instruction `'all'`/`'save'` on an unrelated destructive action can
+   never sweep an email send. The approval prompt renders the real
+   recipient/subject/body/risk/category (`get_pending_approval_details()`/
+   `render_approval_prompt()`), never a generic `Details: {tool_input}`
+   line. If `record_approval()` raises, `can_use_tool` **denies outright**.
 
-**Store/domain, separate from conversational Eliana on purpose** (own
-docstring, own directory `jarvis_email/` — gitignored, holds real OAuth
-`gmail_credentials.json`/`gmail_token.json` plus every JSON/JSONL store —
-own `wipe()`; clearing Eliana's companion memory never touches this and
-vice versa): `eliana_email_memory.py` (leaf store), `eliana_email_state.py`
-(two-family state machine — INFORMATIONAL: DRAFT→SENT→CLOSED, with
-`draft_version`/`draft_history` so every revision is archived, never
-discarded; NEGOTIATION: Scheduler's 5-state machine verbatim),
-`eliana_contact_policy.py` (per-contact profile; real registered contact
-`labibahm@msu.edu`, `relationship=unknown`/`trust_tier=established` — no
-"professor"/"mentor" `RELATIONSHIP_TYPES` entry exists, a real taxonomy gap
-found via a real classification drift, not yet fixed), `eliana_gmail_client.py`
-(readonly **+ send**, dedicated Eliana-JARVIS OAuth client; `send_message()`
-still hard-refuses if the scope is ever absent), `eliana_style_profile.py`
-(CSP writing-style extraction — fixed patterns / contextual variance /
-negative constraints at a hard 0-of-last-50-relevant threshold with a
-minimum-sample gate; extraction approved by the user after real-mailbox
-inspection), `eliana_email_risk.py` (tier combination, Tier 0 built but
-dormant — shadow-classified only, gate applied is always Tier 1/2 until a
-category earns N=25 consecutive unmodified approvals **and** zero
-calibration feedback across that streak), `eliana_email_draft.py` (ONE LLM
-call drafts + classifies; `revise_draft()` re-runs against the *original*
-instruction + current draft + new feedback, versions the thread, clears
-satisfaction), `eliana_email_reply_watch.py`, `eliana_email_send.py` (send
-mechanics, now live behind the guard stack above), `eliana_email_calibration.py`
-(see below — the learning core), `eliana_email_llm.py`. `eliana_prompts.py`
-carries the EMAIL system-prompt section (style extraction / draft /
-reply-classifier / recurring-feedback-interpretation) + `DEFAULT_EMAIL_*`
-provider aliases. 13 test files, all green; full existing-suite regression
-clean.
+Single-use: a successful send deletes its approval — approving one email
+never authorizes a resend. No bulk-send path exists for this action type.
 
-**Calibration architecture — the learning core (`eliana_email_calibration.py`).**
-Append-only evidence, never overwritten; mutations are new rows referencing
-the original by id.
+### ARCHITECTURE
+
+Own domain, deliberately separate from conversational Eliana's memory (own
+`wipe()`; clearing one never touches the other). Store: `jarvis_email/`
+(gitignored — real OAuth `gmail_credentials.json`/`gmail_token.json` +
+every JSON/JSONL store).
+
+- `eliana_email_memory.py` — leaf store (atomic read/write, mirrors
+  `eliana_memory.py`'s conventions).
+- `eliana_email_state.py` — two-family state machine: INFORMATIONAL
+  (DRAFT→SENT→CLOSED); NEGOTIATION (Scheduler's 5-state machine verbatim).
+  `draft_version`/`draft_history` — every revision archived, never
+  discarded.
+- `eliana_contact_policy.py` — per-contact profile (`relationship`,
+  `trust_tier`, `sensitivity_flags`, `can_redirect_outcome`). Conservative
+  defaults for an unrecognized contact (unknown/first_contact).
+- `eliana_gmail_client.py` — Gmail API, readonly + send, dedicated
+  Eliana-JARVIS OAuth client. `get_service()` detects a stale/invalid
+  cached scope via an actual `RefreshError` at refresh time, NOT via
+  comparing `creds.scopes` (that comparison is unreliable —
+  `Credentials.from_authorized_user_file(path, scopes=X)`'s `scopes=` sets
+  what the object *reports*, not what was actually granted) — falls
+  through to a fresh interactive consent only on a real refresh failure.
+- `eliana_style_profile.py` — CSP writing-style extraction from real Sent
+  mail: fixed patterns / contextual variance / negative constraints (hard
+  0-of-last-50-relevant gate + a minimum-sample requirement) / soft
+  observations (below the hard gate, still rendered as `[LIKELY AVOID]`).
+  Starts `approved:false`; only an explicit user approval activates it.
+- `eliana_email_risk.py` — tier combination (`max(topic, contact_policy,
+  negative_constraint_forced)`). Tier 0 is built but **dormant**:
+  shadow-classified/logged only; the applied gate is Tier 1/2 until a
+  category earns N=25 consecutive unmodified approvals **and** zero
+  calibration feedback across that streak.
+- `eliana_email_draft.py` — ONE LLM call drafts + classifies
+  (family/topic_category/topic_tier). `_finalize()` is the single choke
+  point both `draft_email()` and `revise_draft()` pass through before
+  anything is stored/hashed: runs `eliana_email_format.normalize_email_body/
+  subject()` (below) and the deterministic negative-constraint check.
+  `revise_draft()` re-runs against the *original* instruction + current
+  draft + new feedback (revises, doesn't restart), versions the thread,
+  clears satisfaction.
+- `eliana_email_format.py` — deterministic body/subject normalization.
+  Collapses an accidental mid-paragraph hard newline (an LLM wrapping
+  prose to a fixed width) back into one logical line per paragraph, while
+  preserving real structural breaks (blank-line paragraph boundaries, a
+  short block like a sign-off, a bulleted list). Runs BEFORE storage —
+  nothing downstream may alter the body again, so the same content that's
+  reviewed is what gets hashed, approved, and sent.
+- `eliana_email_calibration.py` — the learning core, see below.
+- `eliana_email_send.py` — the send gate (guards above) + mechanics
+  (`send_thread`, `record_approval`, `_content_hash`).
+- `eliana_email_reply_watch.py`, `eliana_email_llm.py` — reply
+  polling/classification; shared model-call helper.
+- `eliana_prompts.py` EMAIL section — every system prompt (style
+  extraction, draft, reply-classifier, recurring-feedback interpretation,
+  task-intake, calibration-question phrasing) + `DEFAULT_EMAIL_*` provider
+  aliases — one place, same convention as the rest of the file.
+
+### Calibration architecture (`eliana_email_calibration.py`)
+
+Append-only evidence; mutations are new rows referencing the original by
+id, never in-place edits.
+
 - **Corrective feedback** (`log_feedback`) and **positive evidence**
-  (`mark_satisfactory` → `store.append_approved_evidence`, one call, reused
-  architecture rather than a parallel subsystem) are both first-class
-  calibration inputs. `mark_satisfactory` is version-bound, captures the
-  exact final draft, its known context (relationship/trust_tier/family/
-  risk_tier — never fabricated, only what `eliana_contact_policy` actually
-  knows), and the revision-path feedback event ids that led to it. **Absence
-  of feedback is NOT approval** — only an explicit `mark_satisfactory()`
-  call ever creates a positive-evidence record (`test_email_positive_evidence.py`
-  proves a freshly-drafted, never-reviewed thread has zero evidence).
-- `analyze_feedback_interpretation()` combines BOTH corrective feedback and
-  approved evidence (most-recent window) to detect recurrence, weighting
-  corrective signal higher but allowing a global candidate to be reached
-  from repeated positive evidence alone across different contexts. It
-  always decomposes a signal into a **GLOBAL** candidate (universal rule)
-  and/or a **CONTEXTUAL** candidate (conditions-gated) — never collapses
-  them into one flat rule. Every analysis run is logged
-  (`interpretation_candidates.jsonl`) whether or not it leads anywhere;
-  analysis alone never promotes a preference.
-- **Preference promotion is explicit and separate from both clarification
-  and approval.** `save_preference(text, kind="global"|"contextual",
-  conditions=...)` is the only thing that ever creates a persistent,
-  drafting-visible rule; a `kind="contextual"` preference requires
-  `conditions` and only activates (`get_active_preferences`) when those
-  conditions match the *current contact's* real `eliana_contact_policy`
-  fields (never emergent per-draft signals like risk tier, unknown until
-  drafting completes).
+  (`mark_satisfactory` → `store.append_approved_evidence`) are both
+  first-class inputs, reusing one evidence architecture rather than two.
+  `mark_satisfactory` is version-bound; captures the exact final draft, its
+  known context (relationship/trust_tier/family/risk_tier — never
+  fabricated, only what `eliana_contact_policy` actually knows), and the
+  feedback-event ids on its revision path. **Absence of feedback is NOT
+  approval** — only an explicit `mark_satisfactory()` call ever creates a
+  positive-evidence record.
+- `analyze_feedback_interpretation()` combines corrective feedback AND
+  approved evidence (bounded window) to detect recurrence — a global
+  candidate can be reached from repeated positive evidence alone across
+  different contexts. Always decomposes into a **GLOBAL** candidate
+  (universal) and/or a **CONTEXTUAL** candidate (conditions-gated) — never
+  one flat rule. Every run is logged whether or not it leads anywhere;
+  analysis alone never promotes anything.
+- **Preference promotion is explicit and separate from clarification and
+  approval.** `save_preference(text, kind="global"|"contextual",
+  conditions=...)` is the only write path for a persistent, drafting-
+  visible rule. A `kind="contextual"` preference requires `conditions` and
+  only activates (`get_active_preferences`) when those conditions match the
+  *current contact's* real `eliana_contact_policy` fields (never an
+  emergent per-draft signal like risk tier, unknown until drafting
+  completes).
 - **Clarification is a third, distinct operation** (`log_clarification`/
   `log_clarification_answer`) — asked only when a recurrence is materially
-  ambiguous, never asserts a promotion, just logs Q+A as more calibration
-  evidence. Real example this pass: `clar_832d4fc803` asked whether the
-  anti-mechanistic-prose signal from both Khalil/Iliya drafts was global or
-  tied to casualness; answered explicitly by the user — anti-mechanistic/
-  over-engineered prose is likely a **GLOBAL** rule (applies even in formal
-  writing), while the extra contractions/warmth/conversational register is
-  **CONTEXTUAL** (established relationship + low-pressure, no consequential
-  ask). Logged as calibration evidence only; neither candidate was promoted
-  to a persistent preference — more evidence is still being gathered.
-- **Learn richly, render sparsely.** `_style_context()` (the only thing the
-  actual drafting call sees) renders `render_style_csp()` + only currently
-  *active, confirmed* preferences via `render_preferences_for_prompt()` —
-  a handful of dense CSP-style constraint lines. It never touches raw
-  feedback/approval/clarification history. `test_email_positive_evidence.py`
-  section 5 is a regression proving this structurally: after accumulating
-  60+ feedback events and 60+ approved-evidence records, the captured
-  drafting-prompt length changes by under 50 characters versus the
-  pre-accumulation baseline, and neither raw feedback text nor old approved
-  bodies ever leak into it. History volume feeds calibration/inference
-  only; it never reaches per-draft token cost.
+  ambiguous; never itself a promotion, just more calibration evidence.
+- **Learn richly, render sparsely.** `_style_context()` — the only thing
+  the drafting call sees — renders `render_style_csp()` + only currently
+  *active, confirmed* preferences (`render_preferences_for_prompt()`), a
+  handful of dense CSP-style lines. It never touches raw feedback/approval/
+  clarification history, so accumulated calibration volume never grows
+  per-draft token cost (`test_email_positive_evidence.py` §5,
+  `test_email_task.py`'s TASK-mode equivalent: prompt length stays flat
+  after 40–60+ accumulated records).
 
-**Real send test, 2026-09-11 — both threads sent successfully**, exact
-current (v3) drafts, unmodified, through the real `can_use_tool` →
-`record_approval` → `send_thread` path (no shortcut):
-- **Khalil** (`eml_2aad964586`) → `labibahm@msu.edu`, subject "Reconnecting
-  after MSU". Gmail message id `1a090f20d72c3a99`, thread id
-  `1a090f20d72c3a99`, RFC Message-ID
-  `<CAEbHG-+ibKX+1pv41ZL6dXhWgSuMk_7179q9_WaD7watjDRhvQ@mail.gmail.com>`.
-  Transmitted body verified byte-identical to the approved content-hash.
-  Thread state DRAFT→SENT. One positive-evidence record confirmed
-  (`draft_version=3`).
-- **Iliya** (`eml_3a378ff5ce`) → `labibahm@msu.edu`, subject "Reconnecting -
-  an update on Eliana". Gmail message id `1a090f21952327ad`, thread id
-  `1a090f21952327ad`, RFC Message-ID
-  `<CAEbHG-J28HV77P0P35DHk8xRgnh6uX8FYMW=RsC2WOXm3FMs2A@mail.gmail.com>`.
-  Transmitted body verified byte-identical to the approved content-hash.
-  Thread state DRAFT→SENT. One positive-evidence record confirmed
-  (`draft_version=3`).
+### CURRENT STATE (verified)
 
-**Real bug found + fixed during the send test:**
-`Credentials.from_authorized_user_file(path, scopes=SCOPES)`'s `scopes=`
-argument sets what the returned object *reports*, not what the underlying
-refresh token was actually granted for — a `granted >= desired` comparison
-against it always trivially passes and can never catch a real mismatch.
-The Khalil send crashed with `RefreshError: invalid_scope` on the first
-live attempt (a token cached before `gmail.send` was authorized). Root
-cause diagnosed, approval state confirmed intact/unconsumed post-crash
-(nothing was silently sent or corrupted — the approval and draft content
-were untouched), then fixed for real: `get_service()` now wraps the
-refresh call in `try/except RefreshError` and falls through to a fresh
-interactive `InstalledAppFlow` consent only on an actual refresh failure —
-the reliable signal — never on the unreliable `.scopes` comparison. Retried
-after the fix; both sends succeeded cleanly.
+`gmail.readonly` + `gmail.send` both active on the dedicated Eliana-JARVIS
+OAuth client. Real sending verified end-to-end (2026-09-11): two real
+Gmail sends via the full `can_use_tool` → `record_approval` → `send_thread`
+path, transmitted bodies byte-identical to the approved content hash, both
+recorded as positive calibration evidence. Scheduler was inspected but
+never modified.
 
-**Guardrail, still binding:** every future send still requires all five
-guards above to pass, individually, per thread, per draft version. There is
-no bulk-send path and no `'all'` shortcut for this action type.
+### KNOWN LIMITATIONS
+
+- `eliana_contact_policy.RELATIONSHIP_TYPES` has no "professor"/"mentor"
+  entry — a real, observed taxonomy gap (an academic contact resolves to
+  `relationship="unknown"`, which can inflate risk-tier classification).
+- Tier-0 autonomy is dormant by design — no category has yet earned the
+  N=25-unmodified-approvals + zero-feedback track record required to
+  activate it.
+
+
+---
+
+## 32. JARVIS email subsystem — conversational TASK integration
+
+Wires §31's pipeline into ordinary JARVIS conversation (typed or voice) —
+no developer syntax, no separate demo page. Built as its own driver
+(`eliana_email_task.py`) rather than routing through the generic Task-mode
+Claude Agent subprocess (`eliana_task.py` → `executor.Session.send()`):
+email has a precise, invariant-heavy behavioral contract (satisfaction !=
+send, exact-content approval, no silent preference promotion) that belongs
+in code, not in an LLM's improvised sequence of Bash calls. The real send
+still goes through the exact §31 guard chain — `executor.can_use_tool` is
+called directly (not via a spawned subprocess); nothing about the gate
+itself is bypassed or duplicated.
+
+### ARCHITECTURE
+
+- **Entry**: `eliana_email_task.looks_like_email_task(text)` — deterministic
+  regex requiring the literal word "email"/"e-mail" (no LLM call spent on
+  domain detection). `executor.py`'s existing imperative-opener regex
+  (`_TASK_RE`/`_TASK_EMBEDDED_RE`) already routes most phrasings into TASK
+  mode; a narrow additional check at the `_dispatch_user_turn` intent-
+  detection call site catches phrasings that regex misses (e.g. "I need to
+  email X about Y" — no imperative opener, no can/could/would modal).
+- **State** lives on `ElianaState.email_task_state` (`{"active", "stage",
+  "to", "context_text", "thread_id"}`) — reuses the SAME `task_state`
+  active-task lock as generic Task mode (status `"awaiting_clarification"`)
+  so `_dispatch_user_turn`'s existing lock routing needed no changes. The
+  durable state of an in-progress email (draft/version/satisfaction/
+  approval) always lives in §31's stores by `thread_id`, never duplicated
+  here — only "which thread this conversation is about" is remembered.
+- **Routing hook**: `executor.run_task_turn()` — if an email task is active
+  or the utterance looks email-shaped, delegates entirely to
+  `eliana_email_task.handle_turn()` instead of `eliana_task.
+  generate_task_response()`; skips the generic context-bundling/embedding
+  work entirely — "learn richly, render sparsely" (§31) extends here for
+  free, since drafting/revision go through the exact same compact call.
+- `executor.can_use_tool()` gained an optional `preauthorized_answer` kwarg
+  — lets this driver supply the human's already-given conversational
+  answer ("send it") instead of blocking on a terminal `input()`. The real
+  Claude-Agent-subprocess path (unaffected) still always calls `input()`.
+
+### STATE MACHINE
+
+```
+gathering_context  -> resolve a recipient address deterministically (a
+                       hard technical requirement, checked before any LLM
+                       call); ask at most ONE materially-necessary follow-
+                       up question (EMAIL_TASK_INTAKE_SYSTEM) before
+                       drafting — "ask only if the answer would materially
+                       change the email."
+drafted             -> exact draft shown; natural-language feedback ->
+                       real revise_draft(); an affirmative reply marks the
+                       CURRENT exact draft satisfactory (if not already)
+                       and moves to the confirmation stage — it never
+                       sends in the same turn.
+satisfied_confirm_send (PENDING_EXACT_SEND_CONFIRMATION)
+                    -> the exact frozen to/subject/body is shown once more;
+                       ONLY an explicit confirmation here reaches the real
+                       send. A negative reply cancels the pending send
+                       (back to `drafted`, draft intact, task still open) —
+                       never the whole task. Any other reply is treated as
+                       a genuine content change: invalidates the pending
+                       approval for real (through revise_draft(), which
+                       clears satisfaction) and returns to `drafted`.
+```
+
+### INVARIANT: PENDING EXPLICIT ACTION > generic intent classification
+
+A bare "yeah"/"send"/"no"/"wait" carries no fixed meaning globally — but as
+a reply to a question JARVIS just asked ("Send it?"), it has one. The stage
+the conversation is in supplies that meaning; classification never falls
+back to a generic feedback default while an explicit confirmation is
+pending. (Root cause of a 2026-09-11 bug: the confirm-stage phrase sets
+were too narrow — a bare "yeah"/"send" fell through to the feedback
+default and silently re-ran `revise_draft()` instead of sending. Fixed by
+broadening the affirmative/negative phrase sets consulted at each pending-
+question stage; `drafted` and `satisfied_confirm_send` use different
+negative vocabularies on purpose — "no"/"wait" cancels only a pending SEND,
+never the whole task, and that distinction is stage-scoped, not global.)
+
+### Calibration-question presentation
+
+RICH INTERNAL INFERENCE → CONCISE NATURAL CONVERSATION. §31's
+`analyze_feedback_interpretation()`/`render_promotion_question()` stay
+exactly as designed — dense, information-complete, logged verbatim to
+`clarifications.jsonl` for audit. A separate step
+(`EMAIL_CALIBRATION_QUESTION_PHRASING_SYSTEM`,
+`_phrase_calibration_question_naturally()`) turns that analysis into one
+short, warm, first-person question before it ever reaches the
+conversation — no internal field names, condition objects, or diagnostic-
+style asides ("Uncertainty: …") leak into what the user reads. Only fires
+right after a revision, and only when there's no other unanswered
+clarification already open (never turns every revision into an interview).
+
+### CURRENT STATE (verified)
+
+Manually tested end-to-end through the real UI (2026-09-11): natural-
+language entry, multi-turn context gathering, draft/revise/polish through
+ordinary language, satisfaction and send authorization confirmed as
+genuinely separate turns, exact-content confirmation shown before send,
+real send executed and confirmed conversationally. Works overall — see
+Known limitations for remaining polish.
+
+### KNOWN LIMITATIONS / NEXT USEFUL WORK
+
+- Entry detection requires the literal word "email"/"e-mail" for a BRAND
+  NEW task — "reach out to Sarah about the meeting" won't currently open
+  one. Once a task is active, wording no longer matters (active-task lock).
+- A clarification question's ANSWER is not yet captured through this
+  conversational path (`log_clarification_answer()` is only ever called
+  manually/via the CLI flow today) — a real gap, not yet built.
+- A few minor conversational/UX polish items surfaced during manual
+  testing (not itemized here — expect follow-up refinement requests from
+  real usage rather than a fixed backlog). Nothing in this category
+  affects the invariants above.
